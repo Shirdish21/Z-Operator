@@ -1,0 +1,8 @@
+fastapi
+uvicorn[standard]
+browser-use
+playwright
+google-generativeai
+python-dotenv
+pydantic
+websockets
