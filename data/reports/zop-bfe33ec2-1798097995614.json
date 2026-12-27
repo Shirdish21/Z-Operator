@@ -1,0 +1,202 @@
+{
+  "task_id": "bfe33ec2-501f-4085-bb55-9592048884b9",
+  "instruction": "Open https://example.com and verify heading.",
+  "objective": "Open example.com and verify heading",
+  "target_url": "https://example.com/",
+  "status": "completed",
+  "model": "gemini-3.5-flash-lite",
+  "summary": "Successfully opened https://example.com and verified the Example Domain heading.",
+  "records": [],
+  "actions_performed": [
+    {
+      "step_index": 1,
+      "action_type": "readonly",
+      "tool_name": "plan",
+      "description": "Objective (general): Open example.com and verify heading",
+      "status": "done",
+      "duration_ms": 1150,
+      "url": "https://example.com/"
+    },
+    {
+      "step_index": 2,
+      "action_type": "readonly",
+      "tool_name": "launch_browser",
+      "description": "Launched real Chromium 158.0.8127.0",
+      "status": "done",
+      "duration_ms": 331,
+      "url": "https://example.com/"
+    },
+    {
+      "step_index": 3,
+      "action_type": "readonly",
+      "tool_name": "navigate",
+      "description": "Opened https://example.com/ (Example Domain)",
+      "status": "done",
+      "duration_ms": 726,
+      "url": "https://example.com/"
+    },
+    {
+      "step_index": 4,
+      "action_type": "readonly",
+      "tool_name": "finish",
+      "description": "Successfully opened https://example.com and verified the Example Domain heading.",
+      "status": "done",
+      "duration_ms": null,
+      "url": "https://example.com/"
+    }
+  ],
+  "approval_decisions": [],
+  "steps": [
+    {
+      "step_index": 1,
+      "action_type": "readonly",
+      "tool_name": "plan",
+      "description": "Objective (general): Open example.com and verify heading",
+      "reason": "Planned 3 milestone(s), required fields: [dynamic] using gemini-3.5-flash-lite.",
+      "status": "done",
+      "url": "https://example.com/",
+      "screenshot_path": null,
+      "timestamp": "2026-12-24T07:39:50.896Z",
+      "duration_ms": 1150,
+      "error": null,
+      "observation_summary": null
+    },
+    {
+      "step_index": 2,
+      "action_type": "readonly",
+      "tool_name": "launch_browser",
+      "description": "Launched real Chromium 158.0.8127.0",
+      "reason": null,
+      "status": "done",
+      "url": "https://example.com/",
+      "screenshot_path": null,
+      "timestamp": "2026-12-24T07:39:50.899Z",
+      "duration_ms": 331,
+      "error": null,
+      "observation_summary": "Session 8941d051 active"
+    },
+    {
+      "step_index": 3,
+      "action_type": "readonly",
+      "tool_name": "navigate",
+      "description": "Opened https://example.com/ (Example Domain)",
+      "reason": null,
+      "status": "done",
+      "url": "https://example.com/",
+      "screenshot_path": "/api/tasks/bfe33ec2-501f-4085-bb55-9592048884b9/screenshots/3-1798097992205.png",
+      "timestamp": "2026-12-24T07:39:52.205Z",
+      "duration_ms": 726,
+      "error": null,
+      "observation_summary": "Type=homepage | URL=https://example.com/ | Title=\"Example Domain\" | 1 interactive | no tables | no repeated lists"
+    },
+    {
+      "step_index": 4,
+      "action_type": "readonly",
+      "tool_name": "finish",
+      "description": "Successfully opened https://example.com and verified the Example Domain heading.",
+      "reason": "Page title and heading 'Example Domain' verified.",
+      "status": "done",
+      "url": "https://example.com/",
+      "screenshot_path": "/api/tasks/bfe33ec2-501f-4085-bb55-9592048884b9/screenshots/4-1798097995537.png",
+      "timestamp": "2026-12-24T07:39:55.538Z",
+      "duration_ms": null,
+      "error": null,
+      "observation_summary": "Type=homepage | URL=https://example.com/ | Title=\"Example Domain\" | 1 interactive | no tables | no repeated lists"
+    }
+  ],
+  "screenshots": [
+    "/api/tasks/bfe33ec2-501f-4085-bb55-9592048884b9/screenshots/3-1798097992205.png",
+    "/api/tasks/bfe33ec2-501f-4085-bb55-9592048884b9/screenshots/4-1798097995537.png"
+  ],
+  "errors": [],
+  "verification": {
+    "passed": true,
+    "checks": {
+      "real_browser_used": true,
+      "page_loaded": true,
+      "completed_within_budget": true
+    },
+    "details": {
+      "final_url": "https://example.com/",
+      "final_title": "Example Domain",
+      "extracted_count": 0,
+      "verified_count": 0,
+      "partial_count": 0,
+      "unverified_count": 0,
+      "unavailable_count": 0,
+      "pages_visited": 1,
+      "non_search_pages_visited": 1,
+      "limitations": [],
+      "verification_notes": "Page title and heading 'Example Domain' verified."
+    },
+    "summary": "Successfully opened https://example.com and verified the Example Domain heading.",
+    "evidence": [
+      "Final URL: https://example.com/",
+      "Final Title: Example Domain",
+      "Research funnel: 0 discovered, 0 inspected, 0 verified, 0 unavailable, 0 skipped, 1 page(s) visited."
+    ]
+  },
+  "timings": {
+    "agent_init_ms": 1150,
+    "browser_start_ms": 331,
+    "agent_loop_ms": 3332,
+    "approval_wait_ms": 0,
+    "verification_ms": 9,
+    "report_gen_ms": 0,
+    "total_ms": 5808,
+    "execution_ms": 5808,
+    "model_calls": 2,
+    "avg_api_call_ms": 2168,
+    "api_calls": [
+      {
+        "call": 1,
+        "duration_ms": 1146,
+        "model_version": "gemini-3.5-flash-lite",
+        "ok": true
+      },
+      {
+        "call": 2,
+        "duration_ms": 3190,
+        "model_version": "gemini-3.5-flash-lite",
+        "ok": true
+      }
+    ],
+    "retries": 0
+  },
+  "research_summary": {
+    "mode": "general",
+    "requested_fields": [],
+    "stats": {
+      "discovered": 0,
+      "inspected": 0,
+      "verified": 0,
+      "unavailable": 0,
+      "skipped": 0,
+      "total_saved": 0,
+      "pages_visited": 1
+    },
+    "pages_visited": [
+      "https://example.com/"
+    ],
+    "candidates": [],
+    "report_requested": false,
+    "limitations": []
+  },
+  "metadata": {
+    "model": "gemini-3.5-flash-lite",
+    "completed_at": "2026-12-24T07:39:55.549Z",
+    "extracted_count": 0,
+    "real_chromium": true,
+    "browser_version": "158.0.8127.0",
+    "research_mode": "general",
+    "research_stats": {
+      "discovered": 0,
+      "inspected": 0,
+      "verified": 0,
+      "unavailable": 0,
+      "skipped": 0,
+      "total_saved": 0,
+      "pages_visited": 1
+    }
+  }
+}

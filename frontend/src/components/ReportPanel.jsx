@@ -1,156 +1,323 @@
-import React, { useMemo } from "react";
-import { motion } from "framer-motion";
+import React, { useMemo, useState } from "react";
+import { Download, CheckCircle2, AlertCircle, FileSpreadsheet, RefreshCw } from "lucide-react";
 import GlowCard from "./GlowCard.jsx";
+import { apiFetch } from "../api.js";
+import { saveReportWithBridgeOrFallback } from "../localBridge.js";
 
-export default function ReportPanel({ reportJson }) {
+const PREFERRED_PREVIEW_COLS = [
+  "name",
+  "edition",
+  "current_price",
+  "currency",
+  "original_price",
+  "discount",
+  "availability",
+  "verification_status",
+  "product_url",
+  "source_url",
+  "missing_fields_reason",
+];
+
+function isSafeHttpUrl(val) {
+  if (typeof val !== "string") return false;
+  return /^https?:\/\/\S+$/i.test(val.trim());
+}
+
+export default function ReportPanel({
+  taskId,
+  reportJson,
+  reports = [],
+  extractedRecords = [],
+  onReportsGenerated,
+}) {
+  const [downloadingId, setDownloadingId] = useState(null);
+  const [generating, setGenerating] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+
   const parsed = useMemo(() => {
     if (!reportJson) return null;
-    if (typeof reportJson === "object") return reportJson;
     try {
-      return JSON.parse(reportJson);
+      return typeof reportJson === "string" ? JSON.parse(reportJson) : reportJson;
     } catch {
-      return reportJson;
+      return { raw: reportJson };
     }
   }, [reportJson]);
 
-  if (parsed === null || parsed === undefined) return null;
-
-  // Determine whether we have an array of objects to render as a table
-  const tableRows = useMemo(() => {
-    if (Array.isArray(parsed) && parsed.length > 0 && typeof parsed[0] === "object") {
-      return parsed;
-    }
-    if (
-      parsed &&
-      typeof parsed === "object" &&
-      Array.isArray(parsed.records) &&
-      parsed.records.length > 0 &&
-      typeof parsed.records[0] === "object"
-    ) {
-      return parsed.records;
-    }
-    return null;
-  }, [parsed]);
+  const records = useMemo(() => {
+    if (Array.isArray(parsed?.records) && parsed.records.length > 0) return parsed.records;
+    if (Array.isArray(extractedRecords) && extractedRecords.length > 0) return extractedRecords;
+    return [];
+  }, [parsed, extractedRecords]);
 
   const columns = useMemo(() => {
-    if (!tableRows) return [];
-    const keys = new Set();
-    tableRows.forEach((row) => Object.keys(row || {}).forEach((k) => keys.add(k)));
-    return Array.from(keys);
-  }, [tableRows]);
+    const present = new Set();
+    for (const row of records.slice(0, 40)) {
+      for (const k of Object.keys(row || {})) {
+        if (!k.startsWith("_")) present.add(k);
+      }
+    }
+    const ordered = [];
+    for (const k of PREFERRED_PREVIEW_COLS) {
+      if (present.has(k)) {
+        ordered.push(k);
+        present.delete(k);
+      }
+    }
+    for (const rest of present) ordered.push(rest);
+    return ordered.slice(0, 10);
+  }, [records]);
 
-  const handleDownload = () => {
-    const content =
-      typeof parsed === "string" ? parsed : JSON.stringify(parsed, null, 2);
-    const blob = new Blob([content], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "report.json";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+  const researchStats = parsed?.research_summary?.stats || null;
+
+  const handleDownload = async (report) => {
+    setError("");
+    setNotice("");
+    setDownloadingId(report.id);
+    try {
+      const res = await saveReportWithBridgeOrFallback(report);
+      if (res.mode === "bridge" || res.mode === "native_folder") {
+        setNotice(
+          res.bridge?.status === "skipped"
+            ? `Skipped "${res.bridge.filename}" (duplicate exists).`
+            : `Saved "${res.bridge?.filename || report.filename}" to ${res.bridge?.local_path || "Windows Downloads"}.`
+        );
+      }
+    } catch (err) {
+      setError(err.message || "Download failed.");
+    } finally {
+      setDownloadingId(null);
+    }
   };
 
+  const handleGenerate = async () => {
+    if (!taskId) return;
+    setError("");
+    setGenerating(true);
+    try {
+      const created = await apiFetch(`/api/tasks/${encodeURIComponent(taskId)}/reports/generate`, {
+        method: "POST",
+      });
+      if (onReportsGenerated) onReportsGenerated(created);
+    } catch (err) {
+      setError(err.message || "Failed to generate downloadable reports.");
+    } finally {
+      setGenerating(false);
+    }
+  };
+
+  const renderCell = (col, rawVal) => {
+    const val = rawVal === null || rawVal === undefined ? "" : String(rawVal);
+    if (
+      (col === "product_url" || col === "direct_url" || col === "source_url" || col === "url") &&
+      isSafeHttpUrl(val)
+    ) {
+      return (
+        <a
+          href={val.trim()}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="text-blue-400 underline decoration-blue-500/40 underline-offset-2 hover:text-blue-300"
+        >
+          {val}
+        </a>
+      );
+    }
+    if (col === "verification_status" && val) {
+      const lower = val.toLowerCase();
+      const cls =
+        lower === "verified"
+          ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+          : lower === "partial"
+            ? "border-amber-500/40 bg-amber-500/15 text-amber-300"
+            : lower === "unavailable"
+              ? "border-rose-500/40 bg-rose-500/15 text-rose-300"
+              : "border-[#525252]/50 bg-[#525252]/20 text-[#A3A3A3]";
+      return (
+        <span className={`inline-block rounded-lg border px-2 py-0.5 text-[10px] font-semibold uppercase ${cls}`}>
+          {val}
+        </span>
+      );
+    }
+    return val;
+  };
+
+  if (!parsed && reports.length === 0 && records.length === 0) return null;
+
+  const verificationPassed = parsed?.verification?.passed;
+  const csvReport = reports.find((r) => r.format === "csv");
+  const xlsxReport = reports.find((r) => r.format === "xlsx");
+  const jsonReport = reports.find((r) => r.format === "json");
+
   return (
-    <motion.div
-      initial={{ opacity: 0, y: 20 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.32, ease: "easeOut" }}
-    >
-      <GlowCard glow glowColor="rgba(0, 229, 255, 0.2)" className="p-5">
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <div className="flex items-center gap-2">
-              <h2 className="text-sm font-semibold text-white">Structured Report</h2>
-              {parsed && typeof parsed === "object" && !Array.isArray(parsed) && parsed.status && (
-                <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${
-                  parsed.status === "completed"
-                    ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
-                    : parsed.status === "partial"
-                      ? "border-amber-500/40 bg-amber-500/15 text-amber-300"
-                      : "border-rose-500/40 bg-rose-500/15 text-rose-300"
-                }`}>
-                  {parsed.status}
-                </span>
-              )}
-              {parsed && typeof parsed === "object" && !Array.isArray(parsed) && parsed.model && (
-                <span className="font-mono text-[10px] text-gray-500">{parsed.model}</span>
-              )}
-            </div>
-            {parsed && typeof parsed === "object" && !Array.isArray(parsed) && parsed.summary && (
-              <p className="mt-0.5 text-xs text-gray-400">{parsed.summary}</p>
+    <GlowCard className="p-5" glow glowColor="rgba(59, 130, 246, 0.16)">
+
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <FileSpreadsheet className="h-4 w-4 text-[#8B5CF6]" />
+          <h3 className="text-xs font-semibold uppercase tracking-[0.14em] text-white">
+            Structured Output &amp; Reports
+          </h3>
+        </div>
+        {parsed?.verification && (
+          <span
+            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider ${
+              verificationPassed
+                ? "border-[#10B981]/50 bg-[#10B981]/15 text-[#6EE7B7]"
+                : "border-[#F59E0B]/50 bg-[#F59E0B]/15 text-[#FCD34D]"
+            }`}
+          >
+            {verificationPassed ? (
+              <CheckCircle2 className="h-3 w-3" />
+            ) : (
+              <AlertCircle className="h-3 w-3" />
             )}
-          </div>
+            {verificationPassed ? "Verified" : "Partial / Unverified"}
+          </span>
+        )}
+      </div>
+
+      {parsed?.summary && (
+        <p className="mb-4 text-sm leading-relaxed text-white">{parsed.summary}</p>
+      )}
+
+      {researchStats && (
+        <div className="mb-4 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
+          {[
+            ["Discovered", researchStats.discovered],
+            ["Inspected", researchStats.inspected],
+            ["Verified", researchStats.verified],
+            ["Unavailable", researchStats.unavailable],
+            ["Skipped", researchStats.skipped],
+            ["Exported", records.length],
+          ].map(([label, val]) => (
+            <div
+              key={label}
+              className="rounded-xl border border-[#525252]/40 bg-[#000000]/40 px-3 py-2"
+            >
+              <p className="text-[9px] uppercase tracking-wider text-[#A3A3A3]">{label}</p>
+              <p className="font-mono text-sm font-semibold text-white">{val ?? 0}</p>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {Array.isArray(parsed?.verification?.evidence) && parsed.verification.evidence.length > 0 && (
+        <div className="mb-4 rounded-xl border border-[#525252]/40 bg-[#000000]/40 p-3.5">
+          <p className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-[#A3A3A3]">
+            Browser Verification Evidence
+          </p>
+          <ul className="space-y-1 text-xs text-[#A3A3A3]">
+            {parsed.verification.evidence.map((line, i) => (
+              <li key={i} className="font-mono text-[11px] text-white">
+                • {line}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      <div className="mb-4 flex flex-wrap items-center gap-2.5">
+        {csvReport && (
           <button
             type="button"
-            onClick={handleDownload}
-            className="rounded-lg border border-cyan-400/40 bg-cyan-400/10 px-3.5 py-1.5 text-xs font-semibold text-cyan-300 transition hover:bg-cyan-400/20 hover:shadow-[0_0_16px_rgba(0,229,255,0.3)]"
+            disabled={downloadingId === csvReport.id}
+            onClick={() => handleDownload(csvReport)}
+            className="btn-primary px-3.5 py-1.5 text-xs font-semibold"
           >
+            <Download className="h-3.5 w-3.5" />
+            Download CSV
+          </button>
+        )}
+        {xlsxReport && (
+          <button
+            type="button"
+            disabled={downloadingId === xlsxReport.id}
+            onClick={() => handleDownload(xlsxReport)}
+            className="btn-success px-3.5 py-1.5 text-xs font-semibold"
+          >
+            <Download className="h-3.5 w-3.5" />
+            Download XLSX
+          </button>
+        )}
+        {jsonReport && (
+          <button
+            type="button"
+            disabled={downloadingId === jsonReport.id}
+            onClick={() => handleDownload(jsonReport)}
+            className="btn-important px-3.5 py-1.5 text-xs font-semibold"
+          >
+            <Download className="h-3.5 w-3.5" />
             Download JSON
           </button>
+        )}
+        {taskId && reports.length === 0 && (
+          <button
+            type="button"
+            disabled={generating}
+            onClick={handleGenerate}
+            className="btn-secondary px-3.5 py-1.5 text-xs font-semibold"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${generating ? "animate-spin" : ""}`} />
+            Generate Excel, CSV &amp; JSON
+          </button>
+        )}
+      </div>
+
+      {error && (
+        <div className="mb-3 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-200">
+          {error}
         </div>
+      )}
+      {notice && (
+        <div className="mb-3 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-200">
+          {notice}
+        </div>
+      )}
 
-        {parsed && typeof parsed === "object" && !Array.isArray(parsed) && parsed.verification?.checks && (
-          <div className="mb-4 flex flex-wrap gap-2">
-            {Object.entries(parsed.verification.checks).map(([key, ok]) => (
-              <span
-                key={key}
-                className={`rounded-md border px-2 py-1 text-[11px] font-mono ${
-                  ok
-                    ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
-                    : "border-rose-500/30 bg-rose-500/10 text-rose-300"
-                }`}
-              >
-                {ok ? "✓" : "✗"} {key}
-              </span>
-            ))}
-          </div>
-        )}
-
-        {parsed && typeof parsed === "object" && !Array.isArray(parsed) && parsed.timings && (
-          <div className="mb-4 grid grid-cols-2 gap-2 rounded-lg border border-white/[0.06] bg-white/[0.02] p-3 text-[11px] font-mono text-gray-300 sm:grid-cols-4">
-            <div><span className="text-gray-500">Exec: </span>{((parsed.timings.execution_ms || 0) / 1000).toFixed(1)}s</div>
-            <div><span className="text-gray-500">Approval: </span>{((parsed.timings.approval_wait_ms || 0) / 1000).toFixed(1)}s</div>
-            <div><span className="text-gray-500">Browser: </span>{((parsed.timings.browser_start_ms || 0) / 1000).toFixed(1)}s</div>
-            <div><span className="text-gray-500">API Calls: </span>{parsed.timings.model_calls ?? 0}</div>
-          </div>
-        )}
-
-        {tableRows ? (
-          <div className="overflow-x-auto rounded-lg border border-white/10">
-            <table className="w-full text-left text-xs">
-              <thead className="bg-white/[0.04] text-[11px] uppercase tracking-wider text-gray-400">
-                <tr>
-                  {columns.map((col) => (
-                    <th key={col} className="px-3 py-2.5 font-semibold">
-                      {col}
-                    </th>
+      {records.length > 0 && columns.length > 0 && (
+        <div className="mb-4 overflow-x-auto rounded-xl border border-[#525252]/40 bg-[#000000]/50 shadow-inner">
+          <table className="w-full text-left text-xs">
+            <thead className="border-b border-[#525252]/40 bg-[#262626] text-[10px] uppercase tracking-wider text-[#A3A3A3]">
+              <tr>
+                {columns.map((c) => (
+                  <th key={c} className="px-3.5 py-2.5 font-semibold whitespace-nowrap">
+                    {c.replace(/_/g, " ")}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#525252]/20 text-white">
+              {records.slice(0, 20).map((row, idx) => (
+                <tr key={idx} className="hover:bg-[#525252]/20 transition-colors">
+                  {columns.map((c) => (
+                    <td key={c} className="max-w-[260px] truncate px-3.5 py-2.5">
+                      {renderCell(c, row[c])}
+                    </td>
                   ))}
                 </tr>
-              </thead>
-              <tbody className="divide-y divide-white/[0.06]">
-                {tableRows.map((row, idx) => (
-                  <tr key={idx} className="hover:bg-white/[0.03]">
-                    {columns.map((col) => (
-                      <td key={col} className="px-3 py-2.5 text-gray-200 align-top">
-                        {typeof row[col] === "object" && row[col] !== null
-                          ? JSON.stringify(row[col])
-                          : String(row[col] ?? "")}
-                      </td>
-                    ))}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        ) : (
-          <pre className="max-h-96 overflow-auto rounded-lg border border-white/10 bg-[#0A0A0F]/90 p-4 font-mono text-xs leading-relaxed text-cyan-100">
-            {typeof parsed === "string" ? parsed : JSON.stringify(parsed, null, 2)}
+              ))}
+            </tbody>
+          </table>
+          {records.length > 20 && (
+            <div className="border-t border-[#525252]/40 px-3.5 py-2 text-[11px] text-[#A3A3A3]">
+              Showing 20 of {records.length} extracted records. Download CSV or XLSX for full data.
+            </div>
+          )}
+        </div>
+      )}
+
+      {parsed && (
+        <details>
+          <summary className="cursor-pointer text-xs font-medium text-[#A3A3A3] hover:text-white transition">
+            Inspect raw JSON report &amp; timings
+          </summary>
+          <pre className="mt-2.5 max-h-80 overflow-auto rounded-xl border border-[#525252]/40 bg-[#000000]/80 p-3 font-mono text-[11px] leading-relaxed text-[#A3A3A3]">
+            {JSON.stringify(parsed, null, 2)}
           </pre>
-        )}
-      </GlowCard>
-    </motion.div>
+        </details>
+      )}
+    </GlowCard>
   );
 }
+

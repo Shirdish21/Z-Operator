@@ -319,7 +319,33 @@
       countEl.textContent = `(${records.length})`;
     }
 
-    form.addEventListener("submit", (event) => {
+    async function loadServerRecords(showMsg = false) {
+      try {
+        const res = await fetch("/api/demo/records");
+        if (!res.ok) return;
+        const serverRows = await res.json();
+        if (Array.isArray(serverRows)) {
+          records.length = 0;
+          serverRows.forEach((r) => {
+            records.push({
+              name: r.Name ?? r.name ?? "",
+              email: r.Email ?? r.email ?? "",
+              enquiry: r.Enquiry ?? r.enquiry ?? "",
+              timestamp: r.Timestamp ?? r.timestamp ?? "",
+            });
+          });
+          renderTable(false);
+          if (showMsg) {
+            statusMsg.textContent = `Table refreshed (${records.length} records).`;
+            setTimeout(() => { statusMsg.textContent = ""; }, 2500);
+          }
+        }
+      } catch {
+        // Standalone file fallback
+      }
+    }
+
+    form.addEventListener("submit", async (event) => {
       event.preventDefault();
       const name = document.getElementById("name").value.trim();
       const email = document.getElementById("email").value.trim();
@@ -327,26 +353,39 @@
 
       if (!name || !email || !enquiry) return;
 
-      records.push({
+      const entry = {
         name,
         email,
         enquiry,
         timestamp: formatTimestamp(new Date())
-      });
+      };
+      try {
+        const res = await fetch("/api/demo/records", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name, email, enquiry })
+        });
+        if (res.ok) {
+          const saved = await res.json();
+          entry.timestamp = saved.Timestamp || entry.timestamp;
+        }
+      } catch {
+        // Standalone fallback
+      }
 
+      records.push(entry);
       renderTable(true);
       form.reset();
       statusMsg.textContent = `Saved enquiry for ${name}.`;
       setTimeout(() => { statusMsg.textContent = ""; }, 4000);
     });
 
-    refreshBtn.addEventListener("click", () => {
-      renderTable(false);
-      statusMsg.textContent = `Table refreshed (${records.length} records).`;
-      setTimeout(() => { statusMsg.textContent = ""; }, 2500);
+    refreshBtn.addEventListener("click", async () => {
+      await loadServerRecords(true);
     });
 
     renderTable(false);
+    loadServerRecords(false);
   </script>
 </body>
 </html>

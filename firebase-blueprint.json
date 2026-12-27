@@ -1,0 +1,648 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private authenticated operator profile isolated strictly to its owner UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "emailVerified": {
+          "type": "boolean"
+        },
+        "legacyOwnerId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "displayName", "emailVerified", "createdAt", "updatedAt"]
+    },
+    "UserSettings": {
+      "title": "UserSettings",
+      "description": "Per-user runtime execution budgets, timeouts, and safety preferences.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "modelName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "maxSteps": {
+          "type": "number"
+        },
+        "stepTimeoutMs": {
+          "type": "number"
+        },
+        "taskTimeoutMs": {
+          "type": "number"
+        },
+        "maxConcurrentSessions": {
+          "type": "number"
+        },
+        "captureScreenshots": {
+          "type": "boolean"
+        },
+        "blockPrivateNetworks": {
+          "type": "boolean"
+        },
+        "requireApprovalForWrites": {
+          "type": "boolean"
+        },
+        "retentionDays": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "modelName",
+        "maxSteps",
+        "stepTimeoutMs",
+        "taskTimeoutMs",
+        "maxConcurrentSessions",
+        "captureScreenshots",
+        "blockPrivateNetworks",
+        "requireApprovalForWrites",
+        "retentionDays",
+        "updatedAt"
+      ]
+    },
+    "Task": {
+      "title": "Task",
+      "description": "Durable autonomous browser task metadata, status, extracted records, and verification summary.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "shortTitle": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "instruction": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "additionalInstructions": {
+          "type": "array"
+        },
+        "targetUrl": {
+          "type": "string",
+          "maxLength": 2048
+        },
+        "objective": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "planning",
+            "running",
+            "waiting_for_approval",
+            "awaiting_decision",
+            "paused",
+            "resuming",
+            "completed",
+            "partial",
+            "failed",
+            "cancelled"
+          ]
+        },
+        "plan": {
+          "type": "array"
+        },
+        "currentStepIndex": {
+          "type": "number"
+        },
+        "currentUrl": {
+          "type": "string",
+          "maxLength": 2048
+        },
+        "maxSteps": {
+          "type": "number"
+        },
+        "manualTakeover": {
+          "type": "boolean"
+        },
+        "createdAtIso": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "startedAtIso": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "completedAtIso": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "elapsedMs": {
+          "type": "number"
+        },
+        "taskTimeoutMs": {
+          "type": "number"
+        },
+        "approvalWaitMs": {
+          "type": "number"
+        },
+        "modelName": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "extractedRecords": {
+          "type": "array"
+        },
+        "reportSummary": {
+          "type": "object"
+        },
+        "reportIds": {
+          "type": "array"
+        },
+        "errorStage": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "errorMessage": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "logs": {
+          "type": "array"
+        },
+        "researchMode": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "requestedFields": {
+          "type": "array"
+        },
+        "researchStats": {
+          "type": "object"
+        },
+        "verification": {
+          "type": "object"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "instruction",
+        "targetUrl",
+        "objective",
+        "status",
+        "plan",
+        "currentStepIndex",
+        "currentUrl",
+        "maxSteps",
+        "manualTakeover",
+        "createdAtIso",
+        "startedAtIso",
+        "completedAtIso",
+        "elapsedMs",
+        "taskTimeoutMs",
+        "approvalWaitMs",
+        "modelName",
+        "extractedRecords",
+        "reportIds",
+        "errorStage",
+        "errorMessage",
+        "logs",
+        "researchMode",
+        "requestedFields",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TaskStep": {
+      "title": "TaskStep",
+      "description": "Execution timeline step metadata belonging to a user task (no raw image blobs).",
+      "type": "object",
+      "properties": {
+        "taskId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "stepIndex": {
+          "type": "number"
+        },
+        "actionType": {
+          "type": "string",
+          "enum": ["readonly", "write", "consequential"]
+        },
+        "toolName": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "pending",
+            "running",
+            "paused",
+            "approved",
+            "rejected",
+            "done",
+            "error",
+            "recovered",
+            "cancelled"
+          ]
+        },
+        "url": {
+          "type": "string",
+          "maxLength": 2048
+        },
+        "screenshotPath": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "timestampIso": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "durationMs": {
+          "type": "number"
+        },
+        "error": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "observationSummary": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "taskId",
+        "ownerId",
+        "stepIndex",
+        "actionType",
+        "toolName",
+        "description",
+        "reason",
+        "status",
+        "url",
+        "screenshotPath",
+        "timestampIso",
+        "durationMs",
+        "error",
+        "observationSummary",
+        "updatedAt"
+      ]
+    },
+    "Report": {
+      "title": "Report",
+      "description": "Report metadata and compact structured rows for regenerating CSV/XLSX/JSON exports.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "taskId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "format": {
+          "type": "string",
+          "enum": ["csv", "xlsx", "json"]
+        },
+        "filename": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "sourceUrl": {
+          "type": "string",
+          "maxLength": 2048
+        },
+        "recordCount": {
+          "type": "number"
+        },
+        "sizeBytes": {
+          "type": "number"
+        },
+        "createdAtIso": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "downloadCount": {
+          "type": "number"
+        },
+        "lastDownloadedAtIso": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "records": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "taskId",
+        "ownerId",
+        "format",
+        "filename",
+        "sourceUrl",
+        "recordCount",
+        "sizeBytes",
+        "createdAtIso",
+        "downloadCount",
+        "lastDownloadedAtIso",
+        "records",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Approval": {
+      "title": "Approval",
+      "description": "Recorded human approval decisions scoped to the task owner.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "taskId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "stepIndex": {
+          "type": "number"
+        },
+        "toolName": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "actionType": {
+          "type": "string",
+          "enum": ["readonly", "write", "consequential"]
+        },
+        "targetUrl": {
+          "type": "string",
+          "maxLength": 2048
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "rationale": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected"]
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "screenshotPath": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "createdAtIso": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "decidedAtIso": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "waitMs": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "taskId",
+        "ownerId",
+        "stepIndex",
+        "toolName",
+        "actionType",
+        "targetUrl",
+        "description",
+        "rationale",
+        "status",
+        "reason",
+        "screenshotPath",
+        "createdAtIso",
+        "decidedAtIso",
+        "waitMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Integration": {
+      "title": "Integration",
+      "description": "Saved target site configurations owned by the authenticated user.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "baseUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "authType": {
+          "type": "string",
+          "enum": ["none", "form_login", "header_token", "manual_session"]
+        },
+        "authNotes": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "status": {
+          "type": "string",
+          "enum": ["configured", "unverified", "reachable", "unreachable"]
+        },
+        "lastCheckedAtIso": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdAtIso": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "name",
+        "baseUrl",
+        "description",
+        "authType",
+        "authNotes",
+        "status",
+        "lastCheckedAtIso",
+        "createdAtIso",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private operator profile document isolated to request.auth.uid == userId."
+    },
+    "/users/{userId}/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/UserSettings" },
+      "description": "User runtime settings document (default)."
+    },
+    "/users/{userId}/tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/Task" },
+      "description": "Executed tasks owned by userId."
+    },
+    "/users/{userId}/tasks/{taskId}/steps/{stepId}": {
+      "schema": { "$ref": "#/entities/TaskStep" },
+      "description": "Execution timeline steps for a specific task owned by userId."
+    },
+    "/users/{userId}/reports/{reportId}": {
+      "schema": { "$ref": "#/entities/Report" },
+      "description": "Report metadata and structured rows owned by userId."
+    },
+    "/users/{userId}/approvals/{approvalId}": {
+      "schema": { "$ref": "#/entities/Approval" },
+      "description": "Human approval audit records owned by userId."
+    },
+    "/users/{userId}/integrations/{integrationId}": {
+      "schema": { "$ref": "#/entities/Integration" },
+      "description": "Saved target websites owned by userId."
+    }
+  }
+}

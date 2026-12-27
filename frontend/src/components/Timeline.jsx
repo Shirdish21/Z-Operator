@@ -23,9 +23,9 @@ export default function Timeline({ steps }) {
   if (!steps || steps.length === 0) {
     return (
       <GlowCard className="flex min-h-[240px] flex-col items-center justify-center p-8 text-center">
-        <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-full border border-white/10 bg-white/[0.03] text-cyan-400/70">
+        <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-[#525252]/50 bg-[#000000]/40 text-white shadow-inner">
           <svg
-            className="h-6 w-6"
+            className="h-6 w-6 text-[#3B82F6]"
             fill="none"
             stroke="currentColor"
             strokeWidth="1.5"
@@ -38,8 +38,8 @@ export default function Timeline({ steps }) {
             />
           </svg>
         </div>
-        <p className="text-sm font-medium text-gray-300">No steps yet. Run a task to begin.</p>
-        <p className="mt-1 max-w-sm text-xs text-gray-500">
+        <p className="text-sm font-medium text-white">No steps yet. Run a task to begin.</p>
+        <p className="mt-1 max-w-sm text-xs text-[#A3A3A3]">
           Every browser action, classification, and screenshot will stream here live.
         </p>
       </GlowCard>
@@ -54,13 +54,14 @@ export default function Timeline({ steps }) {
       className="flex flex-col gap-3"
     >
       <div className="flex items-center justify-between px-1">
-        <h2 className="text-xs font-semibold uppercase tracking-[0.14em] text-gray-400">
+        <h2 className="text-xs font-semibold uppercase tracking-[0.14em] text-[#A3A3A3]">
           Execution Timeline
         </h2>
-        <span className="text-xs font-mono text-cyan-300/80">
+        <span className="text-xs font-mono text-white">
           {steps.length} {steps.length === 1 ? "step" : "steps"}
         </span>
       </div>
+
 
       <div className="flex flex-col gap-3">
         {steps.map((step) => (

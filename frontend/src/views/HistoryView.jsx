@@ -1,0 +1,265 @@
+import React, { useEffect, useState } from "react";
+import { ChevronLeft, ChevronRight, RotateCcw, History, ShieldCheck } from "lucide-react";
+import GlowCard from "../components/GlowCard.jsx";
+import StatusBadge from "../components/StatusBadge.jsx";
+import AuthImage from "../components/AuthImage.jsx";
+import { apiFetch } from "../api.js";
+
+export default function HistoryView({ onRerunTask }) {
+  const [tasks, setTasks] = useState([]);
+  const [selectedId, setSelectedId] = useState(null);
+  const [detail, setDetail] = useState(null);
+  const [stepCursor, setStepCursor] = useState(0);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    apiFetch("/api/tasks")
+      .then((list) => {
+        setTasks(list || []);
+        if (list && list.length > 0) setSelectedId(list[0].id);
+      })
+      .catch((err) => setError(err.message || "Failed to load task history."));
+  }, []);
+
+  useEffect(() => {
+    if (!selectedId) {
+      setDetail(null);
+      return;
+    }
+    apiFetch(`/api/tasks/${encodeURIComponent(selectedId)}`)
+      .then((d) => {
+        setDetail(d);
+        setStepCursor(0);
+      })
+      .catch((err) => setError(err.message || "Failed to load execution replay."));
+  }, [selectedId]);
+
+  const steps = detail?.steps || [];
+  const activeStep = steps[stepCursor] || null;
+
+  return (
+    <div className="space-y-5">
+      <div>
+        <h2 className="text-xl font-bold tracking-tight text-white">
+          Task History &amp; Execution Replay
+        </h2>
+        <p className="text-xs text-[#A3A3A3]">
+          Review persisted runs step-by-step using recorded screenshots and observations. Replay inspects past evidence; Rerun starts a fresh live Chromium session.
+        </p>
+      </div>
+
+      {error && (
+        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-2 text-xs text-rose-200">
+          {error}
+        </div>
+      )}
+
+      <div className="grid gap-5 lg:grid-cols-12">
+        <GlowCard className="p-3 lg:col-span-4 max-h-[680px] overflow-y-auto">
+          <p className="px-2 pb-2 text-[10px] font-semibold uppercase tracking-wider text-[#A3A3A3]">
+            Persisted Runs ({tasks.length})
+          </p>
+          {tasks.length === 0 ? (
+            <div className="py-10 text-center text-xs text-[#A3A3A3]">
+              No recorded runs yet.
+            </div>
+          ) : (
+            <div className="space-y-1.5">
+              {tasks.map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setSelectedId(t.id)}
+                  className={`w-full rounded-xl border p-3 text-left transition-all duration-150 ${
+                    selectedId === t.id
+                      ? "border-[#3B82F6]/60 bg-gradient-to-r from-[#3B82F6]/20 to-[#8B5CF6]/20 shadow-[0_0_15px_rgba(59,130,246,0.2)]"
+                      : "border-[#525252]/40 bg-[#000000]/40 hover:bg-[#525252]/20"
+                  }`}
+                >
+                  <div className="mb-1 flex items-center justify-between gap-2">
+                    <StatusBadge status={t.status} />
+                    <span className="font-mono text-[10px] text-[#A3A3A3]">
+                      {new Date(t.created_at).toLocaleDateString()}
+                    </span>
+                  </div>
+                  <p className="truncate text-xs font-semibold text-white">
+                    {t.short_title || t.instruction}
+                  </p>
+                  <p className="line-clamp-1 text-[11px] text-[#A3A3A3]">{t.instruction}</p>
+                </button>
+              ))}
+            </div>
+          )}
+        </GlowCard>
+
+        <GlowCard className="p-5 lg:col-span-8">
+          {!detail ? (
+            <div className="flex h-64 flex-col items-center justify-center text-xs text-[#A3A3A3]">
+              <History className="mb-2 h-8 w-8 text-[#525252]" />
+              Select a recorded task to step through its execution replay.
+            </div>
+          ) : (
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[#525252]/40 pb-3">
+                <div className="min-w-0 flex-1">
+                  <div className="mb-1 flex flex-wrap items-center gap-2">
+                    <span className="rounded-lg border border-[#8B5CF6]/50 bg-[#8B5CF6]/15 px-2 py-0.5 text-[10px] font-semibold uppercase text-white">
+                      Recorded Replay
+                    </span>
+                    <StatusBadge status={detail.status} />
+                    <span className="font-mono text-[10px] text-[#A3A3A3]">
+                      {new Date(detail.created_at).toLocaleString()}
+                    </span>
+                  </div>
+                  <p className="text-sm font-medium text-white">{detail.instruction}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onRerunTask(detail.id)}
+                  className="btn-primary px-3.5 py-1.5 text-xs font-semibold"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  Rerun Live
+                </button>
+              </div>
+
+              {steps.length === 0 ? (
+                <p className="py-8 text-center text-xs text-[#A3A3A3]">
+                  No steps were recorded for this task.
+                </p>
+              ) : (
+                <>
+                  <div className="flex items-center justify-between gap-3 rounded-xl border border-[#525252]/40 bg-[#000000]/60 px-3.5 py-2">
+                    <button
+                      type="button"
+                      disabled={stepCursor === 0}
+                      onClick={() => setStepCursor((c) => Math.max(0, c - 1))}
+                      className="btn-secondary px-3 py-1 text-xs"
+                    >
+                      <ChevronLeft className="h-3.5 w-3.5" />
+                      Prev
+                    </button>
+                    <div className="flex-1 px-2">
+                      <input
+                        type="range"
+                        min={0}
+                        max={Math.max(0, steps.length - 1)}
+                        value={stepCursor}
+                        onChange={(e) => setStepCursor(Number(e.target.value))}
+                        className="w-full accent-[#3B82F6]"
+                      />
+                      <p className="text-center font-mono text-[10px] text-[#A3A3A3]">
+                        Step {stepCursor + 1} of {steps.length}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={stepCursor >= steps.length - 1}
+                      onClick={() => setStepCursor((c) => Math.min(steps.length - 1, c + 1))}
+                      className="btn-secondary px-3 py-1 text-xs"
+                    >
+                      Next
+                      <ChevronRight className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+
+                  {activeStep && (
+                    <div className="space-y-3 rounded-2xl border border-[#525252]/40 bg-[#000000]/40 p-4">
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <span className="font-mono font-semibold text-[#3B82F6]">
+                          Step #{activeStep.step_index}
+                        </span>
+                        <span className="rounded-lg border border-[#525252]/50 bg-[#000000]/60 px-2 py-0.5 font-mono text-[10px] text-[#C4B5FD]">
+                          {activeStep.tool_name || activeStep.action_type}
+                        </span>
+                        <StatusBadge status={activeStep.status} />
+                        <span className="ml-auto font-mono text-[10px] text-[#A3A3A3]">
+                          {new Date(activeStep.timestamp).toLocaleTimeString()}
+                        </span>
+                      </div>
+                      <p className="text-sm text-white font-medium">{activeStep.description}</p>
+                      {activeStep.url && (
+                        <p className="font-mono text-[11px] text-[#3B82F6] break-all">
+                          URL: {activeStep.url}
+                        </p>
+                      )}
+                      {activeStep.reason && (
+                        <p className="text-xs text-[#A3A3A3]">
+                          <span className="font-medium text-white">Reasoning:</span> {activeStep.reason}
+                        </p>
+                      )}
+                      {activeStep.screenshot_path ? (
+                        <div className="overflow-hidden rounded-xl border border-[#525252]/40 bg-[#000000]/60">
+                          <AuthImage
+                            src={activeStep.screenshot_path}
+                            alt={`Replay step ${activeStep.step_index}`}
+                            className="max-h-96 w-full object-contain"
+                          />
+                        </div>
+                      ) : (
+                        <div className="rounded-xl border border-dashed border-[#525252]/40 py-6 text-center text-xs text-[#A3A3A3]">
+                          No screenshot captured for this step.
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </>
+              )}
+
+              {Array.isArray(detail.additional_instructions) &&
+                detail.additional_instructions.length > 0 && (
+                  <div className="border-t border-[#525252]/40 pt-3.5">
+                    <p className="mb-2 text-[10px] font-semibold uppercase tracking-wider text-[#93C5FD]">
+                      Additional Instructions ({detail.additional_instructions.length})
+                    </p>
+                    <div className="space-y-1.5">
+                      {detail.additional_instructions.map((item) => (
+                        <div
+                          key={item.id}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#525252]/40 bg-[#000000]/40 px-3.5 py-2 text-xs"
+                        >
+                          <span className="text-white">{item.text}</span>
+                          <span className="font-mono text-[10px] text-[#A3A3A3]">
+                            {new Date(item.created_at).toLocaleString()}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+              {detail.approvals && detail.approvals.length > 0 && (
+                <div className="border-t border-[#525252]/40 pt-3.5">
+                  <p className="mb-2 flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-[#FCD34D]">
+                    <ShieldCheck className="h-3.5 w-3.5" />
+                    Approval Decisions ({detail.approvals.length})
+                  </p>
+                  <div className="space-y-1.5">
+                    {detail.approvals.map((a) => (
+                      <div
+                        key={a.id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#525252]/40 bg-[#000000]/40 px-3.5 py-2 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <p className="text-white">{a.description}</p>
+                          <p className="font-mono text-[10px] text-[#A3A3A3]">
+                            Requested: {new Date(a.created_at).toLocaleString()}
+                            {a.decided_at ? ` • Decided: ${new Date(a.decided_at).toLocaleString()}` : ""}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <StatusBadge status={a.status} />
+                          {a.reason && <span className="text-[#A3A3A3]">({a.reason})</span>}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </GlowCard>
+      </div>
+    </div>
+  );
+}

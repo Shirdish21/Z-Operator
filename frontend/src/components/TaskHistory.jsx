@@ -1,10 +1,10 @@
 import React from "react";
 
 const STATUS_DOTS = {
-  running: "bg-[#00E5FF] shadow-[0_0_8px_#00E5FF]",
-  paused: "bg-[#A855F7] shadow-[0_0_8px_#A855F7]",
+  running: "bg-[#3B82F6] shadow-[0_0_8px_#3B82F6]",
+  paused: "bg-amber-400 shadow-[0_0_8px_#fbbf24]",
   completed: "bg-emerald-400 shadow-[0_0_8px_#34d399]",
-  partial: "bg-amber-400 shadow-[0_0_8px_#fbbf24]",
+  partial: "bg-teal-400 shadow-[0_0_8px_#2dd4bf]",
   failed: "bg-rose-500 shadow-[0_0_8px_#f43f5e]",
 };
 
@@ -26,21 +26,21 @@ export default function TaskHistory({ tasks, activeTaskId, onSelect, onRefresh }
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="mb-3 flex items-center justify-between px-1">
-        <span className="text-[11px] font-semibold uppercase tracking-[0.14em] text-gray-400">
+        <span className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#A3A3A3]">
           Task History
         </span>
         <button
           type="button"
           onClick={onRefresh}
           title="Refresh task history"
-          className="rounded px-2 py-0.5 text-[11px] text-gray-400 transition hover:bg-white/[0.06] hover:text-cyan-300"
+          className="rounded-lg px-2 py-0.5 text-[11px] text-[#A3A3A3] transition hover:bg-[#525252]/30 hover:text-white"
         >
           Refresh
         </button>
       </div>
 
       {tasks.length === 0 ? (
-        <div className="rounded-lg border border-dashed border-white/10 p-4 text-center text-xs text-gray-500">
+        <div className="rounded-xl border border-dashed border-[#525252]/40 p-4 text-center text-xs text-[#A3A3A3]">
           No tasks recorded yet.
         </div>
       ) : (
@@ -53,10 +53,10 @@ export default function TaskHistory({ tasks, activeTaskId, onSelect, onRefresh }
                 <button
                   type="button"
                   onClick={() => onSelect(task.id)}
-                  className={`w-full rounded-lg border px-3 py-2.5 text-left transition ${
+                  className={`w-full rounded-xl border px-3.5 py-2.5 text-left transition ${
                     isActive
-                      ? "border-[#00E5FF]/50 bg-[#00E5FF]/10 shadow-[0_0_16px_rgba(0,229,255,0.16)]"
-                      : "border-white/[0.06] bg-white/[0.02] hover:border-white/[0.15] hover:bg-white/[0.05]"
+                      ? "border-[#3B82F6] bg-[#3B82F6]/10 shadow-[0_0_15px_rgba(59,130,246,0.18)]"
+                      : "border-[#525252]/40 bg-[#000000]/40 hover:border-[#525252]/70 hover:bg-[#525252]/20"
                   }`}
                 >
                   <div className="flex items-start gap-2.5">
@@ -65,10 +65,10 @@ export default function TaskHistory({ tasks, activeTaskId, onSelect, onRefresh }
                       title={task.status}
                     />
                     <div className="min-w-0 flex-1">
-                      <p className="truncate text-xs font-medium text-[#E5E7EB]">
+                      <p className="truncate text-xs font-medium text-white">
                         {task.instruction}
                       </p>
-                      <div className="mt-1 flex items-center justify-between text-[10px] text-gray-500">
+                      <div className="mt-1 flex items-center justify-between text-[10px] text-[#A3A3A3]">
                         <span className="capitalize">{task.status}</span>
                         <span>{relativeTime(task.created_at)}</span>
                       </div>

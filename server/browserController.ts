@@ -1,0 +1,1625 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import type { Browser, BrowserContext, Page, Route } from "playwright-core";
+import { launchChromiumBrowser } from "./chromiumRuntime.ts";
+import {
+  classifyPageType,
+  detectAccessBlockedPage,
+  unwrapAndNormalizeUrl,
+} from "./researchUtils.ts";
+import { validateNavigationUrl } from "./urlSafety.ts";
+import type { BrowserSessionInfo, BrowserTabInfo } from "./types.ts";
+
+export interface InteractiveElement {
+  ref: string;
+  tag: string;
+  role: string;
+  type: string;
+  label: string;
+  text: string;
+  href?: string;
+  name?: string;
+  placeholder?: string;
+  value?: string;
+  checked?: boolean;
+  disabled?: boolean;
+  options?: string[];
+  context?: string;
+}
+
+export interface PageObservation {
+  url: string;
+  title: string;
+  tabs: BrowserTabInfo[];
+  visibleText: string;
+  interactiveElements: InteractiveElement[];
+  tables: Array<{
+    headers: string[];
+    rows: Array<Record<string, string>>;
+    rowCount: number;
+  }>;
+  repeatedItems: Array<Record<string, string>>;
+  paginationHints: Array<{ ref: string; text: string; href?: string }>;
+  forms: Array<{
+    id: string;
+    action: string;
+    method: string;
+    fields: Array<{ ref: string; name: string; label: string; type: string; value: string }>;
+  }>;
+  authChallengeDetected: string | null;
+  accessBlockedReason: string | null;
+  canonicalUrl: string | null;
+  metaTags: Record<string, string>;
+  structuredData: Array<Record<string, unknown>>;
+  priceHints: string[];
+  pageType: "search_results" | "listing" | "detail" | "homepage" | "blocked" | "unknown";
+  consoleErrors: string[];
+  networkErrors: string[];
+}
+
+export interface ManagedBrowserSession {
+  id: string;
+  taskId: string | null;
+  ownerId: string;
+  browser: Browser;
+  context: BrowserContext;
+  pages: Page[];
+  activePageIndex: number;
+  status: BrowserSessionInfo["status"];
+  browserVersion: string | null;
+  createdAt: string;
+  lastActivityAt: string;
+  expiresAt: string;
+  idleTtlMs: number;
+  blockPrivateNetworks: boolean;
+  appPort: number;
+  visitedUrls: Set<string>;
+  suppressAutoTrackCount: number;
+  consoleErrors: string[];
+  networkErrors: string[];
+  lastPreviewBuffer?: Buffer;
+  lastPreviewAt?: number;
+  previewInFlight?: Promise<Buffer> | null;
+  ttlTimer?: ReturnType<typeof setTimeout>;
+}
+
+const DEFAULT_SESSION_TTL_MS = 10 * 60 * 1000; // 10 minutes default TTL
+const HUMAN_PAUSE_GRACE_MS = 5 * 60 * 1000; // extra grace during manual takeover/auth before abandoned-session cleanup
+const MAX_CONSOLE_ERRORS = 20;
+const sessions = new Map<string, ManagedBrowserSession>();
+
+function touchSession(session: ManagedBrowserSession, ttlMs?: number): void {
+  const baseTtl = ttlMs ?? session.idleTtlMs ?? DEFAULT_SESSION_TTL_MS;
+  const effectiveTtl =
+    session.status === "manual_takeover" || session.status === "paused"
+      ? baseTtl + HUMAN_PAUSE_GRACE_MS
+      : baseTtl;
+  session.lastActivityAt = new Date().toISOString();
+  session.expiresAt = new Date(Date.now() + effectiveTtl).toISOString();
+  if (session.ttlTimer) clearTimeout(session.ttlTimer);
+  session.ttlTimer = setTimeout(() => {
+    void closeBrowserSession(session.id, "expired");
+  }, effectiveTtl);
+}
+
+function getActivePage(session: ManagedBrowserSession): Page {
+  const validPages = session.pages.filter((p) => !p.isClosed());
+  session.pages = validPages;
+  if (validPages.length === 0) {
+    throw new Error("No open browser tabs remain in this session.");
+  }
+  if (session.activePageIndex >= validPages.length) {
+    session.activePageIndex = validPages.length - 1;
+  }
+  return validPages[session.activePageIndex];
+}
+
+export async function waitForPageSettle(
+  session: ManagedBrowserSession,
+  timeoutMs = 3_500
+): Promise<{ url: string; title: string }> {
+  touchSession(session);
+  const initialPage = getActivePage(session);
+  await initialPage.waitForLoadState("domcontentloaded", { timeout: timeoutMs }).catch(() => {});
+  await initialPage
+    .waitForLoadState("networkidle", { timeout: Math.min(timeoutMs, 900) })
+    .catch(() => {});
+  await initialPage.waitForTimeout(80).catch(() => {});
+  const currentPage = getActivePage(session);
+  if (currentPage !== initialPage) {
+    await currentPage.waitForLoadState("domcontentloaded", { timeout: timeoutMs }).catch(() => {});
+    await currentPage
+      .waitForLoadState("networkidle", { timeout: Math.min(timeoutMs, 800) })
+      .catch(() => {});
+  }
+  return {
+    url: currentPage.url(),
+    title: await currentPage.title().catch(() => ""),
+  };
+}
+
+function attachPageListeners(session: ManagedBrowserSession, page: Page): void {
+  page.on("console", (msg) => {
+    if (msg.type() === "error") {
+      session.consoleErrors.push(msg.text().slice(0, 240));
+      if (session.consoleErrors.length > MAX_CONSOLE_ERRORS) {
+        session.consoleErrors.shift();
+      }
+    }
+  });
+  page.on("requestfailed", (req) => {
+    const failure = req.failure()?.errorText || "failed";
+    if (!failure.includes("ERR_ABORTED")) {
+      session.networkErrors.push(`${req.method()} ${req.url().slice(0, 140)} -> ${failure}`);
+      if (session.networkErrors.length > MAX_CONSOLE_ERRORS) {
+        session.networkErrors.shift();
+      }
+    }
+  });
+  page.on("close", () => {
+    session.pages = session.pages.filter((p) => p !== page && !p.isClosed());
+    if (session.activePageIndex >= session.pages.length) {
+      session.activePageIndex = Math.max(0, session.pages.length - 1);
+    }
+  });
+}
+
+async function installSsrfRouteGuard(
+  context: BrowserContext,
+  blockPrivateNetworks: boolean,
+  appPort: number
+): Promise<void> {
+  await context.route("**/*", async (route: Route) => {
+    try {
+      const reqUrl = route.request().url();
+      if (
+        reqUrl.startsWith("data:") ||
+        reqUrl.startsWith("blob:") ||
+        reqUrl === "about:blank"
+      ) {
+        await route.continue();
+        return;
+      }
+      const resourceType = route.request().resourceType();
+      if (resourceType === "document") {
+        const check = await validateNavigationUrl(reqUrl, {
+          blockPrivateNetworks,
+          appPort,
+          allowLocalDemo: true,
+        });
+        if (!check.allowed) {
+          await route.abort("blockedbyclient");
+          return;
+        }
+      } else if (blockPrivateNetworks) {
+        try {
+          const parsed = new URL(reqUrl);
+          if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+            const check = await validateNavigationUrl(reqUrl, {
+              blockPrivateNetworks,
+              appPort,
+              allowLocalDemo: true,
+            });
+            if (!check.allowed) {
+              await route.abort("blockedbyclient");
+              return;
+            }
+          }
+        } catch {
+          await route.abort("blockedbyclient");
+          return;
+        }
+      }
+      await route.continue();
+    } catch {
+      // Ignore route errors caused by a tab/context closing mid-request
+    }
+  });
+}
+
+function pruneDisconnectedSessions(): void {
+  for (const [id, session] of sessions.entries()) {
+    const alive = session.browser.isConnected() && session.pages.some((p) => !p.isClosed());
+    if (!alive || session.status === "closed" || session.status === "expired") {
+      if (session.ttlTimer) clearTimeout(session.ttlTimer);
+      sessions.delete(id);
+    }
+  }
+}
+
+export async function createBrowserSession(options: {
+  ownerId: string;
+  taskId: string | null;
+  blockPrivateNetworks?: boolean;
+  appPort?: number;
+  maxConcurrentSessions?: number;
+  launchTimeoutMs?: number;
+  sessionTtlMs?: number;
+}): Promise<ManagedBrowserSession> {
+  pruneDisconnectedSessions();
+  const maxConcurrent = options.maxConcurrentSessions ?? 2;
+  const activeOwnerCount = Array.from(sessions.values()).filter(
+    (s) =>
+      s.ownerId === options.ownerId &&
+      (s.status === "active" || s.status === "paused" || s.status === "manual_takeover")
+  ).length;
+  if (activeOwnerCount >= maxConcurrent) {
+    throw new Error(
+      `Concurrent browser session limit reached (${activeOwnerCount}/${maxConcurrent}). Terminate an existing session or wait for a running task to finish.`
+    );
+  }
+
+  const { browser } = await launchChromiumBrowser(options.launchTimeoutMs ?? 30_000);
+  const blockPrivateNetworks = options.blockPrivateNetworks ?? true;
+  const appPort = options.appPort ?? Number(process.env.PORT || 3000);
+  const idleTtlMs = Math.max(options.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS, DEFAULT_SESSION_TTL_MS);
+
+  let context: BrowserContext | null = null;
+  let page: Page | null = null;
+  try {
+    context = await browser.newContext({
+      viewport: { width: 1280, height: 800 },
+      locale: "en-IN",
+      userAgent:
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+      ignoreHTTPSErrors: false,
+    });
+    await context.addInitScript(() => {
+      try {
+        Object.defineProperty(navigator, "webdriver", { get: () => undefined });
+      } catch {
+        // Ignore non-configurable environments
+      }
+    });
+    await installSsrfRouteGuard(context, blockPrivateNetworks, appPort);
+
+    page = await context.newPage();
+  } catch (setupErr) {
+    if (context) {
+      await context.close().catch(() => {});
+    }
+    await browser.close().catch(() => {});
+    throw setupErr;
+  }
+
+  const id = crypto.randomUUID();
+  const now = new Date().toISOString();
+
+  const session: ManagedBrowserSession = {
+    id,
+    taskId: options.taskId,
+    ownerId: options.ownerId,
+    browser,
+    context,
+    pages: [page],
+    activePageIndex: 0,
+    status: "active",
+    browserVersion: browser.version(),
+    createdAt: now,
+    lastActivityAt: now,
+    expiresAt: new Date(Date.now() + idleTtlMs).toISOString(),
+    idleTtlMs,
+    blockPrivateNetworks,
+    appPort,
+    visitedUrls: new Set<string>(),
+    suppressAutoTrackCount: 0,
+    consoleErrors: [],
+    networkErrors: [],
+    previewInFlight: null,
+  };
+
+  attachPageListeners(session, page);
+  context.on("page", (newPage) => {
+    if (session.suppressAutoTrackCount > 0) return;
+    if (!session.pages.includes(newPage)) {
+      session.pages.push(newPage);
+      attachPageListeners(session, newPage);
+      session.activePageIndex = session.pages.length - 1;
+    }
+  });
+  browser.on("disconnected", () => {
+    if (session.ttlTimer) clearTimeout(session.ttlTimer);
+    if (session.status !== "expired") {
+      session.status = "closed";
+    }
+    sessions.delete(session.id);
+  });
+
+  touchSession(session);
+  sessions.set(id, session);
+  return session;
+}
+
+export function getBrowserSession(sessionId: string): ManagedBrowserSession | null {
+  const session = sessions.get(sessionId);
+  if (!session) return null;
+  if (!session.browser.isConnected() || !session.pages.some((p) => !p.isClosed())) {
+    if (session.ttlTimer) clearTimeout(session.ttlTimer);
+    sessions.delete(sessionId);
+    return null;
+  }
+  return session;
+}
+
+function readTitleWithTimeout(page: Page, timeoutMs = 1500): Promise<string> {
+  return Promise.race([
+    page.title().catch(() => ""),
+    new Promise<string>((resolve) => setTimeout(() => resolve(""), timeoutMs)),
+  ]);
+}
+
+export async function listBrowserSessionsForOwner(
+  ownerId: string
+): Promise<BrowserSessionInfo[]> {
+  pruneDisconnectedSessions();
+  const result: BrowserSessionInfo[] = [];
+  for (const session of sessions.values()) {
+    if (session.ownerId !== ownerId) continue;
+    const tabs: BrowserTabInfo[] = [];
+    let currentUrl: string | null = null;
+    let pageTitle: string | null = null;
+    for (let i = 0; i < session.pages.length; i++) {
+      const p = session.pages[i];
+      if (p.isClosed()) continue;
+      const title = await readTitleWithTimeout(p, 1500);
+      const url = p.url();
+      const active = i === session.activePageIndex;
+      if (active) {
+        currentUrl = url;
+        pageTitle = title;
+      }
+      tabs.push({ index: i, title, url, active });
+    }
+    result.push({
+      id: session.id,
+      task_id: session.taskId,
+      owner_id: session.ownerId,
+      status: session.status,
+      browser_version: session.browserVersion,
+      current_url: currentUrl,
+      page_title: pageTitle,
+      tabs,
+      created_at: session.createdAt,
+      last_activity_at: session.lastActivityAt,
+      expires_at: session.expiresAt,
+    });
+  }
+  return result;
+}
+
+export async function closeBrowserSession(
+  sessionId: string,
+  reason: "closed" | "expired" = "closed"
+): Promise<boolean> {
+  const session = sessions.get(sessionId);
+  if (!session) return false;
+  if (session.ttlTimer) clearTimeout(session.ttlTimer);
+  session.status = reason;
+  sessions.delete(sessionId);
+  try {
+    await session.context.close();
+  } catch {
+    // Ignore teardown errors
+  }
+  try {
+    await session.browser.close();
+  } catch {
+    // Ignore teardown errors
+  }
+  return true;
+}
+
+export function setSessionStatus(
+  sessionId: string,
+  status: BrowserSessionInfo["status"]
+): void {
+  const session = sessions.get(sessionId);
+  if (!session) return;
+  session.status = status;
+  touchSession(session);
+}
+
+export async function navigatePage(
+  session: ManagedBrowserSession,
+  rawUrl: string,
+  timeoutMs = 20_000
+): Promise<{ url: string; title: string; status: number | null }> {
+  const check = await validateNavigationUrl(rawUrl, {
+    blockPrivateNetworks: session.blockPrivateNetworks,
+    appPort: session.appPort,
+    allowLocalDemo: true,
+  });
+  if (!check.allowed || !check.normalizedUrl) {
+    throw new Error(check.reason || `Blocked navigation URL: ${rawUrl}`);
+  }
+  touchSession(session);
+  const page = getActivePage(session);
+  const resp = await page.goto(check.normalizedUrl, {
+    waitUntil: "domcontentloaded",
+    timeout: timeoutMs,
+  });
+  await page.waitForLoadState("networkidle", { timeout: 900 }).catch(() => {});
+  let title = await page.title().catch(() => "");
+  const status = resp ? resp.status() : null;
+  if (status === 202 && !title) {
+    await page.waitForTimeout(800).catch(() => {});
+    title = await page.title().catch(() => "");
+  }
+  const finalUrl = page.url();
+  if (finalUrl && /^https?:\/\//i.test(finalUrl)) {
+    session.visitedUrls.add(unwrapAndNormalizeUrl(finalUrl));
+  }
+  return { url: finalUrl, title, status };
+}
+
+export async function openNewTab(
+  session: ManagedBrowserSession,
+  url?: string
+): Promise<{ tabIndex: number; url: string; title: string }> {
+  touchSession(session);
+  const page = await session.context.newPage();
+  if (!session.pages.includes(page)) {
+    session.pages.push(page);
+    attachPageListeners(session, page);
+  }
+  session.activePageIndex = session.pages.indexOf(page);
+  if (url) {
+    const nav = await navigatePage(session, url);
+    return { tabIndex: session.activePageIndex, url: nav.url, title: nav.title };
+  }
+  return { tabIndex: session.activePageIndex, url: page.url(), title: "" };
+}
+
+export async function switchTab(
+  session: ManagedBrowserSession,
+  index: number
+): Promise<{ tabIndex: number; url: string; title: string }> {
+  touchSession(session);
+  const validPages = session.pages.filter((p) => !p.isClosed());
+  session.pages = validPages;
+  if (index < 0 || index >= validPages.length) {
+    throw new Error(`Tab index ${index} out of bounds (open tabs: ${validPages.length}).`);
+  }
+  session.activePageIndex = index;
+  const page = validPages[index];
+  await page.bringToFront();
+  return { tabIndex: index, url: page.url(), title: await page.title().catch(() => "") };
+}
+
+export async function observePage(
+  session: ManagedBrowserSession,
+  options?: { waitForSettle?: boolean; settleTimeoutMs?: number }
+): Promise<PageObservation> {
+  if (options?.waitForSettle) {
+    await waitForPageSettle(session, options.settleTimeoutMs ?? 3_500);
+  }
+  touchSession(session);
+  const page = getActivePage(session);
+  try {
+    return await extractPageObservation(session, page, true);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/Execution context was destroyed|Cannot find context/i.test(msg)) {
+      await waitForPageSettle(session, 3_500);
+      return await extractPageObservation(session, getActivePage(session), true);
+    }
+    throw err;
+  }
+}
+
+async function extractPageObservation(
+  session: ManagedBrowserSession,
+  page: Page,
+  includeTabs = true
+): Promise<PageObservation> {
+  const tabs: BrowserTabInfo[] = [];
+  if (includeTabs) {
+    for (let i = 0; i < session.pages.length; i++) {
+      const p = session.pages[i];
+      if (p.isClosed()) continue;
+      tabs.push({
+        index: i,
+        title: await p.title().catch(() => ""),
+        url: p.url(),
+        active: i === session.activePageIndex,
+      });
+    }
+  }
+
+  const domSnapshot = (await page.evaluate(`(() => {
+    const MAX_ELEMENTS = 120;
+    function isVisible(el) {
+      if (!(el instanceof HTMLElement)) return false;
+      const style = window.getComputedStyle(el);
+      if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) {
+        return false;
+      }
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    }
+
+    function getLabel(el) {
+      const aria = el.getAttribute("aria-label");
+      if (aria) return aria.trim();
+      const id = el.getAttribute("id");
+      if (id) {
+        const lbl = document.querySelector('label[for="' + CSS.escape(id) + '"]');
+        if (lbl && lbl.textContent) return lbl.textContent.trim();
+      }
+      const parentLabel = el.closest("label");
+      if (parentLabel && parentLabel.textContent) return parentLabel.textContent.trim().slice(0, 80);
+      const placeholder = el.getAttribute("placeholder");
+      if (placeholder) return placeholder.trim();
+      const title = el.getAttribute("title");
+      if (title) return title.trim();
+      return "";
+    }
+
+    const PRIORITY_ACTION_RE = /\\b(add to cart|add to bag|add to basket|add item|buy now|proceed to checkout|go to cart|view cart|place order|add to wishlist|checkout)\\b/i;
+    const PRIORITY_ATTR_RE = /(add[-_ ]?to[-_ ]?(cart|bag|basket)|buy[-_ ]?now|checkout)/i;
+
+    function isPriorityCommerceEl(el) {
+      const text = ((el.textContent || "") + " " + (el.getAttribute("value") || "") + " " + (el.getAttribute("aria-label") || "") + " " + (el.getAttribute("title") || "")).replace(/\\s+/g, " ").trim();
+      const attrs = (el.getAttribute("id") || "") + " " + (el.getAttribute("name") || "") + " " + (el.getAttribute("data-testid") || "");
+      return PRIORITY_ACTION_RE.test(text) || PRIORITY_ATTR_RE.test(attrs);
+    }
+
+    function getNearbyProductContext(el) {
+      const container = el.closest(
+        'article, li, [data-component-type="s-search-result"], [data-asin], [data-id], [class*="product-card"], [class*="productCard"], [class*="product-item"], [class*="product"], [class*="buybox"], [id*="buybox"], [id*="ppd"], [role="listitem"]'
+      );
+      if (!container) return "";
+      const heading = container.querySelector('h1, h2, h3, h4, #productTitle, [class*="title"], [class*="Title"], [class*="name"], [class*="Name"]');
+      const raw = heading && heading.textContent ? heading.textContent : container.textContent || "";
+      const cleaned = raw.replace(/\\s+/g, " ").trim();
+      return cleaned && cleaned.length > 2 ? cleaned.slice(0, 80) : "";
+    }
+
+    const interactiveSelector =
+      'a[href], button, input, textarea, select, [role="button"], [role="link"], [role="checkbox"], [role="radio"], [role="tab"]';
+    const allInteractive = Array.from(document.querySelectorAll(interactiveSelector));
+    const visibleEls = [];
+    for (const el of allInteractive) {
+      if (isVisible(el)) visibleEls.push(el);
+    }
+
+    // Reserve slots for commerce action buttons so mega-menus/headers never push "Add to Cart" out of view
+    const prioritySet = new Set();
+    const priorityEls = [];
+    for (const el of visibleEls) {
+      if (isPriorityCommerceEl(el)) {
+        prioritySet.add(el);
+        priorityEls.push(el);
+      }
+      if (priorityEls.length >= 30) break;
+    }
+
+    const regularLimit = Math.max(0, MAX_ELEMENTS - priorityEls.length);
+    const chosenSet = new Set(priorityEls);
+    let regularCount = 0;
+    for (const el of visibleEls) {
+      if (chosenSet.has(el)) continue;
+      if (regularCount >= regularLimit) break;
+      chosenSet.add(el);
+      regularCount++;
+    }
+
+    const chosenEls = visibleEls.filter(function (el) { return chosenSet.has(el); }).slice(0, MAX_ELEMENTS);
+    const interactiveElements = [];
+
+    let refIdx = 1;
+    for (const el of chosenEls) {
+      const ref = "e" + (refIdx++);
+      el.setAttribute("data-zop-ref", ref);
+      const tag = el.tagName.toLowerCase();
+      const isPassword = tag === "input" && (el.type || "").toLowerCase() === "password";
+      const role = el.getAttribute("role") || (tag === "a" ? "link" : tag === "button" ? "button" : tag);
+      const item = {
+        ref,
+        tag,
+        role,
+        type: (el.getAttribute("type") || "").toLowerCase(),
+        label: getLabel(el).slice(0, 80),
+        text: (el.textContent || "").replace(/\\s+/g, " ").trim().slice(0, 90),
+      };
+      if (tag === "a") item.href = el.href || el.getAttribute("href") || undefined;
+      if (el.getAttribute("name")) item.name = el.getAttribute("name") || undefined;
+      if (el.getAttribute("placeholder")) item.placeholder = el.getAttribute("placeholder") || undefined;
+      if (tag === "input" || tag === "textarea" || tag === "select") {
+        item.value = isPassword ? "[REDACTED]" : String(el.value || "").slice(0, 120);
+        if (el.type === "checkbox" || el.type === "radio") {
+          item.checked = Boolean(el.checked);
+        }
+      }
+      if (el.disabled) item.disabled = true;
+      if (tag === "select") {
+        item.options = Array.from(el.options)
+          .slice(0, 20)
+          .map(function (o) { return (o.text || "").trim() || o.value; });
+      }
+      if (prioritySet.has(el)) {
+        const ctx = getNearbyProductContext(el);
+        if (ctx) item.context = ctx;
+      }
+      interactiveElements.push(item);
+    }
+
+    const tables = Array.from(document.querySelectorAll("table"))
+      .slice(0, 5)
+      .map(function (table) {
+        const headerCells = Array.from(table.querySelectorAll("thead th"));
+        const fallbackHeaderRow = headerCells.length === 0 ? table.querySelector("tr") : null;
+        const headers = (
+          headerCells.length > 0
+            ? headerCells
+            : fallbackHeaderRow
+              ? Array.from(fallbackHeaderRow.querySelectorAll("th, td"))
+              : []
+        ).map(function (cell, i) {
+          return (cell.textContent || "").replace(/\\s+/g, " ").trim() || ("col_" + (i + 1));
+        });
+
+        const bodyRows = Array.from(table.querySelectorAll("tbody tr"));
+        const allRows =
+          bodyRows.length > 0
+            ? bodyRows
+            : Array.from(table.querySelectorAll("tr")).slice(headerCells.length === 0 ? 1 : 0);
+
+        const rows = allRows
+          .slice(0, 150)
+          .map(function (tr) {
+            const cells = Array.from(tr.querySelectorAll("td, th")).map(function (c) {
+              return (c.textContent || "").replace(/\\s+/g, " ").trim();
+            });
+            const obj = {};
+            cells.forEach(function (val, idx) {
+              const key = headers[idx] || ("col_" + (idx + 1));
+              obj[key] = val;
+            });
+            return obj;
+          })
+          .filter(function (r) {
+            return Object.values(r).some(function (v) { return v.length > 0; });
+          });
+
+        return { headers, rows, rowCount: rows.length };
+      })
+      .filter(function (t) { return t.rowCount > 0; });
+
+    const PRICE_REGEX = /(?:₹|INR|Rs\\.?|\\$|US\\$|EUR|€|GBP|£|AED|SGD|CA\\$|AU\\$)\\s*[\\d,]+(?:\\.\\d{1,2})?/gi;
+
+    function extractCardMetrics(text) {
+      const prices = Array.from(text.matchAll(PRICE_REGEX)).map(function (m) { return m[0].trim(); });
+      const discountMatch = text.match(/(\\d{1,2}%\\s*off|-\\d{1,2}%|save\\s+[^\\s,;]+)/i);
+      const ratingMatch = text.match(/(\\d\\.\\d)\\s*(?:out of 5|\\/5|stars?)?/i);
+      const reviewMatch = text.match(/([\\d,]+)\\s*(?:ratings?|reviews?)/i);
+      const availMatch = text.match(/\\b(in stock|out of stock|currently unavailable|sold out|notify me|pre-order|available)\\b/i);
+      return {
+        price: prices[0] || "",
+        original_price: prices.length > 1 ? prices[1] : "",
+        discount: discountMatch ? discountMatch[1].trim() : "",
+        rating: ratingMatch ? ratingMatch[1] : "",
+        reviews: reviewMatch ? reviewMatch[1] : "",
+        availability: availMatch ? availMatch[1].trim() : "",
+      };
+    }
+
+    // Score candidate repeating containers generically (no hardcoded site rules)
+    const candidateSelectors = [
+      "[role='listitem'][data-asin]:not([data-asin=''])",
+      ".s-result-item[data-asin]:not([data-asin=''])",
+      "div.algo",
+      "li.b_algo",
+      "ol.searchCenterMiddle > li",
+      "ol#b_results > li",
+      "[data-testid*='product']",
+      "[data-testid*='item']",
+      "[data-testid*='card']",
+      "[role='listitem']",
+      "article",
+      "[class*='product-card']",
+      "[class*='productCard']",
+      "[class*='algo']",
+      "[class*='result']",
+      "[class*='card']",
+      "[class*='listing']",
+      "[class*='product']",
+      "ol > li",
+      "ul > li",
+    ];
+    let bestItems = [];
+    let bestScore = 0;
+
+    for (const sel of candidateSelectors) {
+      const nodes = Array.from(document.querySelectorAll(sel)).filter(isVisible);
+      if (nodes.length < 2 || nodes.length > 120) continue;
+      const items = [];
+      const acceptedNodes = [];
+      let withLink = 0;
+      let withPrice = 0;
+      for (let idx = 0; idx < nodes.length && items.length < 40; idx++) {
+        const node = nodes[idx];
+        // Skip nested duplicate elements inside an already-accepted item container
+        if (acceptedNodes.some(function (prev) { return prev.contains(node); })) continue;
+        const text = (node.innerText || node.textContent || "").replace(/\\s+/g, " ").trim();
+        if (text.length < 18 || text.length > 1600) continue;
+        const heading = node.querySelector("h1, h2, h3, h4, [data-testid*='title'], [data-testid*='name'], [class*='title'], [class*='name'], strong");
+        const links = Array.from(node.querySelectorAll("a[href]")).filter(function (a) {
+          const href = a.getAttribute("href") || "";
+          return href && !href.startsWith("javascript:") && !href.startsWith("#");
+        });
+        const headingLink = node.querySelector("h2 a[href], h3 a[href], h1 a[href]");
+        const bestLink = headingLink || links.find(function (a) {
+          const t = (a.textContent || "").trim();
+          return t.length >= 6;
+        }) || links[0];
+        let title = (heading && heading.textContent ? heading.textContent : "").replace(/\\s+/g, " ").trim();
+        if (!title && bestLink) {
+          title = (bestLink.getAttribute("title") || bestLink.getAttribute("aria-label") || bestLink.textContent || "").replace(/\\s+/g, " ").trim();
+        }
+        const metrics = extractCardMetrics(text);
+        if (bestLink && bestLink.href) withLink++;
+        if (metrics.price) withPrice++;
+        const entry = {
+          index: String(items.length + 1),
+          title: title.slice(0, 180),
+          text: text.slice(0, 420),
+        };
+        if (bestLink && bestLink.href) entry.url = bestLink.href;
+        if (metrics.price) entry.price = metrics.price;
+        if (metrics.original_price) entry.original_price = metrics.original_price;
+        if (metrics.discount) entry.discount = metrics.discount;
+        if (metrics.rating) entry.rating = metrics.rating;
+        if (metrics.reviews) entry.reviews = metrics.reviews;
+        if (metrics.availability) entry.availability = metrics.availability;
+        acceptedNodes.push(node);
+        items.push(entry);
+      }
+      if (items.length < 2) continue;
+      // Favor lists that have direct links and visible prices (real product/search listings)
+      const score = items.length + withLink * 3 + withPrice * 5;
+      if (score > bestScore) {
+        bestScore = score;
+        bestItems = items;
+      }
+    }
+    const repeatedItems = bestItems;
+
+    const paginationHints = interactiveElements
+      .filter(function (el) {
+        const combined = (el.text + " " + el.label + " " + (el.href || "")).toLowerCase();
+        return (
+          (el.tag === "a" || el.tag === "button") &&
+          /\\b(next|next page|older|more|page\\s*\\d+|›|»|load more|show more)\\b/i.test(combined)
+        );
+      })
+      .slice(0, 12)
+      .map(function (el) { return { ref: el.ref, text: el.text || el.label, href: el.href }; });
+
+    const forms = Array.from(document.querySelectorAll("form"))
+      .slice(0, 6)
+      .map(function (form, i) {
+        return {
+          id: form.id || ("form_" + (i + 1)),
+          action: form.getAttribute("action") || "",
+          method: (form.getAttribute("method") || "get").toLowerCase(),
+          fields: Array.from(form.querySelectorAll("input, textarea, select"))
+            .slice(0, 15)
+            .map(function (f) {
+              const isPwd = (f.type || "").toLowerCase() === "password";
+              return {
+                ref: f.getAttribute("data-zop-ref") || "",
+                name: f.name || "",
+                label: getLabel(f).slice(0, 60),
+                type: (f.type || f.tagName.toLowerCase()).toLowerCase(),
+                value: isPwd ? "[REDACTED]" : String(f.value || "").slice(0, 80),
+              };
+            }),
+        };
+      });
+
+    const bodyText = (document.body ? document.body.innerText : "").replace(/\\s+/g, " ").trim();
+    const titleAndTop = (document.title + " " + bodyText.slice(0, 600)).trim();
+
+    function isLargeVisible(el) {
+      if (!isVisible(el)) return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width >= 20 && rect.height >= 20;
+    }
+
+    const captchaNodes = Array.from(
+      document.querySelectorAll(
+        "iframe[src*='recaptcha'], iframe[src*='hcaptcha'], iframe[src*='challenges.cloudflare'], .cf-turnstile, #captcha, [data-sitekey], [data-captcha]"
+      )
+    ).filter(function (el) {
+      if (!isLargeVisible(el)) return false;
+      if (el.closest(".grecaptcha-badge")) return false;
+      const src = (el.getAttribute("src") || "").toLowerCase();
+      if (src.includes("size=invisible") || src.includes("badge=")) return false;
+      return true;
+    });
+
+    const hasExplicitCaptchaText =
+      /\\b(verify you are human|complete the captcha|i am not a robot|are you a robot|please solve the captcha|performing security verification|checking your browser before accessing)\\b/i.test(
+        titleAndTop
+      ) ||
+      (/\\bsecurity check\\s+(required|needed|before continuing|to continue)\\b/i.test(titleAndTop) &&
+        !/\\bsecurity check\\s+(passed|complete|completed|succeeded)\\b/i.test(titleAndTop));
+
+    const visibleInputs = Array.from(document.querySelectorAll("input")).filter(isVisible);
+
+    const hasVisibleOtpInput = visibleInputs.some(function (inp) {
+      const autocomplete = (inp.getAttribute("autocomplete") || "").toLowerCase();
+      if (autocomplete === "one-time-code") return true;
+      const type = (inp.getAttribute("type") || "text").toLowerCase();
+      if (["hidden", "checkbox", "radio", "submit", "button", "file", "search"].includes(type)) {
+        return false;
+      }
+      const meta = [
+        inp.getAttribute("name") || "",
+        inp.getAttribute("id") || "",
+        inp.getAttribute("placeholder") || "",
+        inp.getAttribute("aria-label") || "",
+        getLabel(inp) || "",
+      ].join(" ");
+      return /\\b(otp|totp|2fa|mfa|verification[\\s_-]?code|security[\\s_-]?code|one[\\s_-]?time|passcode|auth[\\s_-]?code)\\b/i.test(
+        meta
+      );
+    });
+
+    const hasActiveMfaPrompt =
+      /\\b(enter (the|your) (6-digit |one-time |verification |security |2fa |mfa )?code|two-factor authentication (is )?required|multi-factor authentication (is )?required|check your authenticator app|approve the sign-in request|verify your identity to continue|please verify your login|one-time verification code sent)\\b/i.test(
+        titleAndTop
+      ) &&
+      !/\\b(verification (complete|completed|succeeded|successful)|authenticated successfully)\\b/i.test(
+        titleAndTop
+      );
+
+    const visiblePasswordInputs = visibleInputs.filter(function (inp) {
+      return (inp.getAttribute("type") || "").toLowerCase() === "password";
+    });
+    const isPasswordChangeOnly =
+      visiblePasswordInputs.length > 0 &&
+      visiblePasswordInputs.some(function (inp) {
+        const meta = [
+          inp.getAttribute("name") || "",
+          inp.getAttribute("id") || "",
+          inp.getAttribute("placeholder") || "",
+          getLabel(inp) || "",
+        ].join(" ");
+        return /\\b(current|old|new|confirm)\\s+password\\b/i.test(meta);
+      });
+    const hasLoginContext =
+      visiblePasswordInputs.length > 0 &&
+      !isPasswordChangeOnly &&
+      visiblePasswordInputs.some(function (inp) {
+        const form = inp.closest("form");
+        const scopeText = (
+          document.title +
+          " " +
+          (form ? form.innerText || "" : "") +
+          " " +
+          bodyText.slice(0, 500)
+        ).slice(0, 1200);
+        return /\\b(sign in|log in|login|sign-in|authenticate|welcome back|enter your password)\\b/i.test(
+          scopeText
+        );
+      });
+
+    let authChallengeDetected = null;
+    if (captchaNodes.length > 0 || hasExplicitCaptchaText) {
+      authChallengeDetected = "CAPTCHA or human verification challenge detected on this page.";
+    } else if (hasVisibleOtpInput || hasActiveMfaPrompt) {
+      authChallengeDetected = "MFA / one-time verification code prompt detected on this page.";
+    } else if (hasLoginContext) {
+      authChallengeDetected = "Sign-in form with password input detected.";
+    }
+
+    const canonicalLink = document.querySelector("link[rel='canonical']");
+    const canonicalUrl = canonicalLink ? (canonicalLink.getAttribute("href") || "").trim() || null : null;
+
+    const metaTags = {};
+    const wantedMeta = [
+      "description",
+      "og:title",
+      "og:url",
+      "og:description",
+      "og:type",
+      "product:price:amount",
+      "product:price:currency",
+      "product:availability",
+      "twitter:title",
+    ];
+    Array.from(document.querySelectorAll("meta[name], meta[property]")).forEach(function (m) {
+      const k = (m.getAttribute("property") || m.getAttribute("name") || "").toLowerCase().trim();
+      const v = (m.getAttribute("content") || "").trim();
+      if (k && v && wantedMeta.indexOf(k) !== -1 && !metaTags[k]) {
+        metaTags[k] = v.slice(0, 280);
+      }
+    });
+
+    const structuredData = [];
+    const jsonLdScripts = Array.from(document.querySelectorAll("script[type='application/ld+json']")).slice(0, 10);
+    function summarizeJsonLd(obj) {
+      if (!obj || typeof obj !== "object") return null;
+      const t = obj["@type"];
+      const types = Array.isArray(t) ? t.join(",") : String(t || "");
+      const out = { type: types };
+      if (obj.name) out.name = String(obj.name).slice(0, 180);
+      if (obj.url) out.url = String(obj.url).slice(0, 300);
+      if (obj.sku) out.sku = String(obj.sku).slice(0, 60);
+      if (obj.brand) {
+        out.brand = typeof obj.brand === "string" ? obj.brand.slice(0, 80) : String(obj.brand.name || "").slice(0, 80);
+      }
+      if (obj.description) out.description = String(obj.description).replace(/\\s+/g, " ").trim().slice(0, 280);
+      if (obj.offers) {
+        const offersArr = Array.isArray(obj.offers) ? obj.offers : [obj.offers];
+        out.offers = offersArr.slice(0, 5).map(function (o) {
+          return {
+            price: o.price !== undefined ? String(o.price) : (o.lowPrice !== undefined ? String(o.lowPrice) : ""),
+            highPrice: o.highPrice !== undefined ? String(o.highPrice) : "",
+            priceCurrency: String(o.priceCurrency || ""),
+            availability: String(o.availability || "").split("/").pop() || "",
+            url: String(o.url || "").slice(0, 260),
+          };
+        });
+      }
+      if (obj.aggregateRating) {
+        out.rating = String(obj.aggregateRating.ratingValue || "");
+        out.reviewCount = String(obj.aggregateRating.reviewCount || obj.aggregateRating.ratingCount || "");
+      }
+      if (obj.itemListElement && Array.isArray(obj.itemListElement)) {
+        out.items = obj.itemListElement.slice(0, 25).map(function (el) {
+          const item = el && el.item ? el.item : el;
+          return {
+            name: String((item && item.name) || "").slice(0, 140),
+            url: String((item && (item.url || item["@id"])) || "").slice(0, 260),
+          };
+        });
+      }
+      return out;
+    }
+    jsonLdScripts.forEach(function (s) {
+      try {
+        const parsed = JSON.parse(s.textContent || "");
+        const list = Array.isArray(parsed)
+          ? parsed
+          : parsed && Array.isArray(parsed["@graph"])
+            ? parsed["@graph"]
+            : [parsed];
+        list.forEach(function (entry) {
+          if (structuredData.length >= 8) return;
+          const summary = summarizeJsonLd(entry);
+          if (summary && /product|offer|itemlist|breadcrumblist|webpage/i.test(summary.type)) {
+            structuredData.push(summary);
+          }
+        });
+      } catch (e) {
+        // Ignore invalid JSON-LD
+      }
+    });
+
+    const priceHints = Array.from(new Set(
+      Array.from(bodyText.matchAll(PRICE_REGEX))
+        .map(function (m) { return m[0].replace(/\\s+/g, " ").trim(); })
+        .filter(Boolean)
+    )).slice(0, 25);
+
+    return {
+      title: document.title,
+      url: window.location.href,
+      visibleText: bodyText.slice(0, 12000),
+      interactiveElements,
+      tables,
+      repeatedItems,
+      paginationHints,
+      forms,
+      authChallengeDetected,
+      canonicalUrl,
+      metaTags,
+      structuredData,
+      priceHints,
+    };
+  })()`)) as Omit<
+    PageObservation,
+    "tabs" | "consoleErrors" | "networkErrors" | "accessBlockedReason" | "pageType"
+  >;
+
+  if (domSnapshot.url && /^https?:\/\//i.test(domSnapshot.url)) {
+    session.visitedUrls.add(unwrapAndNormalizeUrl(domSnapshot.url));
+  }
+
+  // Unwrap redirect links inside repeatedItems and interactiveElements generically
+  const normalizedItems = domSnapshot.repeatedItems.map((item) => {
+    if (item.url) {
+      return { ...item, url: unwrapAndNormalizeUrl(item.url, domSnapshot.url) };
+    }
+    return item;
+  });
+  const normalizedInteractive = domSnapshot.interactiveElements.map((el) => {
+    if (el.href && /^https?:\/\//i.test(el.href)) {
+      return { ...el, href: unwrapAndNormalizeUrl(el.href, domSnapshot.url) };
+    }
+    return el;
+  });
+  const normalizedPagination = domSnapshot.paginationHints.map((p) => {
+    if (p.href && /^https?:\/\//i.test(p.href)) {
+      return { ...p, href: unwrapAndNormalizeUrl(p.href, domSnapshot.url) };
+    }
+    return p;
+  });
+
+  const accessBlockedReason = detectAccessBlockedPage({
+    url: domSnapshot.url,
+    title: domSnapshot.title,
+    visibleText: domSnapshot.visibleText,
+  });
+  const hasStructuredProduct = domSnapshot.structuredData.some((sd) =>
+    /product/i.test(String(sd.type || ""))
+  );
+  const pageType = classifyPageType(
+    domSnapshot.url,
+    domSnapshot.title,
+    domSnapshot.visibleText,
+    normalizedItems.length,
+    hasStructuredProduct,
+    accessBlockedReason
+  );
+
+  return {
+    ...domSnapshot,
+    interactiveElements: normalizedInteractive,
+    repeatedItems: normalizedItems,
+    paginationHints: normalizedPagination,
+    accessBlockedReason,
+    pageType,
+    tabs,
+    consoleErrors: [...session.consoleErrors],
+    networkErrors: [...session.networkErrors],
+  };
+}
+
+export interface BatchUrlInspectionResult {
+  requestedUrl: string;
+  finalUrl: string;
+  status: number | null;
+  ok: boolean;
+  error?: string;
+  observation?: PageObservation;
+}
+
+/**
+ * Concurrently visits multiple direct product/page URLs inside real Playwright tabs
+ * of the active browser context, extracts live DOM/JSON-LD/price observations, and closes
+ * the worker tabs cleanly without disturbing the main active tab.
+ */
+export async function inspectUrlBatch(
+  session: ManagedBrowserSession,
+  urls: string[],
+  options?: { concurrency?: number; perPageTimeoutMs?: number }
+): Promise<BatchUrlInspectionResult[]> {
+  const uniqueUrls: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of urls) {
+    const norm = unwrapAndNormalizeUrl(String(raw || "").trim());
+    if (!norm || !/^https?:\/\//i.test(norm)) continue;
+    const key = norm.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    uniqueUrls.push(norm);
+    if (uniqueUrls.length >= 6) break;
+  }
+
+  const concurrency = Math.min(Math.max(options?.concurrency ?? 5, 1), 6);
+  const perPageTimeoutMs = Math.min(Math.max(options?.perPageTimeoutMs ?? 15_000, 5_000), 25_000);
+  const results: BatchUrlInspectionResult[] = new Array(uniqueUrls.length);
+  let cursor = 0;
+
+  const inspectOne = async (targetUrl: string): Promise<BatchUrlInspectionResult> => {
+    const check = await validateNavigationUrl(targetUrl, {
+      blockPrivateNetworks: session.blockPrivateNetworks,
+      appPort: session.appPort,
+      allowLocalDemo: true,
+    });
+    if (!check.allowed || !check.normalizedUrl) {
+      return {
+        requestedUrl: targetUrl,
+        finalUrl: targetUrl,
+        status: null,
+        ok: false,
+        error: check.reason || `Blocked URL: ${targetUrl}`,
+      };
+    }
+
+    let workerPage: Page | null = null;
+    try {
+      touchSession(session);
+      session.suppressAutoTrackCount++;
+      try {
+        workerPage = await session.context.newPage();
+      } finally {
+        session.suppressAutoTrackCount = Math.max(0, session.suppressAutoTrackCount - 1);
+      }
+
+      const resp = await workerPage.goto(check.normalizedUrl, {
+        waitUntil: "domcontentloaded",
+        timeout: perPageTimeoutMs,
+      });
+      await workerPage.waitForLoadState("networkidle", { timeout: 800 }).catch(() => {});
+      const status = resp ? resp.status() : null;
+      if (status === 202) {
+        const t = await workerPage.title().catch(() => "");
+        if (!t) await workerPage.waitForTimeout(600).catch(() => {});
+      }
+
+      const obs = await extractPageObservation(session, workerPage, false);
+      return {
+        requestedUrl: targetUrl,
+        finalUrl: obs.url,
+        status,
+        ok: true,
+        observation: obs,
+      };
+    } catch (err) {
+      return {
+        requestedUrl: targetUrl,
+        finalUrl: workerPage ? workerPage.url() || targetUrl : targetUrl,
+        status: null,
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    } finally {
+      if (workerPage && !workerPage.isClosed()) {
+        await workerPage.close().catch(() => {});
+      }
+    }
+  };
+
+  const workers = Array.from({ length: Math.min(concurrency, uniqueUrls.length) }, async () => {
+    while (true) {
+      const idx = cursor++;
+      if (idx >= uniqueUrls.length) break;
+      results[idx] = await inspectOne(uniqueUrls[idx]);
+    }
+  });
+
+  await Promise.all(workers);
+  return results;
+}
+
+export async function clickElement(
+  session: ManagedBrowserSession,
+  target: { ref?: string; text?: string; role?: string },
+  timeoutMs = 8_000
+): Promise<{ clicked: string; url: string; title: string }> {
+  touchSession(session);
+  const page = getActivePage(session);
+  let locator;
+  let label = "";
+
+  if (target.ref) {
+    locator = page.locator(`[data-zop-ref="${target.ref.replace(/[^a-zA-Z0-9_-]/g, "")}"]`).first();
+    label = `ref=${target.ref}`;
+  } else if (target.role && target.text) {
+    locator = page.getByRole(target.role as Parameters<Page["getByRole"]>[0], {
+      name: target.text,
+      exact: false,
+    }).first();
+    label = `role=${target.role} name="${target.text}"`;
+  } else if (target.text) {
+    locator = page.getByText(target.text, { exact: false }).first();
+    label = `text="${target.text}"`;
+  } else {
+    throw new Error("click requires either 'ref' or 'text'.");
+  }
+
+  await locator.scrollIntoViewIfNeeded({ timeout: timeoutMs }).catch(() => {});
+  await locator.click({ timeout: timeoutMs });
+  const settled = await waitForPageSettle(session, 4_500);
+  if (settled.url && /^https?:\/\//i.test(settled.url)) {
+    session.visitedUrls.add(unwrapAndNormalizeUrl(settled.url));
+  }
+  return {
+    clicked: label,
+    url: settled.url,
+    title: settled.title,
+  };
+}
+
+export async function fillElement(
+  session: ManagedBrowserSession,
+  target: { ref?: string; label?: string; value: string },
+  timeoutMs = 8_000
+): Promise<{ filled: string }> {
+  touchSession(session);
+  const page = getActivePage(session);
+  let locator;
+  let desc = "";
+
+  if (target.ref) {
+    locator = page.locator(`[data-zop-ref="${target.ref.replace(/[^a-zA-Z0-9_-]/g, "")}"]`).first();
+    desc = `ref=${target.ref}`;
+  } else if (target.label) {
+    locator = page.getByLabel(target.label, { exact: false }).first();
+    desc = `label="${target.label}"`;
+  } else {
+    throw new Error("fill requires either 'ref' or 'label'.");
+  }
+
+  await locator.scrollIntoViewIfNeeded({ timeout: timeoutMs }).catch(() => {});
+  await locator.fill(target.value, { timeout: timeoutMs });
+  return { filled: desc };
+}
+
+export async function selectOption(
+  session: ManagedBrowserSession,
+  target: { ref?: string; label?: string; value: string },
+  timeoutMs = 8_000
+): Promise<{ selected: string }> {
+  touchSession(session);
+  const page = getActivePage(session);
+  const locator = target.ref
+    ? page.locator(`[data-zop-ref="${target.ref.replace(/[^a-zA-Z0-9_-]/g, "")}"]`).first()
+    : page.getByLabel(target.label || "", { exact: false }).first();
+  await locator.selectOption(target.value, { timeout: timeoutMs });
+  return { selected: target.value };
+}
+
+export async function setCheckbox(
+  session: ManagedBrowserSession,
+  target: { ref: string; checked: boolean },
+  timeoutMs = 8_000
+): Promise<{ ref: string; checked: boolean }> {
+  touchSession(session);
+  const page = getActivePage(session);
+  const locator = page
+    .locator(`[data-zop-ref="${target.ref.replace(/[^a-zA-Z0-9_-]/g, "")}"]`)
+    .first();
+  await locator.setChecked(target.checked, { timeout: timeoutMs });
+  return { ref: target.ref, checked: target.checked };
+}
+
+export async function scrollPage(
+  session: ManagedBrowserSession,
+  direction: "down" | "up" | "top" | "bottom",
+  amount = 600
+): Promise<{ scrollY: number; scrollHeight: number }> {
+  touchSession(session);
+  const page = getActivePage(session);
+  return page.evaluate(
+    ({ dir, px }) => {
+      if (dir === "top") window.scrollTo(0, 0);
+      else if (dir === "bottom") window.scrollTo(0, document.body.scrollHeight);
+      else if (dir === "up") window.scrollBy(0, -px);
+      else window.scrollBy(0, px);
+      return {
+        scrollY: Math.round(window.scrollY),
+        scrollHeight: Math.round(document.body.scrollHeight),
+      };
+    },
+    { dir: direction, px: Math.min(Math.max(amount, 100), 3000) }
+  );
+}
+
+export async function waitInPage(
+  session: ManagedBrowserSession,
+  options: { ms?: number; text?: string }
+): Promise<string> {
+  touchSession(session);
+  const page = getActivePage(session);
+  if (options.text) {
+    await page.getByText(options.text, { exact: false }).first().waitFor({ timeout: 10_000 });
+    return `Waited for text "${options.text}"`;
+  }
+  const ms = Math.min(Math.max(options.ms ?? 1000, 100), 8000);
+  await page.waitForTimeout(ms);
+  return `Waited ${ms}ms`;
+}
+
+export async function pressKey(
+  session: ManagedBrowserSession,
+  key: string
+): Promise<string> {
+  touchSession(session);
+  const page = getActivePage(session);
+  await page.keyboard.press(key);
+  if (key === "Enter" || key === " ") {
+    await page.waitForTimeout(300).catch(() => {});
+    await waitForPageSettle(session, 4_500);
+  } else {
+    await page.waitForTimeout(200);
+  }
+  const active = getActivePage(session);
+  if (active.url() && /^https?:\/\//i.test(active.url())) {
+    session.visitedUrls.add(unwrapAndNormalizeUrl(active.url()));
+  }
+  return `Pressed key ${key} (now at ${active.url()})`;
+}
+
+export async function searchOnEngine(
+  session: ManagedBrowserSession,
+  query: string,
+  engine: "yahoo" | "bing" | "duckduckgo" | "google" = "yahoo",
+  timeoutMs = 20_000
+): Promise<{ url: string; title: string; status: number | null; engine: string }> {
+  const q = query.trim();
+  if (!q) throw new Error("web_search requires a non-empty query.");
+  const encoded = encodeURIComponent(q);
+
+  const engineUrls: Record<"yahoo" | "bing" | "duckduckgo" | "google", string> = {
+    yahoo: `https://search.yahoo.com/search?p=${encoded}`,
+    bing: `https://www.bing.com/search?q=${encoded}`,
+    duckduckgo: `https://html.duckduckgo.com/html/?q=${encoded}`,
+    google: `https://www.google.com/search?q=${encoded}`,
+  };
+
+  // Prefer reliable discovery engines (Yahoo / DDG HTML) and fall back if empty or blocked
+  const order: Array<"yahoo" | "bing" | "duckduckgo" | "google"> =
+    engine === "yahoo"
+      ? ["yahoo", "duckduckgo"]
+      : engine === "duckduckgo"
+        ? ["duckduckgo", "yahoo"]
+        : engine === "bing"
+          ? ["bing", "yahoo", "duckduckgo"]
+          : ["google", "yahoo", "duckduckgo"];
+
+  let lastResult: { url: string; title: string; status: number | null; engine: string } | null = null;
+  for (const eng of order) {
+    try {
+      const nav = await navigatePage(session, engineUrls[eng], timeoutMs);
+      const active = getActivePage(session);
+      await active.waitForTimeout(150).catch(() => {});
+      const curUrl = active.url();
+      const curTitle = await active.title().catch(() => "");
+      const probe = await active
+        .evaluate(() => ({
+          snippet: (document.body?.innerText || "").slice(0, 600),
+          resultCount: document.querySelectorAll(
+            "div.algo, ol.searchCenterMiddle > li, ol#b_results > li.b_algo, .result, .results_links, #rso a h3"
+          ).length,
+        }))
+        .catch(() => ({ snippet: "", resultCount: 0 }));
+      const blockedOrEmpty =
+        (nav.status !== null && nav.status >= 400) ||
+        /\/sorry\/|\/challenge|\/_bv\/|captcha|home-error\/418/i.test(curUrl) ||
+        /robot check|unusual traffic|attention required/i.test(curTitle) ||
+        /if this persists, please email us/i.test(probe.snippet) ||
+        probe.resultCount === 0;
+      lastResult = { url: curUrl, title: curTitle, status: nav.status, engine: eng };
+      if (!blockedOrEmpty) {
+        return lastResult;
+      }
+    } catch {
+      // Try next fallback search engine
+    }
+  }
+  if (!lastResult) {
+    throw new Error("All web search engines failed to load.");
+  }
+  return lastResult;
+}
+
+export async function scrollAndCollectPage(
+  session: ManagedBrowserSession,
+  maxScrolls = 5
+): Promise<{ scrollsPerformed: number; finalScrollY: number; scrollHeight: number }> {
+  touchSession(session);
+  const page = getActivePage(session);
+  const limit = Math.min(Math.max(Math.floor(maxScrolls), 1), 10);
+  let prevHeight = 0;
+  let scrollsPerformed = 0;
+  let finalScrollY = 0;
+  let finalHeight = 0;
+
+  for (let i = 0; i < limit; i++) {
+    const metrics = await page.evaluate(() => {
+      window.scrollBy(0, Math.max(window.innerHeight * 0.85, 650));
+      return {
+        scrollY: Math.round(window.scrollY),
+        scrollHeight: Math.round(document.body.scrollHeight),
+      };
+    });
+    scrollsPerformed++;
+    finalScrollY = metrics.scrollY;
+    finalHeight = metrics.scrollHeight;
+    await page.waitForTimeout(800);
+    const afterHeight = await page.evaluate(() => Math.round(document.body.scrollHeight));
+    finalHeight = afterHeight;
+    if (afterHeight <= prevHeight && i >= 1 && finalScrollY + 900 >= afterHeight) {
+      break;
+    }
+    prevHeight = afterHeight;
+  }
+  return { scrollsPerformed, finalScrollY, scrollHeight: finalHeight };
+}
+
+export async function extractStructuredData(
+  session: ManagedBrowserSession,
+  mode: "auto" | "tables" | "lists" | "text" = "auto"
+): Promise<Array<Record<string, unknown>>> {
+  const obs = await observePage(session);
+  const records: Array<Record<string, unknown>> = [];
+  const nowIso = new Date().toISOString();
+
+  if (mode === "auto") {
+    const productJsonLd = obs.structuredData.filter((sd) =>
+      /product/i.test(String(sd.type || ""))
+    );
+    if (productJsonLd.length > 0 && obs.pageType === "detail") {
+      for (const sd of productJsonLd) {
+        const offers = Array.isArray(sd.offers) ? sd.offers : [];
+        const firstOffer = (offers[0] || {}) as Record<string, unknown>;
+        records.push({
+          name: String(sd.name || obs.title || ""),
+          current_price: String(firstOffer.price || obs.metaTags["product:price:amount"] || ""),
+          currency: String(firstOffer.priceCurrency || obs.metaTags["product:price:currency"] || ""),
+          availability: String(firstOffer.availability || obs.metaTags["product:availability"] || ""),
+          description: String(sd.description || obs.metaTags.description || ""),
+          rating: String(sd.rating || ""),
+          review_count: String(sd.reviewCount || ""),
+          product_url: unwrapAndNormalizeUrl(
+            String(firstOffer.url || sd.url || obs.canonicalUrl || obs.url)
+          ),
+          source_url: obs.url,
+          verification_status: "partial",
+          collected_at: nowIso,
+        });
+      }
+      return records;
+    }
+  }
+
+  if ((mode === "auto" || mode === "tables") && obs.tables.length > 0) {
+    const largest = [...obs.tables].sort((a, b) => b.rowCount - a.rowCount)[0];
+    for (const row of largest.rows) {
+      records.push({ ...row, source_url: obs.url, collected_at: nowIso, _source_url: obs.url });
+    }
+    return records;
+  }
+
+  if ((mode === "auto" || mode === "lists") && obs.repeatedItems.length > 0) {
+    for (const item of obs.repeatedItems) {
+      records.push({
+        name: item.title || "",
+        current_price: item.price || "",
+        original_price: item.original_price || "",
+        discount: item.discount || "",
+        rating: item.rating || "",
+        review_count: item.reviews || "",
+        availability: item.availability || "",
+        product_url: item.url ? unwrapAndNormalizeUrl(item.url, obs.url) : "",
+        description: item.text || "",
+        source_url: obs.url,
+        verification_status: "unverified",
+        collected_at: nowIso,
+        _source_url: obs.url,
+      });
+    }
+    return records;
+  }
+
+  if (mode === "text" || records.length === 0) {
+    records.push({
+      name: obs.title,
+      product_url: obs.canonicalUrl || obs.url,
+      source_url: obs.url,
+      content: obs.visibleText.slice(0, 2000),
+      collected_at: nowIso,
+    });
+  }
+
+  return records;
+}
+
+export async function captureScreenshotPng(
+  session: ManagedBrowserSession,
+  screenshotsDir: string,
+  taskId: string,
+  stepIndex: number,
+  timeoutMs = 10_000
+): Promise<{ filename: string; publicPath: string; base64: string }> {
+  touchSession(session);
+  const page = getActivePage(session);
+  const buffer = await page.screenshot({
+    type: "png",
+    fullPage: false,
+    timeout: timeoutMs,
+  });
+  session.lastPreviewBuffer = buffer;
+  session.lastPreviewAt = Date.now();
+  const taskDir = path.join(screenshotsDir, taskId);
+  fs.mkdirSync(taskDir, { recursive: true });
+  const filename = `${stepIndex}-${Date.now()}.png`;
+  const filePath = path.join(taskDir, filename);
+  fs.writeFileSync(filePath, buffer);
+  return {
+    filename,
+    publicPath: `/api/tasks/${encodeURIComponent(taskId)}/screenshots/${encodeURIComponent(filename)}`,
+    base64: buffer.toString("base64"),
+  };
+}
+
+export async function captureLivePreviewBuffer(
+  session: ManagedBrowserSession
+): Promise<Buffer> {
+  touchSession(session);
+  const now = Date.now();
+  if (session.lastPreviewBuffer && session.lastPreviewAt && now - session.lastPreviewAt < 750) {
+    return session.lastPreviewBuffer;
+  }
+  if (session.previewInFlight) {
+    return session.previewInFlight;
+  }
+  const page = getActivePage(session);
+  const capturePromise = page
+    .screenshot({
+      type: "png",
+      fullPage: false,
+      animations: "disabled",
+      timeout: 12_000,
+    })
+    .then((buf) => {
+      session.lastPreviewBuffer = buf;
+      session.lastPreviewAt = Date.now();
+      return buf;
+    })
+    .catch((err) => {
+      if (session.lastPreviewBuffer) {
+        return session.lastPreviewBuffer;
+      }
+      throw err;
+    })
+    .finally(() => {
+      session.previewInFlight = null;
+    });
+  session.previewInFlight = capturePromise;
+  return capturePromise;
+}
+
+export async function executeManualAction(
+  session: ManagedBrowserSession,
+  action: {
+    type: "click_xy" | "type" | "press" | "goto" | "scroll" | "back" | "reload";
+    x?: number;
+    y?: number;
+    text?: string;
+    key?: string;
+    url?: string;
+    deltaY?: number;
+  }
+): Promise<{ url: string; title: string }> {
+  touchSession(session);
+  const page = getActivePage(session);
+  if (action.type === "click_xy" && typeof action.x === "number" && typeof action.y === "number") {
+    await page.mouse.click(action.x, action.y);
+    await page.waitForTimeout(250);
+    return waitForPageSettle(session, 4_000);
+  } else if (action.type === "type" && typeof action.text === "string") {
+    await page.keyboard.type(action.text);
+  } else if (action.type === "press" && typeof action.key === "string") {
+    await page.keyboard.press(action.key);
+    await page.waitForTimeout(150);
+    if (action.key === "Enter" || action.key === " ") {
+      return waitForPageSettle(session, 4_000);
+    }
+  } else if (action.type === "goto" && typeof action.url === "string") {
+    await navigatePage(session, action.url);
+    return waitForPageSettle(session, 4_000);
+  } else if (action.type === "scroll") {
+    await page.mouse.wheel(0, action.deltaY ?? 500);
+  } else if (action.type === "back") {
+    await page.goBack({ waitUntil: "domcontentloaded", timeout: 10_000 }).catch(() => {});
+    return waitForPageSettle(session, 3_000);
+  } else if (action.type === "reload") {
+    await page.reload({ waitUntil: "domcontentloaded", timeout: 10_000 }).catch(() => {});
+    return waitForPageSettle(session, 3_000);
+  }
+  const activePage = getActivePage(session);
+  const url = activePage.url();
+  if (url && /^https?:\/\//i.test(url)) {
+    session.visitedUrls.add(unwrapAndNormalizeUrl(url));
+  }
+  session.lastPreviewAt = 0;
+  return { url, title: await activePage.title().catch(() => "") };
+}

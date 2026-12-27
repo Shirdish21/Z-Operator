@@ -1,469 +1,945 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { AnimatePresence, motion } from "framer-motion";
-import TaskInput from "./components/TaskInput.jsx";
-import Timeline from "./components/Timeline.jsx";
+import {
+  LayoutDashboard,
+  Terminal,
+  ListChecks,
+  History,
+  ShieldAlert,
+  FileSpreadsheet,
+  Monitor,
+  Plug,
+  Settings,
+  LogOut,
+  Menu,
+  X,
+  Wrench,
+  User,
+  HardDriveDownload,
+} from "lucide-react";
+import { onAuthStateChanged } from "firebase/auth";
+import { apiFetch, buildTaskWsUrl, getAuthToken, setAuthToken, clearAuthToken } from "./api.js";
+import { auth, signInWithGoogle, signOutFirebase } from "./firebase.js";
+import {
+  deleteIntegrationFromCloud,
+  deleteTaskFromCloud,
+  hydrateAndSyncUserData,
+  syncApprovalToCloud,
+  syncIntegrationToCloud,
+  syncReportsToCloud,
+  syncSettingsToCloud,
+  syncTaskToCloud,
+} from "./cloudSync.js";
+import AuthGate from "./components/AuthGate.jsx";
+import UserProfileModal from "./components/UserProfileModal.jsx";
 import ApprovalModal from "./components/ApprovalModal.jsx";
-import TaskHistory from "./components/TaskHistory.jsx";
-import ReportPanel from "./components/ReportPanel.jsx";
-import GlowCard from "./components/GlowCard.jsx";
+import DashboardView from "./views/DashboardView.jsx";
+import WorkspaceView from "./views/WorkspaceView.jsx";
+import MyTasksView from "./views/MyTasksView.jsx";
+import HistoryView from "./views/HistoryView.jsx";
+import ApprovalCenterView from "./views/ApprovalCenterView.jsx";
+import ReportsView from "./views/ReportsView.jsx";
+import DownloadsView from "./views/DownloadsView.jsx";
+import SessionsView from "./views/SessionsView.jsx";
+import IntegrationsView from "./views/IntegrationsView.jsx";
+import SettingsView from "./views/SettingsView.jsx";
 
-const STATUS_STYLES = {
-  idle: "text-gray-400 border-white/10 bg-white/[0.04]",
-  running: "text-[#00E5FF] border-[#00E5FF]/40 bg-[#00E5FF]/10",
-  paused: "text-[#A855F7] border-[#A855F7]/40 bg-[#A855F7]/15",
-  completed: "text-emerald-300 border-emerald-500/40 bg-emerald-500/15",
-  partial: "text-amber-300 border-amber-500/40 bg-amber-500/15",
-  failed: "text-rose-300 border-rose-500/40 bg-rose-500/15",
-};
+const NAV_ITEMS = [
+  { id: "dashboard", label: "Dashboard", icon: LayoutDashboard },
+  { id: "workspace", label: "Execution Workspace", icon: Terminal },
+  { id: "tasks", label: "My Tasks", icon: ListChecks },
+  { id: "history", label: "History & Replay", icon: History },
+  { id: "approvals", label: "Approvals", icon: ShieldAlert },
+  { id: "reports", label: "Reports", icon: FileSpreadsheet },
+  { id: "downloads", label: "Downloads", icon: HardDriveDownload },
+  { id: "sessions", label: "Browser Sessions", icon: Monitor },
+  { id: "integrations", label: "Integrations", icon: Plug },
+  { id: "settings", label: "Settings", icon: Settings },
+];
 
-function formatElapsed(seconds) {
-  const safe = Math.max(0, Math.floor(seconds || 0));
-  const h = Math.floor(safe / 3600);
-  const m = Math.floor((safe % 3600) / 60);
-  const s = safe % 60;
-  if (h > 0) {
-    return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
-  }
-  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
-}
-
-function formatClock(iso) {
-  if (!iso) return "—";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-}
-
-function computeFinalElapsedSec(task, stepList) {
-  if (!task) return 0;
-  if (typeof task.elapsed_ms === "number" && task.elapsed_ms >= 0) {
-    return Math.round(task.elapsed_ms / 1000);
-  }
-  const startMs = task.created_at ? new Date(task.created_at).getTime() : NaN;
-  if (Number.isNaN(startMs)) return 0;
-  let endMs = task.completed_at ? new Date(task.completed_at).getTime() : NaN;
-  if (Number.isNaN(endMs) && Array.isArray(stepList) && stepList.length > 0) {
-    const lastTs = stepList[stepList.length - 1]?.timestamp;
-    if (lastTs) endMs = new Date(lastTs).getTime();
-  }
-  if (Number.isNaN(endMs)) return 0;
-  return Math.max(0, Math.round((endMs - startMs) / 1000));
-}
+const TERMINAL_STATUSES = new Set(["completed", "partial", "failed", "cancelled"]);
 
 export default function App() {
-  const [tasks, setTasks] = useState([]);
+  const [user, setUser] = useState(null);
+  const [firebaseUser, setFirebaseUser] = useState(null);
+  const [cloudSyncStatus, setCloudSyncStatus] = useState("local_only");
+  const [authChecking, setAuthChecking] = useState(true);
+  const [profileModalOpen, setProfileModalOpen] = useState(false);
+  const [activeView, setActiveView] = useState("dashboard");
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
   const [activeTask, setActiveTask] = useState(null);
   const [steps, setSteps] = useState([]);
-  const [report, setReport] = useState(null);
+  const [taskReports, setTaskReports] = useState([]);
   const [pendingApproval, setPendingApproval] = useState(null);
-  const [toastError, setToastError] = useState(null);
-  const [panelOpen, setPanelOpen] = useState(true);
-  const [elapsedSec, setElapsedSec] = useState(0);
-  const [wsConnected, setWsConnected] = useState(false);
-
+  const [pendingApprovalStep, setPendingApprovalStep] = useState(null);
+  const [approvalSubmitting, setApprovalSubmitting] = useState(false);
+  const [decisionSubmitting, setDecisionSubmitting] = useState(false);
+  const [isSubmittingTask, setIsSubmittingTask] = useState(false);
+  const [workspaceError, setWorkspaceError] = useState("");
+  const [accessNotice, setAccessNotice] = useState(null);
+  const [preferredSessionId, setPreferredSessionId] = useState(null);
   const wsRef = useRef(null);
-  const retryCountRef = useRef(0);
-  const retryTimerRef = useRef(null);
-  const activeTaskIdRef = useRef(null);
-  const manuallyClosedRef = useRef(false);
-
-  const fetchTasks = useCallback(async () => {
-    try {
-      const res = await fetch("/api/tasks");
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
-      setTasks(Array.isArray(data) ? data : []);
-    } catch (err) {
-      setToastError(`Unable to load tasks: ${err.message}`);
-    }
-  }, []);
+  const firebaseUidRef = useRef(null);
+  const isManualAuthRef = useRef(false);
 
   useEffect(() => {
-    fetchTasks();
-  }, [fetchTasks]);
+    firebaseUidRef.current = firebaseUser?.uid || null;
+  }, [firebaseUser]);
 
-  // Elapsed timer: live while running/paused, computed accurately for finished tasks
-  useEffect(() => {
-    if (!activeTask) {
-      setElapsedSec(0);
-      return;
-    }
-    if (activeTask.status !== "running" && activeTask.status !== "paused") {
-      setElapsedSec(computeFinalElapsedSec(activeTask, steps));
-      return;
-    }
-    const startedAt = activeTask.created_at ? new Date(activeTask.created_at).getTime() : Date.now();
-    const waitOffsetSec = Math.round((activeTask.approval_wait_ms || 0) / 1000);
-    const tick = () => {
-      const total = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
-      setElapsedSec(Math.max(0, total - waitOffsetSec));
-    };
-    tick();
-    const id = setInterval(tick, 1000);
-    return () => clearInterval(id);
-  }, [activeTask, steps]);
-
-  // Auto-dismiss error toast after 8s
-  useEffect(() => {
-    if (!toastError) return;
-    const t = setTimeout(() => setToastError(null), 8000);
-    return () => clearTimeout(t);
-  }, [toastError]);
-
-  const closeSocket = useCallback(() => {
-    manuallyClosedRef.current = true;
-    if (retryTimerRef.current) {
-      clearTimeout(retryTimerRef.current);
-      retryTimerRef.current = null;
-    }
+  const resetAccountWorkspaceState = useCallback(() => {
     if (wsRef.current) {
-      wsRef.current.close();
+      try {
+        wsRef.current.close();
+      } catch {
+        // Ignore close errors
+      }
       wsRef.current = null;
     }
-    setWsConnected(false);
+    setActiveTask(null);
+    setSteps([]);
+    setAccessNotice(null);
+    setTaskReports([]);
+    setPendingApproval(null);
+    setPendingApprovalStep(null);
+    setPreferredSessionId(null);
+    setWorkspaceError("");
   }, []);
 
-  const upsertStep = useCallback((incoming) => {
-    if (!incoming) return;
-    setSteps((prev) => {
-      const idx = prev.findIndex((s) => s.step_index === incoming.step_index);
-      if (idx === -1) {
-        return [...prev, incoming].sort((a, b) => a.step_index - b.step_index);
+  const pushTaskSnapshotToCloud = useCallback(async (taskId) => {
+    const uid = firebaseUidRef.current;
+    if (!uid || !taskId) return;
+    try {
+      const detail = await apiFetch(`/api/tasks/${encodeURIComponent(taskId)}`);
+      if (detail) {
+        await syncTaskToCloud(uid, detail);
       }
-      const next = [...prev];
-      next[idx] = { ...next[idx], ...incoming };
-      return next;
-    });
+    } catch {
+      // Non-fatal background cloud sync
+    }
+  }, []);
+
+  const closeSocket = useCallback(() => {
+    if (wsRef.current) {
+      try {
+        wsRef.current.close();
+      } catch {
+        // Ignore close errors
+      }
+      wsRef.current = null;
+    }
   }, []);
 
   const connectWebSocket = useCallback(
     (taskId) => {
       closeSocket();
-      manuallyClosedRef.current = false;
-      activeTaskIdRef.current = taskId;
+      const token = getAuthToken();
+      if (!taskId || !token) return;
 
-      const openSocket = () => {
-        if (manuallyClosedRef.current || activeTaskIdRef.current !== taskId) return;
-        const ws = new WebSocket(`ws://localhost:8000/ws/tasks/${taskId}`);
-        wsRef.current = ws;
+      const ws = new WebSocket(buildTaskWsUrl(taskId));
+      wsRef.current = ws;
 
-        ws.onopen = () => {
-          retryCountRef.current = 0;
-          setWsConnected(true);
-        };
-
-        ws.onmessage = (event) => {
-          let payload;
-          try {
-            payload = JSON.parse(event.data);
-          } catch {
-            return;
-          }
-
-          if (payload.type === "step_update" && payload.step) {
-            upsertStep(payload.step);
-          } else if (payload.type === "approval_required" && payload.step) {
-            upsertStep(payload.step);
-            setPendingApproval(payload.step);
-            setActiveTask((prev) => (prev ? { ...prev, status: "paused" } : prev));
-          } else if (payload.type === "task_complete") {
-            setPendingApproval(null);
-            setReport(payload.report ?? null);
-            const finalStatus = payload.status || "completed";
-            setActiveTask((prev) =>
-              prev ? { ...prev, status: finalStatus, report_json: payload.report, completed_at: new Date().toISOString() } : prev
-            );
-            fetchTasks();
-          } else if (payload.type === "task_failed") {
-            setPendingApproval(null);
-            if (payload.report) setReport(payload.report);
-            setToastError(payload.error || "Task execution failed.");
-            setActiveTask((prev) => (prev ? { ...prev, status: "failed", report_json: payload.report ?? prev.report_json, completed_at: new Date().toISOString() } : prev));
-            fetchTasks();
-          }
-        };
-
-        ws.onclose = () => {
-          setWsConnected(false);
-          if (manuallyClosedRef.current || activeTaskIdRef.current !== taskId) return;
-          if (retryCountRef.current < 3) {
-            retryCountRef.current += 1;
-            retryTimerRef.current = setTimeout(openSocket, 1000);
-          }
-        };
-
-        ws.onerror = () => {
-          ws.close();
-        };
+      ws.onopen = () => {
+        ws.send(JSON.stringify({ type: "auth", token }));
       };
 
-      openSocket();
+      const syncTaskFromServer = async () => {
+        try {
+          const detail = await apiFetch(`/api/tasks/${encodeURIComponent(taskId)}`);
+          setActiveTask(detail);
+          if (Array.isArray(detail.steps)) setSteps(detail.steps);
+          if (Array.isArray(detail.reports)) setTaskReports(detail.reports);
+        } catch {
+          // Ignore transient sync fetch errors
+        }
+      };
+
+      ws.onmessage = (event) => {
+        try {
+          const msg = JSON.parse(event.data);
+          if (msg.type === "task_status") {
+            if (msg.task) {
+              setActiveTask(msg.task);
+            } else {
+              setActiveTask((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      status: msg.status ?? prev.status,
+                      current_url: msg.current_url ?? prev.current_url,
+                      plan: msg.plan ?? prev.plan,
+                      manual_takeover:
+                        msg.manual_takeover !== undefined
+                          ? msg.manual_takeover
+                          : prev.manual_takeover,
+                      session_id:
+                        msg.session_id !== undefined ? msg.session_id : prev.session_id,
+                      research_mode: msg.research_mode ?? prev.research_mode,
+                      research_stats: msg.research_stats ?? prev.research_stats,
+                      pending_decision:
+                        msg.pending_decision !== undefined
+                          ? msg.pending_decision
+                          : prev.pending_decision,
+                    }
+                  : prev
+              );
+            }
+          } else if (msg.type === "step_update" && msg.step) {
+            setSteps((prev) => {
+              const next = [...prev];
+              const idx = next.findIndex((s) => s.step_index === msg.step.step_index);
+              if (idx >= 0) next[idx] = msg.step;
+              else next.push(msg.step);
+              next.sort((a, b) => a.step_index - b.step_index);
+              return next;
+            });
+          } else if (msg.type === "approval_created") {
+            setPendingApproval(msg.approval || null);
+            setPendingApprovalStep(msg.step || null);
+            if (msg.approval && firebaseUidRef.current) {
+              void syncApprovalToCloud(firebaseUidRef.current, msg.approval);
+            }
+          } else if (msg.type === "approval_logged" || msg.type === "approval_updated") {
+            if (msg.approval && firebaseUidRef.current) {
+              void syncApprovalToCloud(firebaseUidRef.current, msg.approval);
+            }
+          } else if (msg.type === "additional_instruction") {
+            if (msg.task) {
+              setActiveTask(msg.task);
+            } else if (Array.isArray(msg.additional_instructions)) {
+              setActiveTask((prev) =>
+                prev ? { ...prev, additional_instructions: msg.additional_instructions } : prev
+              );
+            }
+            void pushTaskSnapshotToCloud(taskId);
+          } else if (msg.type === "access_event") {
+            setAccessNotice({
+              method: msg.method || "playwright",
+              restriction_kind: msg.restriction_kind || "none",
+              message: msg.message || "",
+              url: msg.url || null,
+              google_service: msg.google_service || null,
+              action_required: msg.action_required || "none",
+              oauth_setup_required: Boolean(msg.oauth_setup_required),
+              timestamp: msg.timestamp || new Date().toISOString(),
+            });
+          } else if (msg.type === "approval_required" && msg.step) {
+            setPendingApprovalStep(msg.step);
+          } else if (msg.type === "task_complete") {
+            if (msg.task) {
+              setActiveTask(msg.task);
+            } else {
+              setActiveTask((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      status: msg.status || "completed",
+                      report_json: msg.report ?? prev.report_json,
+                      session_id: null,
+                      pending_decision: null,
+                    }
+                  : prev
+              );
+            }
+            if (Array.isArray(msg.reports)) setTaskReports(msg.reports);
+            setPendingApproval(null);
+            setPendingApprovalStep(null);
+            if (!msg.task || !Array.isArray(msg.reports)) {
+              void syncTaskFromServer();
+            }
+            void pushTaskSnapshotToCloud(taskId);
+          } else if (msg.type === "task_failed") {
+            if (msg.task) {
+              setActiveTask(msg.task);
+            } else {
+              setActiveTask((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      status: "failed",
+                      error_message: msg.error ?? prev.error_message,
+                      report_json: msg.report ?? prev.report_json,
+                      session_id: null,
+                      pending_decision: null,
+                    }
+                  : prev
+              );
+            }
+            if (Array.isArray(msg.reports)) setTaskReports(msg.reports);
+            if (msg.error) setWorkspaceError(msg.error);
+            setPendingApproval(null);
+            setPendingApprovalStep(null);
+            if (!msg.task) void syncTaskFromServer();
+            void pushTaskSnapshotToCloud(taskId);
+          } else if (msg.type === "task_cancelled") {
+            if (msg.task) {
+              setActiveTask(msg.task);
+            } else {
+              setActiveTask((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      status: "cancelled",
+                      session_id: null,
+                      pending_decision: null,
+                    }
+                  : prev
+              );
+            }
+            if (Array.isArray(msg.reports)) setTaskReports(msg.reports);
+            setPendingApproval(null);
+            setPendingApprovalStep(null);
+            void pushTaskSnapshotToCloud(taskId);
+          }
+        } catch {
+          // Ignore malformed WS payloads
+        }
+      };
     },
-    [closeSocket, fetchTasks, upsertStep]
+    [closeSocket, pushTaskSnapshotToCloud]
   );
 
   useEffect(() => () => closeSocket(), [closeSocket]);
 
-  const handleExecute = async (instruction) => {
-    setToastError(null);
-    setReport(null);
-    setSteps([]);
-    setPendingApproval(null);
-    setElapsedSec(0);
-
-    try {
-      const res = await fetch("/api/tasks", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ instruction }),
-      });
-      if (!res.ok) {
-        const text = await res.text();
-        throw new Error(text || `HTTP ${res.status}`);
+  // Lightweight fallback sync while active task is non-terminal
+  useEffect(() => {
+    if (!user || !activeTask?.id || TERMINAL_STATUSES.has(activeTask.status)) return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const detail = await apiFetch(`/api/tasks/${encodeURIComponent(activeTask.id)}`);
+        if (cancelled || !detail) return;
+        setActiveTask(detail);
+        if (Array.isArray(detail.steps)) setSteps(detail.steps);
+        if (Array.isArray(detail.reports)) setTaskReports(detail.reports);
+        if (TERMINAL_STATUSES.has(detail.status)) {
+          setPendingApproval(null);
+          setPendingApprovalStep(null);
+          if (firebaseUidRef.current) {
+            void syncTaskToCloud(firebaseUidRef.current, detail);
+          }
+        }
+      } catch {
+        // Ignore transient poll errors
       }
-      const created = await res.json();
-      setActiveTask(created);
-      setTasks((prev) => [created, ...prev.filter((t) => t.id !== created.id)]);
-      connectWebSocket(created.id);
-    } catch (err) {
-      setToastError(`Could not start task: ${err.message}`);
-    }
-  };
+    };
+    const timer = setInterval(poll, 2500);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [user, activeTask?.id, activeTask?.status]);
 
-  const handleSelectTask = async (taskId) => {
-    setToastError(null);
-    setPendingApproval(null);
-    try {
-      const res = await fetch(`/api/tasks/${taskId}`);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const detail = await res.json();
-      setActiveTask(detail);
-      setSteps(Array.isArray(detail.steps) ? detail.steps : []);
-      setReport(detail.report_json || null);
-      setElapsedSec(computeFinalElapsedSec(detail, detail.steps));
-
-      const pausedStep = (detail.steps || []).find((s) => s.status === "paused");
-      if (detail.status === "paused" && pausedStep) {
-        setPendingApproval(pausedStep);
+  const loadLatestAccountTask = useCallback(
+    async (isCancelled = () => false) => {
+      try {
+        const taskList = await apiFetch("/api/tasks");
+        if (isCancelled()) return;
+        if (Array.isArray(taskList) && taskList.length > 0) {
+          const latestTask = taskList[0];
+          const detail = await apiFetch(`/api/tasks/${encodeURIComponent(latestTask.id)}`);
+          if (!isCancelled() && detail) {
+            setActiveTask(detail);
+            setSteps(Array.isArray(detail.steps) ? detail.steps : []);
+            setTaskReports(Array.isArray(detail.reports) ? detail.reports : []);
+            if (!TERMINAL_STATUSES.has(detail.status)) {
+              connectWebSocket(detail.id);
+            }
+          }
+        } else {
+          setActiveTask(null);
+          setSteps([]);
+          setTaskReports([]);
+        }
+      } catch {
+        // Non-fatal task hydration
       }
+    },
+    [connectWebSocket]
+  );
 
-      if (detail.status === "running" || detail.status === "paused") {
-        connectWebSocket(detail.id);
+  // Restore session from persistent Firebase Auth (Google Cloud Sync) or localStorage token on mount
+  useEffect(() => {
+    let cancelled = false;
+    let initialResolved = false;
+
+    const finishChecking = () => {
+      if (!cancelled && !initialResolved) {
+        initialResolved = true;
+        setAuthChecking(false);
+      }
+    };
+
+    const restoreLocalSession = async () => {
+      const token = getAuthToken();
+      if (!token) {
+        finishChecking();
+        return;
+      }
+      try {
+        const data = await apiFetch("/api/auth/me");
+        if (cancelled) return;
+        if (data?.user) {
+          resetAccountWorkspaceState();
+          setUser(data.user);
+          setCloudSyncStatus("local_only");
+          await loadLatestAccountTask(() => cancelled);
+        } else {
+          clearAuthToken();
+          setUser(null);
+        }
+      } catch {
+        if (!cancelled) {
+          clearAuthToken();
+          setUser(null);
+        }
+      } finally {
+        finishChecking();
+      }
+    };
+
+    const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
+      if (cancelled) return;
+      if (isManualAuthRef.current) {
+        finishChecking();
+        return;
+      }
+      if (fbUser && fbUser.emailVerified) {
+        try {
+          const idToken = await fbUser.getIdToken();
+          const data = await apiFetch("/api/auth/firebase-sync", {
+            method: "POST",
+            headers: { Authorization: `Bearer ${idToken}` },
+          });
+          if (cancelled || !data?.user) {
+            finishChecking();
+            return;
+          }
+          setAuthToken(data.token);
+          resetAccountWorkspaceState();
+          setFirebaseUser(fbUser);
+          setUser(data.user);
+          setCloudSyncStatus("syncing");
+          finishChecking();
+          try {
+            const syncRes = await hydrateAndSyncUserData(fbUser, data.user.id);
+            if (!cancelled) {
+              setCloudSyncStatus(syncRes.status === "synced" ? "synced" : "local_only");
+            }
+          } catch {
+            if (!cancelled) setCloudSyncStatus("error");
+          }
+          if (!cancelled) {
+            await loadLatestAccountTask(() => cancelled);
+          }
+          return;
+        } catch {
+          if (!cancelled) {
+            setFirebaseUser(null);
+          }
+        }
+      }
+      await restoreLocalSession();
+    });
+
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [loadLatestAccountTask, resetAccountWorkspaceState]);
+
+  const handleAuthenticated = async (authedUser, token, fbUser = null) => {
+    isManualAuthRef.current = true;
+    try {
+      resetAccountWorkspaceState();
+      setAuthToken(token);
+      setFirebaseUser(fbUser || null);
+      setUser(authedUser);
+      setActiveView("dashboard");
+
+      if (fbUser && fbUser.emailVerified) {
+        setCloudSyncStatus("syncing");
+        try {
+          const syncRes = await hydrateAndSyncUserData(fbUser, authedUser.id);
+          setCloudSyncStatus(syncRes.status === "synced" ? "synced" : "local_only");
+        } catch {
+          setCloudSyncStatus("error");
+        }
       } else {
-        closeSocket();
+        setCloudSyncStatus("local_only");
+      }
+
+      await loadLatestAccountTask();
+    } finally {
+      isManualAuthRef.current = false;
+    }
+  };
+
+  const handleSignOut = async () => {
+    try {
+      await apiFetch("/api/auth/logout", { method: "POST" });
+    } catch {
+      // Ignore logout failure
+    }
+    try {
+      await signOutFirebase();
+    } catch {
+      // Ignore Firebase sign-out error
+    }
+    resetAccountWorkspaceState();
+    clearAuthToken();
+    setFirebaseUser(null);
+    setCloudSyncStatus("local_only");
+    setUser(null);
+  };
+
+  const openTaskInWorkspace = async (taskId) => {
+    setWorkspaceError("");
+    setActiveView("workspace");
+    setMobileMenuOpen(false);
+    try {
+      const detail = await apiFetch(`/api/tasks/${encodeURIComponent(taskId)}`);
+      setActiveTask(detail);
+      setSteps(detail.steps || []);
+      setTaskReports(detail.reports || []);
+      const pending = (detail.approvals || []).find((a) => a.status === "pending");
+      if (detail.status === "waiting_for_approval" && pending) {
+        setPendingApproval(pending);
+        setPendingApprovalStep(
+          (detail.steps || []).find((s) => s.step_index === pending.step_index) || null
+        );
+      } else {
+        setPendingApproval(null);
+        setPendingApprovalStep(null);
+      }
+      connectWebSocket(taskId);
+    } catch (err) {
+      setWorkspaceError(err.message || "Failed to load task.");
+    }
+  };
+
+  const handleRunTask = async (instruction, targetUrl) => {
+    setWorkspaceError("");
+    setIsSubmittingTask(true);
+    setPendingApproval(null);
+    setPendingApprovalStep(null);
+    setTaskReports([]);
+    setSteps([]);
+    try {
+      const task = await apiFetch("/api/tasks", {
+        method: "POST",
+        body: { instruction, target_url: targetUrl },
+      });
+      setActiveTask(task);
+      setActiveView("workspace");
+      connectWebSocket(task.id);
+    } catch (err) {
+      setWorkspaceError(err.message || "Failed to start task.");
+    } finally {
+      setIsSubmittingTask(false);
+    }
+  };
+
+  const handleRerunTask = async (taskId) => {
+    setWorkspaceError("");
+    setPendingApproval(null);
+    setPendingApprovalStep(null);
+    setTaskReports([]);
+    setSteps([]);
+    setAccessNotice(null);
+    try {
+      const task = await apiFetch(`/api/tasks/${encodeURIComponent(taskId)}/rerun`, {
+        method: "POST",
+      });
+      setActiveTask(task);
+      setActiveView("workspace");
+      connectWebSocket(task.id);
+    } catch (err) {
+      setWorkspaceError(err.message || "Failed to rerun task.");
+    }
+  };
+
+  const handleApprovalDecision = async (decision, reason = null) => {
+    if (!activeTask) return;
+    setApprovalSubmitting(true);
+    try {
+      await apiFetch(`/api/tasks/${encodeURIComponent(activeTask.id)}/approve`, {
+        method: "POST",
+        body: { decision, reason },
+      });
+      setPendingApproval(null);
+      setPendingApprovalStep(null);
+    } catch (err) {
+      setWorkspaceError(err.message || "Approval submission failed.");
+    } finally {
+      setApprovalSubmitting(false);
+    }
+  };
+
+  const handleDiscoveryDecision = async (action) => {
+    if (!activeTask) return;
+    setWorkspaceError("");
+    setDecisionSubmitting(true);
+    try {
+      const res = await apiFetch(`/api/tasks/${encodeURIComponent(activeTask.id)}/decision`, {
+        method: "POST",
+        body: { action },
+      });
+      if (res?.task) setActiveTask(res.task);
+    } catch (err) {
+      setWorkspaceError(err.message || "Failed to submit discovery decision.");
+    } finally {
+      setDecisionSubmitting(false);
+    }
+  };
+
+  const handleSendAdditionalInstruction = async (text) => {
+    if (!activeTask) return;
+    const res = await apiFetch(
+      `/api/tasks/${encodeURIComponent(activeTask.id)}/additional-instructions`,
+      {
+        method: "POST",
+        body: { instruction: text },
+      }
+    );
+    if (res?.task) {
+      setActiveTask(res.task);
+    } else if (Array.isArray(res?.additional_instructions)) {
+      setActiveTask((prev) =>
+        prev ? { ...prev, additional_instructions: res.additional_instructions } : prev
+      );
+    }
+    if (firebaseUidRef.current) {
+      void pushTaskSnapshotToCloud(activeTask.id);
+    }
+  };
+
+  const handleTaskAction = async (action) => {
+    if (!activeTask) return;
+    setWorkspaceError("");
+    try {
+      const res = await apiFetch(`/api/tasks/${encodeURIComponent(activeTask.id)}/${action}`, {
+        method: "POST",
+      });
+      if (res?.task) setActiveTask(res.task);
+      if (action === "return-control" && res?.resumed === false && res?.challenge) {
+        setWorkspaceError(`Still paused for verification: ${res.challenge}`);
+      }
+      if (action === "takeover") {
+        setPendingApproval(null);
+        setPendingApprovalStep(null);
+        setPreferredSessionId(res?.session_id || res?.task?.session_id || activeTask.session_id || null);
+        setActiveView("sessions");
       }
     } catch (err) {
-      setToastError(`Could not load task: ${err.message}`);
+      setWorkspaceError(err.message || `Action ${action} failed.`);
     }
   };
 
-  const handleApprovalDecided = (decision) => {
-    if (pendingApproval) {
-      upsertStep({
-        ...pendingApproval,
-        status: decision === "approve" ? "approved" : "rejected",
-      });
+  const handleTakeoverFromSessions = async (taskId) => {
+    const res = await apiFetch(`/api/tasks/${encodeURIComponent(taskId)}/takeover`, {
+      method: "POST",
+    });
+    if (res?.task && activeTask?.id === taskId) {
+      setActiveTask(res.task);
     }
-    setPendingApproval(null);
-    setActiveTask((prev) => (prev ? { ...prev, status: "running" } : prev));
+    if (activeTask?.id === taskId) {
+      setPendingApproval(null);
+      setPendingApprovalStep(null);
+    }
+    if (res?.session_id) setPreferredSessionId(res.session_id);
   };
 
-  const isBusy =
-    activeTask?.status === "running" || activeTask?.status === "paused";
-  const statusKey = activeTask?.status || "idle";
+  if (authChecking) {
+    return (
+      <div className="relative flex min-h-screen items-center justify-center bg-[#000000] text-white">
+        <div className="ambient-bg" />
+        <div className="noise-overlay" />
+        <div className="relative z-10 flex flex-col items-center gap-3">
+          <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-[#525252]/60 bg-[#262626] text-white shadow-[0_0_25px_rgba(59,130,246,0.25)]">
+            <Terminal className="h-6 w-6 animate-pulse text-[#3B82F6]" />
+          </div>
+          <p className="font-mono text-xs text-[#A3A3A3]">Restoring persistent account session...</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return <AuthGate onAuthenticated={handleAuthenticated} />;
+  }
 
   return (
-    <div className="relative min-h-screen bg-[#0A0A0F] text-[#E5E7EB]">
+    <div className="relative flex min-h-screen bg-[#000000] text-white">
       <div className="ambient-bg" />
       <div className="noise-overlay" />
 
-      <div className="relative z-10 flex min-h-screen flex-col lg:flex-row">
-        {/* LEFT SIDEBAR (280px) */}
-        <aside className="flex w-full shrink-0 flex-col border-b border-white/[0.08] bg-[#0A0A0F]/80 p-4 backdrop-blur-md lg:h-screen lg:w-[280px] lg:border-b-0 lg:border-r lg:sticky lg:top-0">
-          <div className="mb-5 flex items-center gap-3 px-1">
-            <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-gradient-to-br from-[#00E5FF] to-[#A855F7] text-sm font-black text-[#0A0A0F] shadow-[0_0_20px_rgba(0,229,255,0.4)]">
-              Z
-            </div>
-            <div>
-              <h1 className="text-base font-bold tracking-tight text-white">Z-Operator</h1>
-              <p className="text-[10px] uppercase tracking-[0.16em] text-cyan-300/70">
-                Browser Agent Console
-              </p>
-            </div>
+      {/* Sidebar (desktop) */}
+      <aside className="relative z-20 hidden w-64 shrink-0 flex-col border-r border-[#525252]/40 bg-[#262626]/95 backdrop-blur-xl lg:flex">
+        <div className="flex items-center gap-2.5 border-b border-[#525252]/40 px-5 py-4">
+          <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-[#525252]/60 bg-[#000000]/60 text-white shadow-[0_0_15px_rgba(59,130,246,0.2)]">
+            <Terminal className="h-5 w-5 text-[#3B82F6]" />
           </div>
+          <div>
+            <h1 className="text-sm font-bold tracking-tight text-white">Z-Operator</h1>
+            <p className="text-[10px] text-[#A3A3A3]">Autonomous Browser Agent</p>
+          </div>
+        </div>
 
-          <TaskHistory
-            tasks={tasks}
-            activeTaskId={activeTask?.id}
-            onSelect={handleSelectTask}
-            onRefresh={fetchTasks}
-          />
-        </aside>
+        <nav className="flex-1 space-y-1 p-3">
+          {NAV_ITEMS.map((item) => {
+            const Icon = item.icon;
+            const active = activeView === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setActiveView(item.id)}
+                className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-xs font-medium transition-all duration-150 ${
+                  active
+                    ? "border border-[#3B82F6]/50 bg-gradient-to-r from-[#3B82F6]/20 to-[#8B5CF6]/20 text-white shadow-[0_0_18px_rgba(59,130,246,0.2)]"
+                    : "border border-transparent text-[#A3A3A3] hover:bg-[#525252]/30 hover:text-white"
+                }`}
+              >
+                <Icon className={`h-4 w-4 shrink-0 ${active ? "text-[#3B82F6]" : "text-[#A3A3A3]"}`} />
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
 
-        {/* MAIN CENTER (flex-1) */}
-        <main className="flex min-w-0 flex-1 flex-col gap-5 p-5 lg:p-6">
-          <div className="flex items-center justify-between gap-2">
-            <div>
-              <h2 className="text-sm font-semibold text-white">
-                Autonomous Execution Workspace
-              </h2>
-              <p className="text-xs text-gray-500">
-                Powered by Gemini 3.8 Flash + Playwright with human-in-the-loop approvals.
-              </p>
-            </div>
+        <div className="border-t border-[#525252]/40 p-3 space-y-2">
+          <a
+            href="/browser-test"
+            className="flex items-center gap-2 rounded-xl border border-[#525252]/40 bg-[#000000]/40 px-3 py-2 text-[11px] text-[#A3A3A3] transition hover:border-[#3B82F6]/50 hover:text-white hover:shadow-[0_0_12px_rgba(59,130,246,0.15)]"
+          >
+            <Wrench className="h-3.5 w-3.5 text-[#A3A3A3]" />
+            Chromium Diagnostic
+          </a>
+          <div className="flex items-center justify-between gap-1.5 px-2 py-1">
             <button
               type="button"
-              onClick={() => setPanelOpen((v) => !v)}
-              className="rounded-lg border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-gray-300 transition hover:border-cyan-400/40 hover:text-cyan-300"
+              onClick={() => setProfileModalOpen(true)}
+              className="min-w-0 flex-1 text-left rounded-xl p-1.5 transition hover:bg-[#525252]/30"
+              title="View profile & security"
             >
-              {panelOpen ? "Hide Telemetry" : "Show Telemetry"}
-            </button>
-          </div>
-
-          <TaskInput onExecute={handleExecute} isBusy={isBusy} />
-
-          <Timeline steps={steps} />
-
-          {report && <ReportPanel reportJson={report} />}
-        </main>
-
-        {/* RIGHT PANEL (320px, collapsible) */}
-        <AnimatePresence initial={false}>
-          {panelOpen && (
-            <motion.aside
-              initial={{ width: 0, opacity: 0 }}
-              animate={{ width: 320, opacity: 1 }}
-              exit={{ width: 0, opacity: 0 }}
-              transition={{ duration: 0.22 }}
-              className="w-full shrink-0 overflow-hidden border-t border-white/[0.08] bg-[#0A0A0F]/80 backdrop-blur-md lg:h-screen lg:border-l lg:border-t-0 lg:sticky lg:top-0"
-            >
-              <div className="flex w-full flex-col gap-4 p-5 lg:w-[320px]">
-                <h3 className="text-xs font-semibold uppercase tracking-[0.14em] text-gray-400">
-                  Live Status Summary
-                </h3>
-
-                <GlowCard className="space-y-4 p-4">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs text-gray-400">Task Status</span>
-                    <span
-                      className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold capitalize ${
-                        STATUS_STYLES[statusKey] || STATUS_STYLES.idle
-                      }`}
-                    >
-                      {statusKey}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs text-gray-400">Step Count</span>
-                    <span className="font-mono text-sm font-semibold text-white">
-                      {steps.length}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs text-gray-400">Elapsed Time</span>
-                    <span className="font-mono text-sm font-semibold text-cyan-300">
-                      {formatElapsed(elapsedSec)}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs text-gray-400">Approval Wait</span>
-                    <span className="font-mono text-xs text-purple-300">
-                      {formatElapsed(Math.round((activeTask?.approval_wait_ms || 0) / 1000))}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs text-gray-400">Model</span>
-                    <span className="font-mono text-[11px] text-gray-200">
-                      {activeTask?.model_name || "gemini-3.8-flash"}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs text-gray-400">Started</span>
-                    <span className="font-mono text-[11px] text-gray-400">
-                      {formatClock(activeTask?.created_at)}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs text-gray-400">Completed</span>
-                    <span className="font-mono text-[11px] text-gray-400">
-                      {formatClock(activeTask?.completed_at)}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs text-gray-400">WebSocket</span>
-                    <span
-                      className={`text-xs font-medium ${
-                        wsConnected ? "text-emerald-300" : "text-gray-500"
-                      }`}
-                    >
-                      {wsConnected ? "Connected" : "Idle"}
-                    </span>
-                  </div>
-                </GlowCard>
-
-                <GlowCard className="space-y-2 p-4">
-                  <div className="flex items-center gap-2 text-xs font-semibold text-purple-300">
-                    <span className="h-2 w-2 rounded-full bg-[#A855F7]" />
-                    <span>Manual Takeover</span>
-                  </div>
-                  <p className="text-xs leading-relaxed text-gray-400">
-                    Consequential actions (submit, confirm, delete, pay) automatically pause
-                    execution and open the approval modal so you can inspect the screenshot
-                    and approve or reject with guidance.
-                  </p>
-                </GlowCard>
-
-                {activeTask && (
-                  <GlowCard className="space-y-2 p-4">
-                    <div className="text-[11px] font-semibold uppercase tracking-wider text-gray-500">
-                      Active Task ID
-                    </div>
-                    <div className="break-all font-mono text-[11px] text-gray-300">
-                      {activeTask.id}
-                    </div>
-                  </GlowCard>
+              <div className="flex items-center gap-1.5">
+                <p className="truncate text-xs font-medium text-white">{user.display_name}</p>
+                {user.email_verified && (
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 shrink-0" title="Email verified" />
                 )}
               </div>
-            </motion.aside>
-          )}
-        </AnimatePresence>
-      </div>
-
-      {/* Human-in-the-loop Approval Modal */}
-      <ApprovalModal
-        step={pendingApproval}
-        taskId={activeTask?.id}
-        onDecided={handleApprovalDecided}
-      />
-
-      {/* Error Toast */}
-      <AnimatePresence>
-        {toastError && (
-          <motion.div
-            initial={{ opacity: 0, y: 20 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: 20 }}
-            className="fixed bottom-5 right-5 z-50 flex max-w-md items-start gap-3 rounded-xl border border-rose-500/40 bg-[#1a0d12]/95 px-4 py-3 text-xs text-rose-200 shadow-2xl backdrop-blur-md"
-          >
-            <div className="flex-1 leading-relaxed">{toastError}</div>
+              <p className="truncate text-[10px] text-[#A3A3A3]">{user.email}</p>
+            </button>
             <button
               type="button"
-              onClick={() => setToastError(null)}
-              className="text-rose-300/80 hover:text-white"
-              aria-label="Dismiss error"
+              onClick={() => setProfileModalOpen(true)}
+              className="rounded-lg p-1.5 text-[#A3A3A3] transition hover:bg-[#525252]/40 hover:text-white"
+              title="Account Profile"
             >
-              ✕
+              <User className="h-4 w-4" />
             </button>
-          </motion.div>
-        )}
-      </AnimatePresence>
+            <button
+              type="button"
+              onClick={handleSignOut}
+              className="rounded-lg p-1.5 text-[#A3A3A3] transition hover:bg-rose-500/20 hover:text-rose-300"
+              title="Sign out"
+            >
+              <LogOut className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+      </aside>
+
+      {/* Mobile Drawer */}
+      {mobileMenuOpen && (
+        <div className="fixed inset-0 z-40 flex lg:hidden">
+          <div
+            className="fixed inset-0 bg-black/80 backdrop-blur-sm"
+            onClick={() => setMobileMenuOpen(false)}
+          />
+          <aside className="relative z-50 flex w-64 flex-col border-r border-[#525252]/40 bg-[#262626] p-3 shadow-2xl">
+            <div className="mb-3 flex items-center justify-between px-2">
+              <span className="text-sm font-bold text-white">Z-Operator</span>
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen(false)}
+                className="rounded p-1 text-[#A3A3A3] hover:text-white"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <nav className="flex-1 space-y-1">
+              {NAV_ITEMS.map((item) => {
+                const Icon = item.icon;
+                const active = activeView === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      setActiveView(item.id);
+                      setMobileMenuOpen(false);
+                    }}
+                    className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-xs font-medium transition ${
+                      active
+                        ? "border border-[#3B82F6]/50 bg-gradient-to-r from-[#3B82F6]/20 to-[#8B5CF6]/20 text-white shadow-[0_0_15px_rgba(59,130,246,0.2)]"
+                        : "text-[#A3A3A3] hover:bg-[#525252]/30 hover:text-white"
+                    }`}
+                  >
+                    <Icon className="h-4 w-4" />
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })}
+            </nav>
+            <button
+              type="button"
+              onClick={handleSignOut}
+              className="mt-3 btn-destructive py-2 text-xs font-semibold"
+            >
+              <LogOut className="h-4 w-4" />
+              Sign Out
+            </button>
+          </aside>
+        </div>
+      )}
+
+      {/* Main Content */}
+      <div className="relative z-10 flex min-w-0 flex-1 flex-col">
+        <header className="flex items-center justify-between border-b border-[#525252]/40 bg-[#262626]/90 px-4 py-3 backdrop-blur-md lg:hidden">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              className="rounded-lg border border-[#525252]/60 p-1.5 text-white hover:bg-[#525252]/30"
+            >
+              <Menu className="h-5 w-5" />
+            </button>
+            <span className="text-sm font-bold text-white">Z-Operator</span>
+          </div>
+          <span className="truncate text-xs text-[#A3A3A3]">{user.display_name}</span>
+        </header>
+
+        <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 sm:px-6 lg:px-8">
+          {activeView === "dashboard" && (
+            <DashboardView
+              onNavigate={setActiveView}
+              onOpenTask={openTaskInWorkspace}
+              cloudSyncStatus={cloudSyncStatus}
+            />
+          )}
+          {activeView === "workspace" && (
+            <WorkspaceView
+              task={activeTask}
+              steps={steps}
+              reports={taskReports}
+              isSubmitting={isSubmittingTask}
+              decisionSubmitting={decisionSubmitting}
+              errorMessage={workspaceError}
+              onRunTask={handleRunTask}
+              onPause={() => handleTaskAction("pause")}
+              onResume={() => handleTaskAction("resume")}
+              onCancel={() => handleTaskAction("cancel")}
+              onTakeover={() => handleTaskAction("takeover")}
+              onReturnControl={() => handleTaskAction("return-control")}
+              onDecision={handleDiscoveryDecision}
+              onRerun={handleRerunTask}
+              onOpenSessions={() => {
+                setPreferredSessionId(activeTask?.session_id || null);
+                setActiveView("sessions");
+              }}
+              onReportsGenerated={(created) => {
+                setTaskReports(created || []);
+                if (firebaseUidRef.current && Array.isArray(created) && created.length > 0) {
+                  void syncReportsToCloud(firebaseUidRef.current, created);
+                  if (activeTask?.id) {
+                    void pushTaskSnapshotToCloud(activeTask.id);
+                  }
+                }
+              }}
+              onSendAdditionalInstruction={handleSendAdditionalInstruction}
+              accessNotice={accessNotice}
+              onStartGoogleHandoff={async () => {
+                await signInWithGoogle();
+              }}
+            />
+          )}
+          {activeView === "tasks" && (
+            <MyTasksView
+              onOpenTask={openTaskInWorkspace}
+              onRerunTask={handleRerunTask}
+              onTaskDeleted={(taskId) => {
+                if (activeTask?.id === taskId) {
+                  resetAccountWorkspaceState();
+                }
+                if (firebaseUidRef.current) {
+                  void deleteTaskFromCloud(firebaseUidRef.current, taskId);
+                }
+              }}
+            />
+          )}
+          {activeView === "history" && (
+            <HistoryView onRerunTask={handleRerunTask} />
+          )}
+          {activeView === "approvals" && (
+            <ApprovalCenterView onOpenTask={openTaskInWorkspace} />
+          )}
+          {activeView === "reports" && (
+            <ReportsView onOpenTask={openTaskInWorkspace} />
+          )}
+          {activeView === "downloads" && (
+            <DownloadsView onOpenTask={openTaskInWorkspace} />
+          )}
+          {activeView === "sessions" && (
+            <SessionsView
+              onOpenTask={openTaskInWorkspace}
+              preferredSessionId={preferredSessionId}
+              onTakeoverTask={handleTakeoverFromSessions}
+            />
+          )}
+          {activeView === "integrations" && (
+            <IntegrationsView
+              onIntegrationSaved={(ig) => {
+                if (firebaseUidRef.current) {
+                  void syncIntegrationToCloud(firebaseUidRef.current, ig);
+                }
+              }}
+              onIntegrationDeleted={(igId) => {
+                if (firebaseUidRef.current) {
+                  void deleteIntegrationFromCloud(firebaseUidRef.current, igId);
+                }
+              }}
+            />
+          )}
+          {activeView === "settings" && (
+            <SettingsView
+              onSettingsSaved={(s) => {
+                if (firebaseUidRef.current) {
+                  void syncSettingsToCloud(firebaseUidRef.current, s);
+                }
+              }}
+            />
+          )}
+        </main>
+      </div>
+
+      <ApprovalModal
+        open={Boolean(pendingApproval || pendingApprovalStep)}
+        approval={pendingApproval}
+        step={pendingApprovalStep}
+        submitting={approvalSubmitting}
+        onApprove={() => handleApprovalDecision("approve")}
+        onReject={(reason) => handleApprovalDecision("reject", reason)}
+        onTakeover={() => handleTaskAction("takeover")}
+      />
+
+      {profileModalOpen && (
+        <UserProfileModal
+          user={user}
+          onClose={() => setProfileModalOpen(false)}
+          onUserUpdated={(updated) => setUser(updated)}
+        />
+      )}
     </div>
   );
 }

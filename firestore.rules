@@ -1,0 +1,638 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // ------------------------------------------------------------------
+    // Helper Functions (Pure & Least-Privilege)
+    // ------------------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isSignedIn()
+        && request.auth.uid == userId
+        && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string
+        && id.size() > 0
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isStr(val, maxLen) {
+      return val is string && val.size() <= maxLen;
+    }
+
+    function isNonEmptyStr(val, maxLen) {
+      return val is string && val.size() > 0 && val.size() <= maxLen;
+    }
+
+    function isValidOptionalMap(data, key, maxKeys) {
+      return !(key in data) || (data[key] is map && data[key].size() <= maxKeys);
+    }
+
+    function isTerminalTaskStatus(status) {
+      return status in ['completed', 'partial', 'failed', 'cancelled'];
+    }
+
+    function isValidTaskStatus(status) {
+      return status in [
+        'planning',
+        'running',
+        'waiting_for_approval',
+        'awaiting_decision',
+        'paused',
+        'resuming',
+        'completed',
+        'partial',
+        'failed',
+        'cancelled'
+      ];
+    }
+
+    function isValidStepStatus(status) {
+      return status in [
+        'pending',
+        'running',
+        'paused',
+        'approved',
+        'rejected',
+        'done',
+        'error',
+        'recovered',
+        'cancelled'
+      ];
+    }
+
+    function isValidActionType(actionType) {
+      return actionType in ['readonly', 'write', 'consequential'];
+    }
+
+    // ------------------------------------------------------------------
+    // Entity Validators (Standalone & Schema-Strict)
+    // ------------------------------------------------------------------
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+        'uid',
+        'email',
+        'displayName',
+        'emailVerified',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'uid',
+        'email',
+        'displayName',
+        'emailVerified',
+        'legacyOwnerId',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.uid == userId
+      && isValidId(data.uid)
+      && isNonEmptyStr(data.email, 254)
+      && data.email.matches('^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$')
+      && isNonEmptyStr(data.displayName, 100)
+      && data.emailVerified is bool
+      && (!('legacyOwnerId' in data) || isStr(data.legacyOwnerId, 128))
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidUserSettings(data, userId) {
+      return data.keys().hasAll([
+        'ownerId',
+        'modelName',
+        'maxSteps',
+        'stepTimeoutMs',
+        'taskTimeoutMs',
+        'maxConcurrentSessions',
+        'captureScreenshots',
+        'blockPrivateNetworks',
+        'requireApprovalForWrites',
+        'retentionDays',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId',
+        'modelName',
+        'maxSteps',
+        'stepTimeoutMs',
+        'taskTimeoutMs',
+        'maxConcurrentSessions',
+        'captureScreenshots',
+        'blockPrivateNetworks',
+        'requireApprovalForWrites',
+        'retentionDays',
+        'updatedAt'
+      ])
+      && data.ownerId == userId
+      && isNonEmptyStr(data.modelName, 100)
+      && data.maxSteps is number && data.maxSteps >= 1 && data.maxSteps <= 100
+      && data.stepTimeoutMs is number && data.stepTimeoutMs >= 1000 && data.stepTimeoutMs <= 300000
+      && data.taskTimeoutMs is number && data.taskTimeoutMs >= 10000 && data.taskTimeoutMs <= 3600000
+      && data.maxConcurrentSessions is number && data.maxConcurrentSessions >= 1 && data.maxConcurrentSessions <= 10
+      && data.captureScreenshots is bool
+      && data.blockPrivateNetworks is bool
+      && data.requireApprovalForWrites is bool
+      && data.retentionDays is number && data.retentionDays >= 1 && data.retentionDays <= 3650
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidTask(data, userId, taskId) {
+      return data.keys().hasAll([
+        'id',
+        'ownerId',
+        'instruction',
+        'targetUrl',
+        'objective',
+        'status',
+        'plan',
+        'currentStepIndex',
+        'currentUrl',
+        'maxSteps',
+        'manualTakeover',
+        'createdAtIso',
+        'startedAtIso',
+        'completedAtIso',
+        'elapsedMs',
+        'taskTimeoutMs',
+        'approvalWaitMs',
+        'modelName',
+        'extractedRecords',
+        'reportIds',
+        'errorStage',
+        'errorMessage',
+        'logs',
+        'researchMode',
+        'requestedFields',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'id',
+        'ownerId',
+        'shortTitle',
+        'instruction',
+        'additionalInstructions',
+        'targetUrl',
+        'objective',
+        'status',
+        'plan',
+        'currentStepIndex',
+        'currentUrl',
+        'maxSteps',
+        'manualTakeover',
+        'createdAtIso',
+        'startedAtIso',
+        'completedAtIso',
+        'elapsedMs',
+        'taskTimeoutMs',
+        'approvalWaitMs',
+        'modelName',
+        'extractedRecords',
+        'reportSummary',
+        'reportIds',
+        'errorStage',
+        'errorMessage',
+        'logs',
+        'researchMode',
+        'requestedFields',
+        'researchStats',
+        'verification',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.id == taskId
+      && isValidId(data.id)
+      && data.ownerId == userId
+      && (!('shortTitle' in data) || isStr(data.shortTitle, 120))
+      && isNonEmptyStr(data.instruction, 4000)
+      && (!('additionalInstructions' in data) || (data.additionalInstructions is list && data.additionalInstructions.size() <= 100))
+      && isStr(data.targetUrl, 2048)
+      && isStr(data.objective, 2000)
+      && isValidTaskStatus(data.status)
+      && data.plan is list && data.plan.size() <= 50
+      && data.currentStepIndex is number && data.currentStepIndex >= 0 && data.currentStepIndex <= 500
+      && isStr(data.currentUrl, 2048)
+      && data.maxSteps is number && data.maxSteps >= 1 && data.maxSteps <= 200
+      && data.manualTakeover is bool
+      && isStr(data.createdAtIso, 64)
+      && isStr(data.startedAtIso, 64)
+      && isStr(data.completedAtIso, 64)
+      && data.elapsedMs is number && data.elapsedMs >= 0 && data.elapsedMs <= 86400000
+      && data.taskTimeoutMs is number && data.taskTimeoutMs >= 0 && data.taskTimeoutMs <= 86400000
+      && data.approvalWaitMs is number && data.approvalWaitMs >= 0 && data.approvalWaitMs <= 86400000
+      && isStr(data.modelName, 128)
+      && data.extractedRecords is list && data.extractedRecords.size() <= 500
+      && isValidOptionalMap(data, 'reportSummary', 50)
+      && data.reportIds is list && data.reportIds.size() <= 100
+      && isStr(data.errorStage, 200)
+      && isStr(data.errorMessage, 2000)
+      && data.logs is list && data.logs.size() <= 250
+      && isStr(data.researchMode, 40)
+      && data.requestedFields is list && data.requestedFields.size() <= 50
+      && isValidOptionalMap(data, 'researchStats', 30)
+      && isValidOptionalMap(data, 'verification', 20)
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidTaskStep(data, userId, taskId) {
+      return data.keys().hasAll([
+        'taskId',
+        'ownerId',
+        'stepIndex',
+        'actionType',
+        'toolName',
+        'description',
+        'reason',
+        'status',
+        'url',
+        'screenshotPath',
+        'timestampIso',
+        'durationMs',
+        'error',
+        'observationSummary',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'taskId',
+        'ownerId',
+        'stepIndex',
+        'actionType',
+        'toolName',
+        'description',
+        'reason',
+        'status',
+        'url',
+        'screenshotPath',
+        'timestampIso',
+        'durationMs',
+        'error',
+        'observationSummary',
+        'updatedAt'
+      ])
+      && data.taskId == taskId
+      && isValidId(data.taskId)
+      && data.ownerId == userId
+      && data.stepIndex is number && data.stepIndex >= 0 && data.stepIndex <= 500
+      && isValidActionType(data.actionType)
+      && isStr(data.toolName, 128)
+      && isStr(data.description, 2000)
+      && isStr(data.reason, 2000)
+      && isValidStepStatus(data.status)
+      && isStr(data.url, 2048)
+      && isStr(data.screenshotPath, 1024)
+      && isStr(data.timestampIso, 64)
+      && data.durationMs is number && data.durationMs >= 0 && data.durationMs <= 3600000
+      && isStr(data.error, 2000)
+      && isStr(data.observationSummary, 4000)
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidReport(data, userId, reportId) {
+      return data.keys().hasAll([
+        'id',
+        'taskId',
+        'ownerId',
+        'format',
+        'filename',
+        'sourceUrl',
+        'recordCount',
+        'sizeBytes',
+        'createdAtIso',
+        'downloadCount',
+        'lastDownloadedAtIso',
+        'records',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'id',
+        'taskId',
+        'ownerId',
+        'format',
+        'filename',
+        'sourceUrl',
+        'recordCount',
+        'sizeBytes',
+        'createdAtIso',
+        'downloadCount',
+        'lastDownloadedAtIso',
+        'records',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.id == reportId
+      && isValidId(data.id)
+      && isValidId(data.taskId)
+      && data.ownerId == userId
+      && data.format in ['csv', 'xlsx', 'json']
+      && isNonEmptyStr(data.filename, 256)
+      && isStr(data.sourceUrl, 2048)
+      && data.recordCount is number && data.recordCount >= 0 && data.recordCount <= 50000
+      && data.sizeBytes is number && data.sizeBytes >= 0 && data.sizeBytes <= 100000000
+      && isStr(data.createdAtIso, 64)
+      && data.downloadCount is number && data.downloadCount >= 0 && data.downloadCount <= 1000000
+      && isStr(data.lastDownloadedAtIso, 64)
+      && data.records is list && data.records.size() <= 500
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidApproval(data, userId, approvalId) {
+      return data.keys().hasAll([
+        'id',
+        'taskId',
+        'ownerId',
+        'stepIndex',
+        'toolName',
+        'actionType',
+        'targetUrl',
+        'description',
+        'rationale',
+        'status',
+        'reason',
+        'screenshotPath',
+        'createdAtIso',
+        'decidedAtIso',
+        'waitMs',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'id',
+        'taskId',
+        'ownerId',
+        'stepIndex',
+        'toolName',
+        'actionType',
+        'targetUrl',
+        'description',
+        'rationale',
+        'status',
+        'reason',
+        'screenshotPath',
+        'createdAtIso',
+        'decidedAtIso',
+        'waitMs',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.id == approvalId
+      && isValidId(data.id)
+      && isValidId(data.taskId)
+      && data.ownerId == userId
+      && data.stepIndex is number && data.stepIndex >= 0 && data.stepIndex <= 500
+      && isStr(data.toolName, 128)
+      && isValidActionType(data.actionType)
+      && isStr(data.targetUrl, 2048)
+      && isStr(data.description, 2000)
+      && isStr(data.rationale, 2000)
+      && data.status in ['pending', 'approved', 'rejected']
+      && isStr(data.reason, 1000)
+      && isStr(data.screenshotPath, 1024)
+      && isStr(data.createdAtIso, 64)
+      && isStr(data.decidedAtIso, 64)
+      && data.waitMs is number && data.waitMs >= 0 && data.waitMs <= 86400000
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidIntegration(data, userId, integrationId) {
+      return data.keys().hasAll([
+        'id',
+        'ownerId',
+        'name',
+        'baseUrl',
+        'description',
+        'authType',
+        'authNotes',
+        'status',
+        'lastCheckedAtIso',
+        'createdAtIso',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'id',
+        'ownerId',
+        'name',
+        'baseUrl',
+        'description',
+        'authType',
+        'authNotes',
+        'status',
+        'lastCheckedAtIso',
+        'createdAtIso',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.id == integrationId
+      && isValidId(data.id)
+      && data.ownerId == userId
+      && isNonEmptyStr(data.name, 100)
+      && isNonEmptyStr(data.baseUrl, 2048)
+      && data.baseUrl.matches('^https?://.*')
+      && isStr(data.description, 500)
+      && data.authType in ['none', 'form_login', 'header_token', 'manual_session']
+      && isStr(data.authNotes, 500)
+      && data.status in ['configured', 'unverified', 'reachable', 'unreachable']
+      && isStr(data.lastCheckedAtIso, 64)
+      && isStr(data.createdAtIso, 64)
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    // ------------------------------------------------------------------
+    // Match Rules (Strict Per-User Isolation)
+    // ------------------------------------------------------------------
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isVerifiedOwner(userId);
+      allow list: if false;
+
+      allow create: if isValidId(userId)
+        && isVerifiedOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().email == request.auth.token.email
+        && incoming().emailVerified == request.auth.token.email_verified
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(userId)
+        && isVerifiedOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().emailVerified == existing().emailVerified
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+
+      allow delete: if false;
+
+      match /settings/{settingId} {
+        allow get: if isValidId(userId) && isValidId(settingId) && isVerifiedOwner(userId);
+        allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isValidId(userId)
+          && isValidId(settingId)
+          && isVerifiedOwner(userId)
+          && isValidUserSettings(incoming(), userId)
+          && incoming().updatedAt == request.time;
+
+        allow update: if isValidId(userId)
+          && isValidId(settingId)
+          && isVerifiedOwner(userId)
+          && isValidUserSettings(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().updatedAt == request.time;
+
+        allow delete: if isValidId(userId) && isValidId(settingId) && isVerifiedOwner(userId);
+      }
+
+      match /tasks/{taskId} {
+        allow get: if isValidId(userId) && isValidId(taskId) && isVerifiedOwner(userId);
+        allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isValidId(userId)
+          && isValidId(taskId)
+          && isVerifiedOwner(userId)
+          && isValidTask(incoming(), userId, taskId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isValidId(userId)
+          && isValidId(taskId)
+          && isVerifiedOwner(userId)
+          && isValidTask(incoming(), userId, taskId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAtIso == existing().createdAtIso
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (!isTerminalTaskStatus(existing().status) || incoming().status == existing().status);
+
+        allow delete: if isValidId(userId) && isValidId(taskId) && isVerifiedOwner(userId);
+
+        match /steps/{stepId} {
+          allow get: if isValidId(userId) && isValidId(taskId) && isValidId(stepId) && isVerifiedOwner(userId);
+          allow list: if isVerifiedOwner(userId)
+            && resource.data.ownerId == request.auth.uid
+            && resource.data.taskId == taskId;
+
+          allow create: if isValidId(userId)
+            && isValidId(taskId)
+            && isValidId(stepId)
+            && isVerifiedOwner(userId)
+            && exists(/databases/$(database)/documents/users/$(userId)/tasks/$(taskId))
+            && isValidTaskStep(incoming(), userId, taskId)
+            && incoming().updatedAt == request.time;
+
+          allow update: if isValidId(userId)
+            && isValidId(taskId)
+            && isValidId(stepId)
+            && isVerifiedOwner(userId)
+            && isValidTaskStep(incoming(), userId, taskId)
+            && incoming().ownerId == existing().ownerId
+            && incoming().taskId == existing().taskId
+            && incoming().stepIndex == existing().stepIndex
+            && incoming().updatedAt == request.time;
+
+          allow delete: if isValidId(userId) && isValidId(taskId) && isValidId(stepId) && isVerifiedOwner(userId);
+        }
+      }
+
+      match /reports/{reportId} {
+        allow get: if isValidId(userId) && isValidId(reportId) && isVerifiedOwner(userId);
+        allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isValidId(userId)
+          && isValidId(reportId)
+          && isVerifiedOwner(userId)
+          && isValidReport(incoming(), userId, reportId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isValidId(userId)
+          && isValidId(reportId)
+          && isVerifiedOwner(userId)
+          && isValidReport(incoming(), userId, reportId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().taskId == existing().taskId
+          && incoming().createdAtIso == existing().createdAtIso
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time;
+
+        allow delete: if isValidId(userId) && isValidId(reportId) && isVerifiedOwner(userId);
+      }
+
+      match /approvals/{approvalId} {
+        allow get: if isValidId(userId) && isValidId(approvalId) && isVerifiedOwner(userId);
+        allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isValidId(userId)
+          && isValidId(approvalId)
+          && isVerifiedOwner(userId)
+          && isValidApproval(incoming(), userId, approvalId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isValidId(userId)
+          && isValidId(approvalId)
+          && isVerifiedOwner(userId)
+          && isValidApproval(incoming(), userId, approvalId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().taskId == existing().taskId
+          && incoming().createdAtIso == existing().createdAtIso
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time;
+
+        allow delete: if isValidId(userId) && isValidId(approvalId) && isVerifiedOwner(userId);
+      }
+
+      match /integrations/{integrationId} {
+        allow get: if isValidId(userId) && isValidId(integrationId) && isVerifiedOwner(userId);
+        allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isValidId(userId)
+          && isValidId(integrationId)
+          && isVerifiedOwner(userId)
+          && isValidIntegration(incoming(), userId, integrationId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isValidId(userId)
+          && isValidId(integrationId)
+          && isVerifiedOwner(userId)
+          && isValidIntegration(incoming(), userId, integrationId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAtIso == existing().createdAtIso
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time;
+
+        allow delete: if isValidId(userId) && isValidId(integrationId) && isVerifiedOwner(userId);
+      }
+    }
+
+    // Default deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
