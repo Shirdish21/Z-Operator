@@ -15,10 +15,27 @@ import type {
   BrowserDialogRecord,
   TrackedBrowserDownload,
 } from "./completionVerifier.ts";
+import {
+  DomRefMismatchError,
+  normalizeComparableUrl,
+  selectSafeFallbackCandidate,
+  validateResolvedElement,
+  type DomRefDebugEntry,
+  type ExpectedTargetFingerprint,
+  type ResolvedElementSnapshot,
+} from "./domRefValidation.ts";
 import type { BrowserSessionInfo, BrowserTabInfo } from "./types.ts";
+
+export {
+  DomRefMismatchError,
+  type DomRefDebugEntry,
+  type ExpectedTargetFingerprint,
+  type ResolvedElementSnapshot,
+};
 
 export interface InteractiveElement {
   ref: string;
+  obsId?: string;
   tag: string;
   role: string;
   type: string;
@@ -27,6 +44,10 @@ export interface InteractiveElement {
   href?: string;
   name?: string;
   placeholder?: string;
+  id?: string;
+  dataTestId?: string;
+  ariaLabel?: string;
+  inFooter?: boolean;
   value?: string;
   checked?: boolean;
   disabled?: boolean;
@@ -37,6 +58,9 @@ export interface InteractiveElement {
 export interface PageObservation {
   url: string;
   title: string;
+  observationId?: string;
+  capturedAt?: string;
+  footerElementsFiltered?: number;
   tabs: BrowserTabInfo[];
   visibleText: string;
   interactiveElements: InteractiveElement[];
@@ -93,6 +117,9 @@ export interface ManagedBrowserSession {
   lastHttpStatus: number | null;
   activeDialogs: BrowserDialogRecord[];
   trackedDownloads: TrackedBrowserDownload[];
+  observationSeq: number;
+  lastObservation: PageObservation | null;
+  refDebugLogs: DomRefDebugEntry[];
   lastPreviewBuffer?: Buffer;
   lastPreviewAt?: number;
   previewInFlight?: Promise<Buffer> | null;
@@ -102,7 +129,59 @@ export interface ManagedBrowserSession {
 const DEFAULT_SESSION_TTL_MS = 10 * 60 * 1000; // 10 minutes default TTL
 const HUMAN_PAUSE_GRACE_MS = 5 * 60 * 1000; // extra grace during manual takeover/auth before abandoned-session cleanup
 const MAX_CONSOLE_ERRORS = 20;
+const MAX_REF_DEBUG_LOGS = 100;
 const sessions = new Map<string, ManagedBrowserSession>();
+
+function recordDomRefDebug(
+  session: ManagedBrowserSession,
+  entry: DomRefDebugEntry,
+  emitWarn = false
+): void {
+  session.refDebugLogs.push(entry);
+  if (session.refDebugLogs.length > MAX_REF_DEBUG_LOGS) {
+    session.refDebugLogs.shift();
+  }
+  if (emitWarn) {
+    console.warn(
+      "[ZOP-DOM-REF]",
+      JSON.stringify({
+        phase: entry.phase,
+        ref: entry.ref,
+        obsId: entry.obsId,
+        currentObsId: entry.currentObsId,
+        method: entry.resolutionMethod,
+        fallbackUsed: entry.fallbackUsed,
+        reason: entry.reason,
+        expected: {
+          tag: entry.expectedTarget.tag,
+          role: entry.expectedTarget.role,
+          label: entry.expectedTarget.label,
+          text: entry.expectedTarget.text,
+          href: entry.expectedTarget.href,
+        },
+        actual: entry.actualTarget
+          ? {
+              matchCount: entry.actualTarget.matchCount,
+              visible: entry.actualTarget.visible,
+              inFooter: entry.actualTarget.inFooter,
+              obsId: entry.actualTarget.obsId,
+              tag: entry.actualTarget.tag,
+              role: entry.actualTarget.role,
+              label: entry.actualTarget.label,
+              text: entry.actualTarget.text,
+              href: entry.actualTarget.href,
+            }
+          : null,
+        outcomeVerified: entry.outcomeVerified,
+        outcomeSignals: entry.outcomeSignals,
+      })
+    );
+  }
+}
+
+export function getDomRefDebugLogs(session: ManagedBrowserSession): DomRefDebugEntry[] {
+  return [...session.refDebugLogs];
+}
 
 function touchSession(session: ManagedBrowserSession, ttlMs?: number): void {
   const baseTtl = ttlMs ?? session.idleTtlMs ?? DEFAULT_SESSION_TTL_MS;
@@ -385,6 +464,9 @@ export async function createBrowserSession(options: {
     lastHttpStatus: null,
     activeDialogs: [],
     trackedDownloads: [],
+    observationSeq: 0,
+    lastObservation: null,
+    refDebugLogs: [],
     previewInFlight: null,
   };
 
@@ -610,21 +692,93 @@ async function extractPageObservation(
     }
   }
 
-  const domSnapshot = (await page.evaluate(`(() => {
+  const nextObsSeq = (session.observationSeq || 0) + 1;
+  session.observationSeq = nextObsSeq;
+  const observationId = `obs_${nextObsSeq}_${crypto.randomBytes(3).toString("hex")}`;
+  const isMainActivePage = includeTabs && session.pages[session.activePageIndex] === page;
+
+  const domSnapshot = (await page.evaluate(`((OBS_ID) => {
     const MAX_ELEMENTS = 120;
-    function isVisible(el) {
-      if (!(el instanceof HTMLElement)) return false;
+
+    // 1. Always wipe ALL prior observation refs before assigning fresh ones so
+    // stale hidden/removed/mutated elements can never collide with new refs.
+    const priorTagged = document.querySelectorAll("[data-zop-ref], [data-zop-obs]");
+    for (const prev of priorTagged) {
+      prev.removeAttribute("data-zop-ref");
+      prev.removeAttribute("data-zop-obs");
+    }
+
+    function getHiddenReason(el) {
+      if (!el || !(el instanceof HTMLElement)) return "not_html_element";
+      if (!el.isConnected) return "detached";
+      if (el.tagName.toLowerCase() === "input" && (el.getAttribute("type") || "").toLowerCase() === "hidden") {
+        return "input_type_hidden";
+      }
+      if (el.hasAttribute("hidden")) return "hidden_attribute";
+      if (el.closest("[hidden], [aria-hidden='true'], [inert]")) {
+        return "hidden_or_inert_ancestor";
+      }
       const style = window.getComputedStyle(el);
-      if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) {
-        return false;
+      if (style.display === "none") return "display_none";
+      if (style.visibility === "hidden" || style.visibility === "collapse") return "visibility_hidden";
+      if (style.pointerEvents === "none") return "pointer_events_none";
+      if (Number(style.opacity) === 0) return "opacity_zero";
+      const clip = (style.clip || "").replace(/\\s+/g, "");
+      if (clip === "rect(0px,0px,0px,0px)" || clip === "rect(0,0,0,0)") return "sr_only_clip";
+      const clipPath = (style.clipPath || "").toLowerCase();
+      if (clipPath.includes("inset(50%") || clipPath.includes("inset(100%")) return "sr_only_clip_path";
+      if (typeof el.checkVisibility === "function") {
+        try {
+          if (!el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) {
+            return "check_visibility_false";
+          }
+        } catch (e) {
+          // Ignore unsupported option fallback
+        }
+      }
+      let cur = el.parentElement;
+      let depth = 0;
+      while (cur && depth < 12) {
+        const pst = window.getComputedStyle(cur);
+        if (pst.display === "none") return "ancestor_display_none";
+        if (Number(pst.opacity) === 0) return "ancestor_opacity_zero";
+        cur = cur.parentElement;
+        depth++;
       }
       const rect = el.getBoundingClientRect();
-      return rect.width > 0 && rect.height > 0;
+      if (rect.width < 2 || rect.height < 2) return "zero_or_tiny_rect";
+      return null;
+    }
+
+    function isVisible(el) {
+      return getHiddenReason(el) === null;
+    }
+
+    function isIrrelevantFooterEl(el) {
+      if (!el || !(el instanceof HTMLElement)) return false;
+      const footerContainer = el.closest(
+        'footer, [role="contentinfo"], #footer, #footcnt, #fbar, [data-testid="footer"], [data-testid*="site-footer" i], [class*="site-footer" i], [id*="site-footer" i]'
+      );
+      if (!footerContainer) return false;
+      // Preserve explicit form submit controls if a page puts a real newsletter/search form in footer
+      if (footerContainer.closest("main")) return false;
+      return true;
     }
 
     function getLabel(el) {
       const aria = el.getAttribute("aria-label");
       if (aria) return aria.trim();
+      const labelledBy = el.getAttribute("aria-labelledby");
+      if (labelledBy) {
+        const parts = labelledBy
+          .split(/\\s+/)
+          .map(function (id) {
+            const refEl = document.getElementById(id);
+            return refEl ? (refEl.textContent || "").trim() : "";
+          })
+          .filter(Boolean);
+        if (parts.length > 0) return parts.join(" ").replace(/\\s+/g, " ").trim();
+      }
       const id = el.getAttribute("id");
       if (id) {
         const lbl = document.querySelector('label[for="' + CSS.escape(id) + '"]');
@@ -662,9 +816,19 @@ async function extractPageObservation(
     const interactiveSelector =
       'a[href], button, input, textarea, select, [role="button"], [role="link"], [role="checkbox"], [role="radio"], [role="tab"]';
     const allInteractive = Array.from(document.querySelectorAll(interactiveSelector));
+    const seenNodes = new Set();
     const visibleEls = [];
+    let footerElementsFiltered = 0;
+
     for (const el of allInteractive) {
-      if (isVisible(el)) visibleEls.push(el);
+      if (seenNodes.has(el)) continue;
+      seenNodes.add(el);
+      if (!isVisible(el)) continue;
+      if (isIrrelevantFooterEl(el)) {
+        footerElementsFiltered++;
+        continue;
+      }
+      visibleEls.push(el);
     }
 
     // Reserve slots for commerce action buttons so mega-menus/headers never push "Add to Cart" out of view
@@ -690,25 +854,37 @@ async function extractPageObservation(
 
     const chosenEls = visibleEls.filter(function (el) { return chosenSet.has(el); }).slice(0, MAX_ELEMENTS);
     const interactiveElements = [];
+    const usedRefs = new Set();
 
     let refIdx = 1;
     for (const el of chosenEls) {
-      const ref = "e" + (refIdx++);
+      let ref = "e" + (refIdx++);
+      while (usedRefs.has(ref)) {
+        ref = "e" + (refIdx++);
+      }
+      usedRefs.add(ref);
       el.setAttribute("data-zop-ref", ref);
+      el.setAttribute("data-zop-obs", OBS_ID);
       const tag = el.tagName.toLowerCase();
       const isPassword = tag === "input" && (el.type || "").toLowerCase() === "password";
       const role = el.getAttribute("role") || (tag === "a" ? "link" : tag === "button" ? "button" : tag);
+      const ariaLabel = (el.getAttribute("aria-label") || "").trim();
       const item = {
         ref,
+        obsId: OBS_ID,
         tag,
         role,
         type: (el.getAttribute("type") || "").toLowerCase(),
         label: getLabel(el).slice(0, 80),
         text: (el.textContent || "").replace(/\\s+/g, " ").trim().slice(0, 90),
+        inFooter: false,
       };
+      if (ariaLabel) item.ariaLabel = ariaLabel.slice(0, 80);
       if (tag === "a") item.href = el.href || el.getAttribute("href") || undefined;
       if (el.getAttribute("name")) item.name = el.getAttribute("name") || undefined;
       if (el.getAttribute("placeholder")) item.placeholder = el.getAttribute("placeholder") || undefined;
+      if (el.getAttribute("id")) item.id = el.getAttribute("id") || undefined;
+      if (el.getAttribute("data-testid")) item.dataTestId = el.getAttribute("data-testid") || undefined;
       if (tag === "input" || tag === "textarea" || tag === "select") {
         item.value = isPassword ? "[REDACTED]" : String(el.value || "").slice(0, 120);
         if (el.type === "checkbox" || el.type === "radio") {
@@ -726,6 +902,17 @@ async function extractPageObservation(
         if (ctx) item.context = ctx;
       }
       interactiveElements.push(item);
+    }
+
+    // Double-check uniqueness of assigned data-zop-ref values inside the live DOM
+    const refCounts = new Map();
+    for (const tagged of document.querySelectorAll("[data-zop-ref]")) {
+      const r = tagged.getAttribute("data-zop-ref") || "";
+      refCounts.set(r, (refCounts.get(r) || 0) + 1);
+    }
+    let duplicateRefsDetected = 0;
+    for (const cnt of refCounts.values()) {
+      if (cnt > 1) duplicateRefsDetected++;
     }
 
     const tables = Array.from(document.querySelectorAll("table"))
@@ -1166,6 +1353,9 @@ async function extractPageObservation(
     return {
       title: document.title,
       url: window.location.href,
+      observationId: OBS_ID,
+      footerElementsFiltered,
+      duplicateRefsDetected,
       visibleText: bodyText.slice(0, 12000),
       interactiveElements,
       tables,
@@ -1182,10 +1372,22 @@ async function extractPageObservation(
       structuredData,
       priceHints,
     };
-  })()`)) as Omit<
+  })(${JSON.stringify(observationId)})`)) as Omit<
     PageObservation,
     "tabs" | "consoleErrors" | "networkErrors" | "accessBlockedReason" | "pageType" | "lastHttpStatus" | "activeDialogs"
-  >;
+  > & { duplicateRefsDetected?: number };
+
+  if (domSnapshot.duplicateRefsDetected && domSnapshot.duplicateRefsDetected > 0) {
+    console.warn(
+      "[ZOP-DOM-REF]",
+      JSON.stringify({
+        phase: "observe",
+        observationId,
+        url: domSnapshot.url,
+        duplicateRefsDetected: domSnapshot.duplicateRefsDetected,
+      })
+    );
+  }
 
   if (domSnapshot.url && /^https?:\/\//i.test(domSnapshot.url)) {
     session.visitedUrls.add(unwrapAndNormalizeUrl(domSnapshot.url));
@@ -1228,8 +1430,11 @@ async function extractPageObservation(
     accessBlockedReason
   );
 
-  return {
+  const observation: PageObservation = {
     ...domSnapshot,
+    observationId,
+    capturedAt: new Date().toISOString(),
+    footerElementsFiltered: domSnapshot.footerElementsFiltered ?? 0,
     interactiveElements: normalizedInteractive,
     repeatedItems: normalizedItems,
     paginationHints: normalizedPagination,
@@ -1241,6 +1446,11 @@ async function extractPageObservation(
     consoleErrors: [...session.consoleErrors],
     networkErrors: [...session.networkErrors],
   };
+
+  if (isMainActivePage) {
+    session.lastObservation = observation;
+  }
+  return observation;
 }
 
 export async function dismissBlockingOverlay(session: ManagedBrowserSession): Promise<{
@@ -1389,42 +1599,832 @@ export async function inspectUrlBatch(
   return results;
 }
 
+function sanitizeDomRef(rawRef: string): string {
+  return String(rawRef || "").replace(/[^a-zA-Z0-9_-]/g, "");
+}
+
+function buildExpectedTargetFromObservation(
+  session: ManagedBrowserSession,
+  target: {
+    ref?: string;
+    obsId?: string;
+    expectedUrl?: string;
+    tag?: string;
+    role?: string;
+    label?: string;
+    text?: string;
+    href?: string;
+    name?: string;
+    placeholder?: string;
+    inFooter?: boolean;
+    expected?: ExpectedTargetFingerprint;
+  }
+): ExpectedTargetFingerprint {
+  const fromCaller = target.expected || {};
+  const fromObs =
+    target.ref && session.lastObservation
+      ? session.lastObservation.interactiveElements.find((el) => el.ref === target.ref)
+      : undefined;
+
+  return {
+    ref: target.ref || fromCaller.ref || fromObs?.ref,
+    obsId: target.obsId || fromCaller.obsId || fromObs?.obsId || session.lastObservation?.observationId,
+    expectedUrl: target.expectedUrl || fromCaller.expectedUrl || session.lastObservation?.url,
+    tag: target.tag || fromCaller.tag || fromObs?.tag,
+    role: target.role || fromCaller.role || fromObs?.role,
+    type: fromCaller.type || fromObs?.type,
+    label: target.label || fromCaller.label || fromObs?.label,
+    text: target.text || fromCaller.text || fromObs?.text,
+    href: target.href || fromCaller.href || fromObs?.href,
+    name: target.name || fromCaller.name || fromObs?.name,
+    placeholder: target.placeholder || fromCaller.placeholder || fromObs?.placeholder,
+    id: fromCaller.id || fromObs?.id,
+    dataTestId: fromCaller.dataTestId || fromObs?.dataTestId,
+    inFooter: target.inFooter ?? fromCaller.inFooter ?? fromObs?.inFooter ?? false,
+  };
+}
+
+async function inspectDomRef(
+  page: Page,
+  sanitizedRef: string
+): Promise<ResolvedElementSnapshot> {
+  if (!sanitizedRef) {
+    return {
+      matchCount: 0,
+      connected: false,
+      visible: false,
+      disabled: false,
+      inFooter: false,
+      obsId: null,
+      ref: null,
+      tag: "",
+      role: "",
+      type: "",
+      label: "",
+      text: "",
+      href: null,
+      name: null,
+      placeholder: null,
+      id: null,
+      dataTestId: null,
+      hiddenReason: "empty_ref",
+    };
+  }
+
+  return (await page.evaluate(`((ref) => {
+    const matches = Array.from(document.querySelectorAll('[data-zop-ref="' + CSS.escape(ref) + '"]'));
+    if (matches.length === 0) {
+      return {
+        matchCount: 0,
+        connected: false,
+        visible: false,
+        disabled: false,
+        inFooter: false,
+        obsId: null,
+        ref: ref,
+        tag: "",
+        role: "",
+        type: "",
+        label: "",
+        text: "",
+        href: null,
+        name: null,
+        placeholder: null,
+        id: null,
+        dataTestId: null,
+        hiddenReason: "not_found",
+      };
+    }
+
+    const el = matches[0];
+
+    function getHiddenReason(node) {
+      if (!node || !(node instanceof HTMLElement)) return "not_html_element";
+      if (!node.isConnected) return "detached";
+      if (node.tagName.toLowerCase() === "input" && (node.getAttribute("type") || "").toLowerCase() === "hidden") {
+        return "input_type_hidden";
+      }
+      if (node.hasAttribute("hidden")) return "hidden_attribute";
+      if (node.closest("[hidden], [aria-hidden='true'], [inert]")) return "hidden_or_inert_ancestor";
+      const st = window.getComputedStyle(node);
+      if (st.display === "none") return "display_none";
+      if (st.visibility === "hidden" || st.visibility === "collapse") return "visibility_hidden";
+      if (st.pointerEvents === "none") return "pointer_events_none";
+      if (Number(st.opacity) === 0) return "opacity_zero";
+      const clip = (st.clip || "").replace(/\\s+/g, "");
+      if (clip === "rect(0px,0px,0px,0px)" || clip === "rect(0,0,0,0)") return "sr_only_clip";
+      const clipPath = (st.clipPath || "").toLowerCase();
+      if (clipPath.includes("inset(50%") || clipPath.includes("inset(100%")) return "sr_only_clip_path";
+      if (typeof node.checkVisibility === "function") {
+        try {
+          if (!node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) {
+            return "check_visibility_false";
+          }
+        } catch (e) {
+          // Ignore unsupported option fallback
+        }
+      }
+      let cur = node.parentElement;
+      let depth = 0;
+      while (cur && depth < 12) {
+        const pst = window.getComputedStyle(cur);
+        if (pst.display === "none") return "ancestor_display_none";
+        if (Number(pst.opacity) === 0) return "ancestor_opacity_zero";
+        cur = cur.parentElement;
+        depth++;
+      }
+      const r = node.getBoundingClientRect();
+      if (r.width < 2 || r.height < 2) return "zero_or_tiny_rect";
+      return null;
+    }
+
+    function getAccessibleLabel(node) {
+      const aria = node.getAttribute("aria-label");
+      if (aria) return aria.trim();
+      const labelledBy = node.getAttribute("aria-labelledby");
+      if (labelledBy) {
+        const parts = labelledBy
+          .split(/\\s+/)
+          .map(function (id) {
+            const refEl = document.getElementById(id);
+            return refEl && refEl.textContent ? refEl.textContent.trim() : "";
+          })
+          .filter(Boolean);
+        if (parts.length > 0) return parts.join(" ").replace(/\\s+/g, " ").trim();
+      }
+      const id = node.getAttribute("id");
+      if (id) {
+        const lbl = document.querySelector('label[for="' + CSS.escape(id) + '"]');
+        if (lbl && lbl.textContent) return lbl.textContent.trim();
+      }
+      const parentLabel = node.closest("label");
+      if (parentLabel && parentLabel.textContent) return parentLabel.textContent.trim().slice(0, 80);
+      return (node.getAttribute("placeholder") || node.getAttribute("title") || "").trim();
+    }
+
+    const hiddenReason = getHiddenReason(el);
+    const rect = el.getBoundingClientRect();
+    const tag = el.tagName.toLowerCase();
+    const role = el.getAttribute("role") || (tag === "a" ? "link" : tag === "button" ? "button" : tag);
+    const footerEl = el.closest(
+      'footer, [role="contentinfo"], #footer, #footcnt, #fbar, [data-testid="footer"], [data-testid*="site-footer" i], [class*="site-footer" i], [id*="site-footer" i]'
+    );
+    const inFooter = Boolean(footerEl && !footerEl.closest("main"));
+
+    return {
+      matchCount: matches.length,
+      connected: el.isConnected,
+      visible: hiddenReason === null,
+      hiddenReason: hiddenReason,
+      disabled: Boolean(el.disabled || el.getAttribute("aria-disabled") === "true"),
+      inFooter: inFooter,
+      obsId: el.getAttribute("data-zop-obs"),
+      ref: el.getAttribute("data-zop-ref"),
+      tag: tag,
+      role: role,
+      type: (el.getAttribute("type") || "").toLowerCase(),
+      label: getAccessibleLabel(el).slice(0, 80),
+      text: (el.textContent || "").replace(/\\s+/g, " ").trim().slice(0, 90),
+      href: tag === "a" ? el.href || el.getAttribute("href") : null,
+      name: el.getAttribute("name"),
+      placeholder: el.getAttribute("placeholder"),
+      id: el.getAttribute("id"),
+      dataTestId: el.getAttribute("data-testid"),
+      ariaExpanded: el.getAttribute("aria-expanded"),
+      ariaPressed: el.getAttribute("aria-pressed"),
+      ariaSelected: el.getAttribute("aria-selected"),
+      checked: typeof el.checked === "boolean" ? el.checked : undefined,
+      rect: {
+        x: Math.round(rect.x),
+        y: Math.round(rect.y),
+        width: Math.round(rect.width),
+        height: Math.round(rect.height),
+      },
+    };
+  })(${JSON.stringify(sanitizedRef)})`)) as ResolvedElementSnapshot;
+}
+
+async function computeBodyStateSnapshot(page: Page): Promise<{
+  textLen: number;
+  textHash: number;
+  statusSignals: string;
+}> {
+  return page
+    .evaluate(() => {
+      const txt = (document.body ? document.body.innerText : "").replace(/\s+/g, " ").trim();
+      let h = 2166136261;
+      const sample = txt.slice(0, 6000);
+      for (let i = 0; i < sample.length; i++) {
+        h ^= sample.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+      }
+      const statusNodes = Array.from(
+        document.querySelectorAll('[role="alert"], [role="status"], [aria-live], .alert, .toast, .notification, .success, .error, .status-banner, main h1, main h2')
+      );
+      const signals: string[] = [];
+      for (const sn of statusNodes) {
+        if (!(sn instanceof HTMLElement)) continue;
+        const st = window.getComputedStyle(sn);
+        if (st.display === "none" || st.visibility === "hidden") continue;
+        const t = (sn.innerText || sn.textContent || "").replace(/\s+/g, " ").trim();
+        if (t && t.length >= 4 && t.length <= 200 && !signals.includes(t)) signals.push(t);
+        if (signals.length >= 8) break;
+      }
+      return {
+        textLen: txt.length,
+        textHash: h >>> 0,
+        statusSignals: signals.join("|"),
+      };
+    })
+    .catch(() => ({ textLen: 0, textHash: 0, statusSignals: "" }));
+}
+
+async function resolveValidatedRefForAction(
+  session: ManagedBrowserSession,
+  page: Page,
+  phase: DomRefDebugEntry["phase"],
+  expected: ExpectedTargetFingerprint,
+  options?: { allowFooter?: boolean }
+): Promise<{
+  locator: ReturnType<Page["locator"]>;
+  resolvedRef: string;
+  actualSnapshot: ResolvedElementSnapshot;
+  resolutionMethod: DomRefDebugEntry["resolutionMethod"];
+  fallbackUsed: boolean;
+  refreshedObservation?: PageObservation;
+  debugEntry: DomRefDebugEntry;
+}> {
+  const sanitized = sanitizeDomRef(expected.ref || "");
+  const liveUrl = page.url();
+  const initialSnapshot = await inspectDomRef(page, sanitized);
+
+  const initialValidation = validateResolvedElement(expected, initialSnapshot, {
+    checkObsId: true,
+    checkUrl: true,
+    currentUrl: liveUrl,
+    allowFooter: options?.allowFooter,
+  });
+
+  if (initialValidation.ok) {
+    if (initialSnapshot.disabled) {
+      const disabledEntry: DomRefDebugEntry = {
+        timestamp: new Date().toISOString(),
+        phase,
+        ref: expected.ref || null,
+        obsId: expected.obsId || null,
+        currentObsId: initialSnapshot.obsId,
+        url: liveUrl,
+        expectedTarget: expected,
+        actualTarget: initialSnapshot,
+        resolutionMethod: "direct_ref",
+        fallbackUsed: false,
+        reason: "disabled_element: Target element is disabled.",
+      };
+      recordDomRefDebug(session, disabledEntry, true);
+      throw new DomRefMismatchError({
+        message: `Ref ${expected.ref || "(none)"} resolved to a disabled element and was not clicked.`,
+        ref: expected.ref || null,
+        reason: disabledEntry.reason,
+        expectedTarget: expected,
+        actualTarget: initialSnapshot,
+        debugEntry: disabledEntry,
+      });
+    }
+
+    const okEntry: DomRefDebugEntry = {
+      timestamp: new Date().toISOString(),
+      phase,
+      ref: expected.ref || null,
+      obsId: expected.obsId || null,
+      currentObsId: initialSnapshot.obsId,
+      url: liveUrl,
+      expectedTarget: expected,
+      actualTarget: initialSnapshot,
+      resolutionMethod: "direct_ref",
+      fallbackUsed: false,
+      reason: "validated",
+    };
+    recordDomRefDebug(session, okEntry, false);
+    return {
+      locator: page.locator(`[data-zop-ref="${sanitized}"]`),
+      resolvedRef: sanitized,
+      actualSnapshot: initialSnapshot,
+      resolutionMethod: "direct_ref",
+      fallbackUsed: false,
+      debugEntry: okEntry,
+    };
+  }
+
+  // Validation failed — NEVER silently click a mismatched/stale/hidden/duplicate element.
+  const mismatchEntry: DomRefDebugEntry = {
+    timestamp: new Date().toISOString(),
+    phase: "validate",
+    ref: expected.ref || null,
+    obsId: expected.obsId || null,
+    currentObsId: initialSnapshot.obsId,
+    url: liveUrl,
+    expectedTarget: expected,
+    actualTarget: initialSnapshot,
+    resolutionMethod: "unresolved",
+    fallbackUsed: false,
+    reason: initialValidation.reason,
+  };
+  recordDomRefDebug(session, mismatchEntry, true);
+
+  // Refresh DOM observation to clear stale refs and generate fresh unique refs.
+  const refreshedObs = await extractPageObservation(session, page, true);
+
+  // Attempt safe fallback re-resolution using role/name, text, href, and stable attributes.
+  const fallbackMatch = selectSafeFallbackCandidate(expected, refreshedObs.interactiveElements, {
+    baseUrl: refreshedObs.url,
+    allowFooter: options?.allowFooter,
+  });
+
+  if (fallbackMatch && !fallbackMatch.ambiguous) {
+    const fbRef = sanitizeDomRef(fallbackMatch.candidate.ref);
+    const fbSnapshot = await inspectDomRef(page, fbRef);
+    const fbValidation = validateResolvedElement(
+      { ...expected, ref: fbRef, obsId: refreshedObs.observationId },
+      fbSnapshot,
+      {
+        checkObsId: true,
+        checkUrl: false,
+        currentUrl: refreshedObs.url,
+        allowFooter: options?.allowFooter,
+        requireStrongTextMatch: true,
+      }
+    );
+
+    if (fbValidation.ok && !fbSnapshot.disabled) {
+      const fbEntry: DomRefDebugEntry = {
+        timestamp: new Date().toISOString(),
+        phase: "fallback",
+        ref: expected.ref || null,
+        obsId: expected.obsId || null,
+        currentObsId: refreshedObs.observationId || null,
+        url: refreshedObs.url,
+        expectedTarget: expected,
+        actualTarget: fbSnapshot,
+        resolutionMethod: fallbackMatch.method,
+        fallbackUsed: true,
+        reason: `Recovered stale/mismatched ref (${initialValidation.reason}) via ${fallbackMatch.method} -> ${fbRef} (score=${fallbackMatch.score.toFixed(2)})`,
+      };
+      recordDomRefDebug(session, fbEntry, true);
+      return {
+        locator: page.locator(`[data-zop-ref="${fbRef}"]`),
+        resolvedRef: fbRef,
+        actualSnapshot: fbSnapshot,
+        resolutionMethod: fallbackMatch.method,
+        fallbackUsed: true,
+        refreshedObservation: refreshedObs,
+        debugEntry: fbEntry,
+      };
+    }
+
+    const failedFbEntry: DomRefDebugEntry = {
+      timestamp: new Date().toISOString(),
+      phase: "fallback",
+      ref: expected.ref || null,
+      obsId: expected.obsId || null,
+      currentObsId: refreshedObs.observationId || null,
+      url: refreshedObs.url,
+      expectedTarget: expected,
+      actualTarget: fbSnapshot,
+      resolutionMethod: "unresolved",
+      fallbackUsed: false,
+      reason: `Fallback candidate ${fbRef} failed live validation: ${fbValidation.reason}`,
+    };
+    recordDomRefDebug(session, failedFbEntry, true);
+    throw new DomRefMismatchError({
+      message: `Ref ${expected.ref || "(none)"} was stale or mismatched (${initialValidation.reason}), and fallback validation failed (${fbValidation.reason}). DOM refreshed with new observation ${refreshedObs.observationId}.`,
+      ref: expected.ref || null,
+      reason: failedFbEntry.reason,
+      expectedTarget: expected,
+      actualTarget: initialSnapshot,
+      debugEntry: failedFbEntry,
+      refreshedObservation: refreshedObs,
+    });
+  }
+
+  const finalReason = fallbackMatch?.ambiguous
+    ? `ambiguous_fallback_match: Multiple visible elements matched intended target after refreshing DOM (${initialValidation.reason}).`
+    : `no_safe_fallback: ${initialValidation.reason}`;
+
+  const failEntry: DomRefDebugEntry = {
+    timestamp: new Date().toISOString(),
+    phase: "fallback",
+    ref: expected.ref || null,
+    obsId: expected.obsId || null,
+    currentObsId: refreshedObs.observationId || null,
+    url: refreshedObs.url,
+    expectedTarget: expected,
+    actualTarget: initialSnapshot,
+    resolutionMethod: "unresolved",
+    fallbackUsed: false,
+    reason: finalReason,
+  };
+  recordDomRefDebug(session, failEntry, true);
+  throw new DomRefMismatchError({
+    message: `Blocked unsafe click on ref ${expected.ref || "(none)"}: ${finalReason}. DOM has been refreshed (${refreshedObs.observationId}); re-select the target from the updated observation.`,
+    ref: expected.ref || null,
+    reason: finalReason,
+    expectedTarget: expected,
+    actualTarget: initialSnapshot,
+    debugEntry: failEntry,
+    refreshedObservation: refreshedObs,
+  });
+}
+
+export interface ClickElementTarget {
+  ref?: string;
+  text?: string;
+  role?: string;
+  label?: string;
+  href?: string;
+  tag?: string;
+  name?: string;
+  obsId?: string;
+  expectedUrl?: string;
+  allowFooter?: boolean;
+  expected?: ExpectedTargetFingerprint;
+}
+
+export interface ClickElementResult {
+  clicked: string;
+  url: string;
+  title: string;
+  outcomeVerified: boolean;
+  outcomeSignals: string[];
+  resolutionMethod: DomRefDebugEntry["resolutionMethod"];
+  fallbackUsed: boolean;
+  resolvedRef?: string;
+  refreshedObservation?: PageObservation;
+  expectedTarget?: ExpectedTargetFingerprint;
+  actualTarget?: Partial<ResolvedElementSnapshot>;
+  debugEntry?: DomRefDebugEntry;
+}
+
 export async function clickElement(
   session: ManagedBrowserSession,
-  target: { ref?: string; text?: string; role?: string },
+  target: ClickElementTarget,
   timeoutMs = 8_000
-): Promise<{ clicked: string; url: string; title: string }> {
+): Promise<ClickElementResult> {
   touchSession(session);
   const page = getActivePage(session);
-  let locator;
+  const expected = buildExpectedTargetFromObservation(session, target);
+
+  let locator: ReturnType<Page["locator"]>;
   let label = "";
+  let resolutionMethod: DomRefDebugEntry["resolutionMethod"] = "direct_ref";
+  let fallbackUsed = false;
+  let resolvedRef: string | undefined;
+  let actualSnapshot: ResolvedElementSnapshot | null = null;
+  let refreshedObservation: PageObservation | undefined;
 
   if (target.ref) {
-    locator = page.locator(`[data-zop-ref="${target.ref.replace(/[^a-zA-Z0-9_-]/g, "")}"]`).first();
-    label = `ref=${target.ref}`;
+    const resolved = await resolveValidatedRefForAction(session, page, "validate", expected, {
+      allowFooter: target.allowFooter,
+    });
+    locator = resolved.locator;
+    resolvedRef = resolved.resolvedRef;
+    actualSnapshot = resolved.actualSnapshot;
+    resolutionMethod = resolved.resolutionMethod;
+    fallbackUsed = resolved.fallbackUsed;
+    refreshedObservation = resolved.refreshedObservation;
+    const descName = (actualSnapshot.label || actualSnapshot.text || "").slice(0, 60);
+    label = fallbackUsed
+      ? `ref=${target.ref}->${resolvedRef} (${actualSnapshot.role}${descName ? ` "${descName}"` : ""})`
+      : `ref=${resolvedRef} (${actualSnapshot.role}${descName ? ` "${descName}"` : ""})`;
   } else if (target.role && target.text) {
-    locator = page.getByRole(target.role as Parameters<Page["getByRole"]>[0], {
-      name: target.text,
-      exact: false,
-    }).first();
-    label = `role=${target.role} name="${target.text}"`;
+    // Prefer fresh non-footer visible match from current observation when possible
+    const obs = await extractPageObservation(session, page, true);
+    refreshedObservation = obs;
+    const matched = selectSafeFallbackCandidate(
+      { role: target.role, text: target.text, label: target.label || target.text, href: target.href },
+      obs.interactiveElements,
+      { baseUrl: obs.url, allowFooter: target.allowFooter }
+    );
+    if (matched && !matched.ambiguous) {
+      resolvedRef = sanitizeDomRef(matched.candidate.ref);
+      actualSnapshot = await inspectDomRef(page, resolvedRef);
+      locator = page.locator(`[data-zop-ref="${resolvedRef}"]`);
+      resolutionMethod = "direct_role_name";
+      label = `role=${target.role} name="${target.text}" (ref=${resolvedRef})`;
+    } else if (matched?.ambiguous) {
+      const entry: DomRefDebugEntry = {
+        timestamp: new Date().toISOString(),
+        phase: "validate",
+        ref: null,
+        obsId: obs.observationId || null,
+        currentObsId: obs.observationId || null,
+        url: obs.url,
+        expectedTarget: expected,
+        actualTarget: null,
+        resolutionMethod: "unresolved",
+        fallbackUsed: false,
+        reason: `ambiguous_role_name_match: Multiple visible elements matched role=${target.role} name="${target.text}".`,
+      };
+      recordDomRefDebug(session, entry, true);
+      throw new DomRefMismatchError({
+        message: entry.reason,
+        ref: null,
+        reason: entry.reason,
+        expectedTarget: expected,
+        actualTarget: null,
+        debugEntry: entry,
+        refreshedObservation: obs,
+      });
+    } else {
+      const rawLocator = page.getByRole(target.role as Parameters<Page["getByRole"]>[0], {
+        name: target.text,
+        exact: false,
+      });
+      const count = await rawLocator.count();
+      if (count === 0) {
+        const entry: DomRefDebugEntry = {
+          timestamp: new Date().toISOString(),
+          phase: "validate",
+          ref: null,
+          obsId: obs.observationId || null,
+          currentObsId: obs.observationId || null,
+          url: obs.url,
+          expectedTarget: expected,
+          actualTarget: null,
+          resolutionMethod: "unresolved",
+          fallbackUsed: false,
+          reason: `role_name_not_found: No visible non-footer element matched role=${target.role} name="${target.text}".`,
+        };
+        recordDomRefDebug(session, entry, true);
+        throw new DomRefMismatchError({
+          message: entry.reason,
+          ref: null,
+          reason: entry.reason,
+          expectedTarget: expected,
+          actualTarget: null,
+          debugEntry: entry,
+          refreshedObservation: obs,
+        });
+      }
+      // Explicitly verify the chosen locator element is visible and not in footer unless allowed
+      const meta = await rawLocator.first().evaluate((node) => {
+        const el = node as HTMLElement;
+        const st = window.getComputedStyle(el);
+        const r = el.getBoundingClientRect();
+        const footer = el.closest('footer, [role="contentinfo"], #footer, #footcnt, #fbar');
+        return {
+          visible: el.isConnected && st.display !== "none" && st.visibility !== "hidden" && r.width >= 2 && r.height >= 2,
+          inFooter: Boolean(footer && !footer.closest("main")),
+          tag: el.tagName.toLowerCase(),
+          text: (el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 90),
+        };
+      });
+      if (!meta.visible || (meta.inFooter && !target.allowFooter)) {
+        const reason = !meta.visible ? "hidden_element" : "unexpected_footer_element";
+        const entry: DomRefDebugEntry = {
+          timestamp: new Date().toISOString(),
+          phase: "validate",
+          ref: null,
+          obsId: obs.observationId || null,
+          currentObsId: obs.observationId || null,
+          url: obs.url,
+          expectedTarget: expected,
+          actualTarget: { visible: meta.visible, inFooter: meta.inFooter, tag: meta.tag, text: meta.text },
+          resolutionMethod: "unresolved",
+          fallbackUsed: false,
+          reason: `${reason}: Refused to click non-visible or footer element matching role=${target.role} name="${target.text}".`,
+        };
+        recordDomRefDebug(session, entry, true);
+        throw new DomRefMismatchError({
+          message: entry.reason,
+          ref: null,
+          reason: entry.reason,
+          expectedTarget: expected,
+          actualTarget: entry.actualTarget,
+          debugEntry: entry,
+          refreshedObservation: obs,
+        });
+      }
+      locator = rawLocator.first();
+      resolutionMethod = "direct_role_name";
+      label = `role=${target.role} name="${target.text}"`;
+    }
   } else if (target.text) {
-    locator = page.getByText(target.text, { exact: false }).first();
-    label = `text="${target.text}"`;
+    const obs = await extractPageObservation(session, page, true);
+    refreshedObservation = obs;
+    const matched = selectSafeFallbackCandidate(
+      { text: target.text, label: target.label || target.text, href: target.href },
+      obs.interactiveElements,
+      { baseUrl: obs.url, allowFooter: target.allowFooter }
+    );
+    if (matched && !matched.ambiguous) {
+      resolvedRef = sanitizeDomRef(matched.candidate.ref);
+      actualSnapshot = await inspectDomRef(page, resolvedRef);
+      locator = page.locator(`[data-zop-ref="${resolvedRef}"]`);
+      resolutionMethod = "direct_text";
+      label = `text="${target.text}" (ref=${resolvedRef})`;
+    } else if (matched?.ambiguous) {
+      const entry: DomRefDebugEntry = {
+        timestamp: new Date().toISOString(),
+        phase: "validate",
+        ref: null,
+        obsId: obs.observationId || null,
+        currentObsId: obs.observationId || null,
+        url: obs.url,
+        expectedTarget: expected,
+        actualTarget: null,
+        resolutionMethod: "unresolved",
+        fallbackUsed: false,
+        reason: `ambiguous_text_match: Multiple visible elements matched text="${target.text}".`,
+      };
+      recordDomRefDebug(session, entry, true);
+      throw new DomRefMismatchError({
+        message: entry.reason,
+        ref: null,
+        reason: entry.reason,
+        expectedTarget: expected,
+        actualTarget: null,
+        debugEntry: entry,
+        refreshedObservation: obs,
+      });
+    } else {
+      const rawLocator = page.getByText(target.text, { exact: false });
+      const count = await rawLocator.count();
+      let chosenIdx = -1;
+      for (let i = 0; i < Math.min(count, 10); i++) {
+        const probe = await rawLocator
+          .nth(i)
+          .evaluate((node) => {
+            const el = node as HTMLElement;
+            const st = window.getComputedStyle(el);
+            const r = el.getBoundingClientRect();
+            const footer = el.closest('footer, [role="contentinfo"], #footer, #footcnt, #fbar');
+            return {
+              visible: el.isConnected && st.display !== "none" && st.visibility !== "hidden" && Number(st.opacity) > 0 && r.width >= 2 && r.height >= 2,
+              inFooter: Boolean(footer && !footer.closest("main")),
+            };
+          })
+          .catch(() => ({ visible: false, inFooter: false }));
+        if (probe.visible && (!probe.inFooter || target.allowFooter)) {
+          chosenIdx = i;
+          break;
+        }
+      }
+      if (chosenIdx === -1) {
+        const entry: DomRefDebugEntry = {
+          timestamp: new Date().toISOString(),
+          phase: "validate",
+          ref: null,
+          obsId: obs.observationId || null,
+          currentObsId: obs.observationId || null,
+          url: obs.url,
+          expectedTarget: expected,
+          actualTarget: null,
+          resolutionMethod: "unresolved",
+          fallbackUsed: false,
+          reason: `text_not_found_visible: No visible non-footer element matched text="${target.text}".`,
+        };
+        recordDomRefDebug(session, entry, true);
+        throw new DomRefMismatchError({
+          message: entry.reason,
+          ref: null,
+          reason: entry.reason,
+          expectedTarget: expected,
+          actualTarget: null,
+          debugEntry: entry,
+          refreshedObservation: obs,
+        });
+      }
+      locator = rawLocator.nth(chosenIdx);
+      resolutionMethod = "direct_text";
+      label = `text="${target.text}"`;
+    }
   } else {
     throw new Error("click requires either 'ref' or 'text'.");
   }
 
+  // Capture pre-click state for click outcome verification
+  const beforeUrl = page.url();
+  const beforeTitle = await page.title().catch(() => "");
+  const beforeTabCount = session.pages.filter((p) => !p.isClosed()).length;
+  const beforeDlCount = session.trackedDownloads.length;
+  const beforeDialogCount = session.activeDialogs.length;
+  const beforeBody = await computeBodyStateSnapshot(page);
+  const beforeExpanded = actualSnapshot?.ariaExpanded ?? null;
+  const beforePressed = actualSnapshot?.ariaPressed ?? null;
+  const beforeSelected = actualSnapshot?.ariaSelected ?? null;
+  const beforeChecked = actualSnapshot?.checked;
+
   await locator.scrollIntoViewIfNeeded({ timeout: timeoutMs }).catch(() => {});
+  // Re-verify visibility after scrolling without forcing clicks through overlays
+  const postScrollCount = await locator.count();
+  if (postScrollCount !== 1 && resolvedRef) {
+    const entry: DomRefDebugEntry = {
+      timestamp: new Date().toISOString(),
+      phase: "validate",
+      ref: resolvedRef,
+      obsId: expected.obsId || null,
+      currentObsId: session.lastObservation?.observationId || null,
+      url: page.url(),
+      expectedTarget: expected,
+      actualTarget: actualSnapshot,
+      resolutionMethod: "unresolved",
+      fallbackUsed,
+      reason: `post_scroll_count_mismatch: Expected 1 element for ref=${resolvedRef}, found ${postScrollCount}.`,
+    };
+    recordDomRefDebug(session, entry, true);
+    throw new DomRefMismatchError({
+      message: entry.reason,
+      ref: resolvedRef,
+      reason: entry.reason,
+      expectedTarget: expected,
+      actualTarget: actualSnapshot,
+      debugEntry: entry,
+    });
+  }
+
   await locator.click({ timeout: timeoutMs });
   const settled = await waitForPageSettle(session, 4_500);
+  const activePage = getActivePage(session);
   if (settled.url && /^https?:\/\//i.test(settled.url)) {
     session.visitedUrls.add(unwrapAndNormalizeUrl(settled.url));
   }
+
+  // Verify the actual click outcome via URL, title, tabs, downloads, dialogs, DOM content, or element state
+  const outcomeSignals: string[] = [];
+  if (normalizeComparableUrl(settled.url) !== normalizeComparableUrl(beforeUrl) || settled.url !== beforeUrl) {
+    outcomeSignals.push(`url_changed:${settled.url}`);
+  }
+  if (settled.title && settled.title !== beforeTitle) {
+    outcomeSignals.push(`title_changed:${settled.title.slice(0, 80)}`);
+  }
+  const afterTabCount = session.pages.filter((p) => !p.isClosed()).length;
+  if (afterTabCount !== beforeTabCount || activePage !== page) {
+    outcomeSignals.push(`tab_changed:${beforeTabCount}->${afterTabCount}`);
+  }
+  if (session.trackedDownloads.length > beforeDlCount) {
+    outcomeSignals.push("download_started");
+  }
+  if (session.activeDialogs.length > beforeDialogCount) {
+    outcomeSignals.push("dialog_opened");
+  }
+
+  const afterBody = await computeBodyStateSnapshot(activePage);
+  if (afterBody.statusSignals && afterBody.statusSignals !== beforeBody.statusSignals) {
+    outcomeSignals.push("status_signal_changed");
+  }
+  if (afterBody.textHash !== beforeBody.textHash || Math.abs(afterBody.textLen - beforeBody.textLen) >= 20) {
+    outcomeSignals.push("dom_content_changed");
+  }
+
+  if (resolvedRef && activePage === page) {
+    const afterTarget = await inspectDomRef(activePage, resolvedRef).catch(() => null);
+    if (!afterTarget || afterTarget.matchCount === 0 || !afterTarget.connected) {
+      if (outcomeSignals.length === 0) {
+        outcomeSignals.push("target_removed_or_replaced");
+      }
+    } else if (
+      afterTarget.ariaExpanded !== beforeExpanded ||
+      afterTarget.ariaPressed !== beforePressed ||
+      afterTarget.ariaSelected !== beforeSelected ||
+      (beforeChecked !== undefined && afterTarget.checked !== beforeChecked)
+    ) {
+      outcomeSignals.push("element_state_changed");
+    }
+  }
+
+  const outcomeVerified = outcomeSignals.length > 0;
+  const verifyEntry: DomRefDebugEntry = {
+    timestamp: new Date().toISOString(),
+    phase: "click_verify",
+    ref: target.ref || resolvedRef || null,
+    obsId: expected.obsId || null,
+    currentObsId: session.lastObservation?.observationId || null,
+    url: settled.url,
+    expectedTarget: expected,
+    actualTarget: actualSnapshot,
+    resolutionMethod,
+    fallbackUsed,
+    reason: outcomeVerified
+      ? `click_verified: ${outcomeSignals.join(", ")}`
+      : "click_unverified: No URL, title, tab, download, dialog, DOM content, or control state change detected.",
+    outcomeVerified,
+    outcomeSignals,
+  };
+  recordDomRefDebug(session, verifyEntry, !outcomeVerified);
+
   return {
     clicked: label,
     url: settled.url,
     title: settled.title,
+    outcomeVerified,
+    outcomeSignals,
+    resolutionMethod,
+    fallbackUsed,
+    resolvedRef,
+    refreshedObservation,
+    expectedTarget: expected,
+    actualTarget: actualSnapshot || undefined,
+    debugEntry: verifyEntry,
   };
 }
 
@@ -1432,15 +2432,24 @@ export async function fillElement(
   session: ManagedBrowserSession,
   target: { ref?: string; label?: string; value: string },
   timeoutMs = 8_000
-): Promise<{ filled: string }> {
+): Promise<{ filled: string; fallbackUsed?: boolean; resolvedRef?: string }> {
   touchSession(session);
   const page = getActivePage(session);
-  let locator;
+  let locator: ReturnType<Page["locator"]>;
   let desc = "";
+  let fallbackUsed = false;
+  let resolvedRef: string | undefined;
 
   if (target.ref) {
-    locator = page.locator(`[data-zop-ref="${target.ref.replace(/[^a-zA-Z0-9_-]/g, "")}"]`).first();
-    desc = `ref=${target.ref}`;
+    const expected = buildExpectedTargetFromObservation(session, {
+      ref: target.ref,
+      label: target.label,
+    });
+    const resolved = await resolveValidatedRefForAction(session, page, "fill", expected);
+    locator = resolved.locator;
+    resolvedRef = resolved.resolvedRef;
+    fallbackUsed = resolved.fallbackUsed;
+    desc = fallbackUsed ? `ref=${target.ref}->${resolvedRef}` : `ref=${resolvedRef}`;
   } else if (target.label) {
     locator = page.getByLabel(target.label, { exact: false }).first();
     desc = `label="${target.label}"`;
@@ -1450,35 +2459,46 @@ export async function fillElement(
 
   await locator.scrollIntoViewIfNeeded({ timeout: timeoutMs }).catch(() => {});
   await locator.fill(target.value, { timeout: timeoutMs });
-  return { filled: desc };
+  return { filled: desc, fallbackUsed, resolvedRef };
 }
 
 export async function selectOption(
   session: ManagedBrowserSession,
   target: { ref?: string; label?: string; value: string },
   timeoutMs = 8_000
-): Promise<{ selected: string }> {
+): Promise<{ selected: string; fallbackUsed?: boolean; resolvedRef?: string }> {
   touchSession(session);
   const page = getActivePage(session);
-  const locator = target.ref
-    ? page.locator(`[data-zop-ref="${target.ref.replace(/[^a-zA-Z0-9_-]/g, "")}"]`).first()
-    : page.getByLabel(target.label || "", { exact: false }).first();
+  let locator: ReturnType<Page["locator"]>;
+  let fallbackUsed = false;
+  let resolvedRef: string | undefined;
+  if (target.ref) {
+    const expected = buildExpectedTargetFromObservation(session, {
+      ref: target.ref,
+      label: target.label,
+    });
+    const resolved = await resolveValidatedRefForAction(session, page, "select", expected);
+    locator = resolved.locator;
+    resolvedRef = resolved.resolvedRef;
+    fallbackUsed = resolved.fallbackUsed;
+  } else {
+    locator = page.getByLabel(target.label || "", { exact: false }).first();
+  }
   await locator.selectOption(target.value, { timeout: timeoutMs });
-  return { selected: target.value };
+  return { selected: target.value, fallbackUsed, resolvedRef };
 }
 
 export async function setCheckbox(
   session: ManagedBrowserSession,
   target: { ref: string; checked: boolean },
   timeoutMs = 8_000
-): Promise<{ ref: string; checked: boolean }> {
+): Promise<{ ref: string; checked: boolean; fallbackUsed?: boolean }> {
   touchSession(session);
   const page = getActivePage(session);
-  const locator = page
-    .locator(`[data-zop-ref="${target.ref.replace(/[^a-zA-Z0-9_-]/g, "")}"]`)
-    .first();
-  await locator.setChecked(target.checked, { timeout: timeoutMs });
-  return { ref: target.ref, checked: target.checked };
+  const expected = buildExpectedTargetFromObservation(session, { ref: target.ref });
+  const resolved = await resolveValidatedRefForAction(session, page, "check", expected);
+  await resolved.locator.setChecked(target.checked, { timeout: timeoutMs });
+  return { ref: resolved.resolvedRef, checked: target.checked, fallbackUsed: resolved.fallbackUsed };
 }
 
 export async function scrollPage(

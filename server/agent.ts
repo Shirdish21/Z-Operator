@@ -3333,7 +3333,31 @@ export async function runAutonomousAgentTask(params: {
           const beforeDlCount = session.trackedDownloads.length;
           const res = await browserCtrl.clickElement(
             session,
-            { ref: args.ref, text: args.text, role: args.role },
+            {
+              ref: args.ref,
+              text: args.text,
+              role: args.role,
+              obsId: currentObservation?.observationId,
+              expectedUrl: currentObservation?.url,
+              expected: targetElement
+                ? {
+                    ref: targetElement.ref,
+                    obsId: targetElement.obsId || currentObservation?.observationId,
+                    expectedUrl: currentObservation?.url,
+                    tag: targetElement.tag,
+                    role: targetElement.role,
+                    type: targetElement.type,
+                    label: targetElement.label,
+                    text: targetElement.text,
+                    href: targetElement.href,
+                    name: targetElement.name,
+                    placeholder: targetElement.placeholder,
+                    id: targetElement.id,
+                    dataTestId: targetElement.dataTestId,
+                    inFooter: targetElement.inFooter,
+                  }
+                : undefined,
+            },
             Math.min(settings.step_timeout_ms, 10_000)
           );
           if (session.trackedDownloads.length > beforeDlCount) {
@@ -3352,26 +3376,35 @@ export async function runAutonomousAgentTask(params: {
           const afterSignals = (postObs.statusSignals || []).join("|");
           const newDl = session.trackedDownloads.slice(beforeDlCount);
           const completedNewDl = newDl.filter((d) => d.status === "completed");
+          const fallbackNote = res.fallbackUsed
+            ? " (recovered stale ref via safe fallback)"
+            : "";
           if (completedNewDl.length > 0) {
             const msg = `Browser download completed: "${completedNewDl[0].suggestedFilename}" (${completedNewDl[0].bytes} bytes)`;
             domMutationEvidence.push(msg);
             recordCompletedOperation(msg);
           } else if (res.url !== beforeUrl) {
-            const msg = `Clicked ${res.clicked} -> navigated to ${res.url}`;
+            const msg = `Clicked ${res.clicked}${fallbackNote} -> navigated to ${res.url}`;
             domMutationEvidence.push(msg);
             recordCompletedOperation(msg);
           } else if (afterSignals && afterSignals !== beforeSignals) {
-            const msg = `Clicked ${res.clicked} -> DOM status changed (${postObs.statusSignals.slice(0, 2).join("; ")})`;
+            const msg = `Clicked ${res.clicked}${fallbackNote} -> DOM status changed (${postObs.statusSignals.slice(0, 2).join("; ")})`;
             domMutationEvidence.push(msg);
             recordCompletedOperation(msg);
-          } else if (Math.abs((postObs.visibleText?.length || 0) - beforeTextLen) > 25) {
-            const msg = `Clicked ${res.clicked} -> page content updated`;
+          } else if (
+            res.outcomeVerified ||
+            Math.abs((postObs.visibleText?.length || 0) - beforeTextLen) > 25
+          ) {
+            const sigText = res.outcomeSignals.length > 0 ? res.outcomeSignals.join(", ") : "page content updated";
+            const msg = `Clicked ${res.clicked}${fallbackNote} -> ${sigText}`;
             domMutationEvidence.push(msg);
-            recordCompletedOperation(`Clicked ${res.clicked}`);
+            recordCompletedOperation(`Clicked ${res.clicked}${fallbackNote}`);
           } else {
-            recordCompletedOperation(`Clicked ${res.clicked}`);
+            recordCompletedOperation(`Clicked ${res.clicked}${fallbackNote} (no navigation/DOM change detected)`);
           }
-          outcome = `Clicked ${res.clicked}; now at ${res.url} ("${res.title}")`;
+          outcome = res.outcomeVerified
+            ? `Clicked ${res.clicked}${fallbackNote} [verified: ${res.outcomeSignals.join(", ")}]; now at ${res.url} ("${res.title}")`
+            : `Clicked ${res.clicked}${fallbackNote} [unverified: no URL, title, DOM content, or control state change detected]; still at ${res.url} ("${res.title}")`;
         } else if (decision.tool === "fill") {
           if (args.value === undefined) throw new Error("fill requires args.value.");
           const res = await browserCtrl.fillElement(
@@ -3915,8 +3948,9 @@ export async function runAutonomousAgentTask(params: {
         }
         consecutiveErrors = 0;
 
-        // Pure ledger/batch tools don't alter the active main tab DOM
+        // Pure ledger/batch tools don't alter the active main tab DOM; click already ran postObs above.
         const domUnchangedTool =
+          decision.tool === "click" ||
           decision.tool === "register_candidates" ||
           decision.tool === "mark_candidate" ||
           decision.tool === "save_record" ||
@@ -3999,7 +4033,16 @@ export async function runAutonomousAgentTask(params: {
           }
           consecutiveErrors += 1;
           timings.retries += 1;
-          needsFreshObserve = true;
+          if (
+            actionErr instanceof browserCtrl.DomRefMismatchError &&
+            actionErr.refreshedObservation
+          ) {
+            currentObservation = actionErr.refreshedObservation as browserCtrl.PageObservation;
+            currentUrl = currentObservation.url;
+            needsFreshObserve = false;
+          } else {
+            needsFreshObserve = true;
+          }
           const msg = describeChromiumError(actionErr);
           errors.push(`Step error (${decision.tool}): ${msg}`);
           historyForModel.push(
