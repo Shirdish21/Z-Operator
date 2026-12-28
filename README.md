@@ -1,101 +1,121 @@
 # Z-Operator
 
-An autonomous browser agent console powered by **browser-use**, **Gemini 2.0 Flash**, **Playwright**, **FastAPI**, and **React 18 + Vite + Tailwind CSS**.
+An autonomous browser agent console built with **Node.js + Express + TypeScript**, **React 18 + Vite + Tailwind CSS**, **Playwright (`playwright-core`)**, **Gemini**, **SQLite (`node:sqlite`)**, and **Firebase Auth / Cloud Firestore**.
 
-Z-Operator lets you type a natural-language task, watches a real Chromium browser execute multi-step actions, pauses for human approval before **consequential** actions (like form submission, confirm, delete, or pay), records every step with a screenshot, and generates a structured JSON report.
+Z-Operator now supports **dual execution environments**:
+1. **CLOUD MODE** (default — preserves Google AI Studio / Cloud Run deployment using `@sparticuz/chromium`).
+2. **LOCAL WINDOWS MODE** (independent local browser runtime using locally installed **Microsoft Edge**, **Google Chrome**, or Playwright Chromium — zero `@sparticuz/chromium` runtime dependency — plus a separate Python Local Computer Agent skeleton for future Windows desktop automation).
 
-## Directory Structure
+## Project Structure
 
 ```text
 z-operator/
-├── backend/
-│   ├── main.py              # FastAPI app, routes, WebSocket, static mounts
-│   ├── agent.py             # browser-use agent wrapper + step emitter + approval gate
-│   ├── db.py                # SQLite schema + CRUD helpers
-│   ├── models.py            # Pydantic models
-│   ├── .env.example         # GOOGLE_API_KEY=your_key_here
-│   └── requirements.txt
-├── frontend/
-│   ├── index.html
-│   ├── package.json
-│   ├── vite.config.js
-│   ├── tailwind.config.js
-│   ├── postcss.config.js
-│   └── src/
-│       ├── main.jsx
-│       ├── App.jsx
-│       ├── index.css
-│       └── components/
-│           ├── TaskInput.jsx
-│           ├── Timeline.jsx
-│           ├── StepCard.jsx
-│           ├── ApprovalModal.jsx
-│           ├── TaskHistory.jsx
-│           ├── ReportPanel.jsx
-│           └── GlowCard.jsx
-├── demo/
-│   └── crm.html             # Self-contained local CRM test page
-└── README.md
+├── server.ts                         # Express + WebSocket + Vite/dist server entry point
+├── server/
+│   ├── paths.ts                      # Zero-dependency PROJECT_ROOT resolution
+│   ├── runtimeConfig.ts              # CLOUD vs LOCAL configuration & generic browser errors
+│   ├── browserRuntimes/
+│   │   ├── index.ts                  # Dynamic dispatcher (cloud vs local, isolates @sparticuz/chromium)
+│   │   └── localBrowserRuntime.ts    # Local Chrome / Edge / Playwright Chromium launcher
+│   ├── chromiumRuntime.ts            # Preserved Linux/Cloud Run @sparticuz/chromium runtime
+│   ├── localComputerAgent.ts         # Typed loopback client & health probe for Python agent
+│   ├── browserController.ts          # Playwright session manager, observation & SSRF guards
+│   ├── browserDiagnostic.ts          # Protected /api/diagnostics/browser check (cloud & local)
+│   ├── agent.ts                      # Autonomous loop, approvals, obstacles & goal verification
+│   ├── completionVerifier.ts         # Mandatory backend goal-completion gate
+│   ├── accessLayer.ts                # Universal Website Access Layer & OAuth handoff
+│   ├── downloads.ts                  # Staging & Local Download Bridge support
+│   ├── voice.ts / voiceDictionary.ts # Tanglish/Tamil/English Gemini voice transcription
+│   ├── store.ts                      # SQLite persistence & crash recovery
+│   ├── firestoreScreenshots.ts       # Chunked permanent Firestore screenshot storage
+│   └── auth.ts / firebaseAuth.ts     # Account & Firebase ID token verification
+├── frontend/                         # React 18 + Vite + Tailwind UI
+├── companion/                        # Standalone Node.js Local Download Bridge (port 47821)
+│   ├── z-operator-bridge.mjs
+│   └── start-windows.bat
+├── local_agent/                      # Isolated Python Windows Local Computer Agent (port 47825)
+│   ├── requirements.txt              # Local-only Python deps (not used by cloud deployment)
+│   ├── .env.example
+│   ├── config.py
+│   ├── security.py
+│   ├── interfaces.py
+│   ├── agent_server.py               # Honest HTTP 501 skeleton until Windows providers are implemented
+│   └── start-windows.bat
+├── demo/crm.html                     # Local CRM demo page for safe automation testing
+├── .env.example                      # Cloud/shared environment template
+└── .env.local.windows.example        # Ready-to-copy Windows local environment template
 ```
 
-## Setup & Run Instructions
+## Dual Execution Configuration
 
-### 1. Backend
+| Variable | Cloud Default | Local Windows Example | Purpose |
+| --- | --- | --- | --- |
+| `ZOP_EXECUTION_MODE` | `cloud` | `local` | Switches runtime defaults and local agent gating |
+| `ZOP_BROWSER_RUNTIME` | `cloud_chromium` | `local_edge` (`local_chrome`, `local_chromium`) | Selects browser launcher (`cloud_chromium` uses `@sparticuz/chromium`) |
+| `ZOP_BROWSER_HEADLESS` | `true` | `false` or `true` | Runs local Chrome/Edge visible or headless |
+| `ZOP_BROWSER_EXECUTABLE_PATH` | *(unset)* | *(optional)* | Override browser binary path if installed in a custom directory |
+| `ZOP_HOST` | `0.0.0.0` | `127.0.0.1` | Bind loopback-only in local mode |
+| `PORT` | `3000` | `3000` | Web & API server port |
+| `ZOP_LOCAL_AGENT_ENABLED` | `false` | `false` (set `true` when running `local_agent/`) | Enables health probe & typed bridge calls to Python agent |
+| `ZOP_LOCAL_AGENT_URL` | `http://127.0.0.1:47825` | `http://127.0.0.1:47825` | Loopback-only URL (non-loopback URLs are rejected) |
+| `ZOP_LOCAL_AGENT_TOKEN` | *(unset)* | *(random hex)* | Shared Bearer token matching `local_agent/.env` |
+| `ZOP_DOWNLOAD_BRIDGE_PORT` | `47821` | `47821` | Existing Local Download Bridge port |
 
-```bash
-cd backend && python -m venv venv && source venv/bin/activate && pip install -r requirements.txt && playwright install chromium
+Check live runtime status while authenticated:
+
+```http
+GET /api/runtime/status
 ```
 
-On Windows PowerShell:
+And non-sensitive health info:
 
-```powershell
-cd backend
-py -3.11 -m venv venv
-.\venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-playwright install chromium
+```http
+GET /api/health
 ```
 
-### 2. Configure API Key
+## Opening the ZIP in VS Code on Windows
 
-```bash
-cp .env.example .env
-# Edit backend/.env and add your Gemini 2.0 Flash free-tier key:
-# GOOGLE_API_KEY=your_actual_key_here
-```
+1. Download and extract the project ZIP into a folder without restricted permissions (for example, `Documents\z-operator`).
+2. Open that folder in **VS Code**.
+3. Ensure **Node.js 22.13+** is installed (required for built-in `node:sqlite`, check with `node -v`).
+4. Install Node dependencies:
+   ```powershell
+   npm install
+   ```
+   *(Note: `@sparticuz/chromium` remains in `package.json` for Google AI Studio cloud deployments, but **local Windows mode never loads or executes it**.)*
+5. Copy `.env.local.windows.example` to `.env` and fill in your `GEMINI_API_KEY` (and optional `BROWSER_TEST_TOKEN`).
+6. Choose your local browser:
+   - **Microsoft Edge** (preinstalled on Windows): `ZOP_BROWSER_RUNTIME=local_edge`
+   - **Google Chrome**: `ZOP_BROWSER_RUNTIME=local_chrome`
+   - **Playwright Chromium**: `ZOP_BROWSER_RUNTIME=local_chromium` and run `npx playwright-core install chromium`
+7. Start Z-Operator locally:
+   ```powershell
+   npm run dev:local
+   ```
+8. Open `http://127.0.0.1:3000`.
+9. *(Optional)* Start the existing **Local Download Bridge**:
+   ```powershell
+   companion\start-windows.bat
+   ```
+10. *(Optional)* Start the **Python Windows Local Computer Agent** skeleton (Python 3.11+ required):
+    - Copy `local_agent\.env.example` to `local_agent\.env`.
+    - Set the same random `ZOP_LOCAL_AGENT_TOKEN` in both `.env` and `local_agent\.env`.
+    - Run `local_agent\start-windows.bat`.
+    - Set `ZOP_LOCAL_AGENT_ENABLED=true` in root `.env` and restart Z-Operator.
 
-### 3. Start Backend Server
+## Current Windows Desktop Control Status (Honest)
 
-```bash
-uvicorn main:app --reload --port 8000
-```
+The Python Local Computer Agent (`local_agent/`) and TypeScript client (`server/localComputerAgent.ts`) provide the complete loopback-authenticated architecture and typed capability contracts. All six desktop capability handlers currently return **HTTP 501 `Not Implemented`** until implemented and verified on an actual Windows machine:
+- Desktop screenshots (`mss`, `Pillow`)
+- Mouse control (`pyautogui`)
+- Keyboard control (`pyautogui`)
+- Application management (`psutil`, `pygetwindow`)
+- File operations (confined strictly to allowlisted folders)
+- Media & volume controls (`pycaw`)
 
-- API: `http://localhost:8000/api/tasks`
-- Demo CRM page: `http://localhost:8000/demo/crm.html`
-- Screenshots: `http://localhost:8000/screenshots/...`
+## Security Safeguards
 
-### 4. Start Frontend Dev Server
-
-```bash
-cd frontend && npm install && npm run dev
-```
-
-### 5. Open Console
-
-Open `http://localhost:5173` in your browser.
-
-### 6. Demo Task to Try
-
-Click **Load CRM Demo Prompt** or paste:
-
-> Open http://localhost:8000/demo/crm.html, fill the form with Name=Test User, Email=test@example.com, Enquiry=Need pricing info, submit it, then extract all records from the table and generate a JSON report.
-
-## Approval Gate Behavior
-
-- **readonly** (green): navigate, extract, scroll, read
-- **write** (yellow): fill, type, select
-- **consequential** (red): submit, confirm, delete, pay, form submission
-
-Before any consequential action executes, the agent calls `request_human_approval`, pauses the task, and opens the **Approval Modal** with the action description and screenshot preview.
-- **Approve**: unblocks execution and continues the task.
-- **Reject**: passes your optional reason back to the agent so it re-plans safely without performing the rejected action.
+- API keys (`GEMINI_API_KEY`, `GOOGLE_API_KEY`) and pairing tokens (`ZOP_LOCAL_AGENT_TOKEN`, `BROWSER_TEST_TOKEN`) remain strictly server-side.
+- Local mode binds Z-Operator to `127.0.0.1` by default, and both `localComputerAgent.ts` and `local_agent/config.py` refuse non-loopback addresses.
+- `local_agent/security.py` validates pairing tokens in constant time and blocks path traversal outside allowlisted user folders.
+- Existing SSRF route guards, auth checks, Firestore security rules, and human-approval gates remain unchanged.

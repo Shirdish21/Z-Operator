@@ -3,7 +3,6 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import sparticuzChromium, {
   inflate,
@@ -13,11 +12,12 @@ import {
   chromium as playwrightChromium,
   type Browser,
 } from "playwright-core";
+import { PROJECT_ROOT } from "./paths.ts";
+
+export { PROJECT_ROOT };
 
 const execFileAsync = promisify(execFile);
 const require = createRequire(import.meta.url);
-const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
-export const PROJECT_ROOT = path.resolve(MODULE_DIR, "..");
 
 export interface LibraryDiagnostics {
   platform: string;

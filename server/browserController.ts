@@ -2,13 +2,19 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { Browser, BrowserContext, Page, Route } from "playwright-core";
-import { launchChromiumBrowser } from "./chromiumRuntime.ts";
+import { launchConfiguredBrowser } from "./browserRuntimes/index.ts";
+import { getBrowserUserAgent } from "./runtimeConfig.ts";
 import {
   classifyPageType,
   detectAccessBlockedPage,
   unwrapAndNormalizeUrl,
 } from "./researchUtils.ts";
 import { validateNavigationUrl } from "./urlSafety.ts";
+import type {
+  BlockingOverlaySignal,
+  BrowserDialogRecord,
+  TrackedBrowserDownload,
+} from "./completionVerifier.ts";
 import type { BrowserSessionInfo, BrowserTabInfo } from "./types.ts";
 
 export interface InteractiveElement {
@@ -49,6 +55,12 @@ export interface PageObservation {
   }>;
   authChallengeDetected: string | null;
   accessBlockedReason: string | null;
+  lastHttpStatus: number | null;
+  blockingOverlays: BlockingOverlaySignal[];
+  paymentOrConfirmationDetected: string | null;
+  permissionPromptDetected: string | null;
+  statusSignals: string[];
+  activeDialogs: BrowserDialogRecord[];
   canonicalUrl: string | null;
   metaTags: Record<string, string>;
   structuredData: Array<Record<string, unknown>>;
@@ -78,6 +90,9 @@ export interface ManagedBrowserSession {
   suppressAutoTrackCount: number;
   consoleErrors: string[];
   networkErrors: string[];
+  lastHttpStatus: number | null;
+  activeDialogs: BrowserDialogRecord[];
+  trackedDownloads: TrackedBrowserDownload[];
   lastPreviewBuffer?: Buffer;
   lastPreviewAt?: number;
   previewInFlight?: Promise<Buffer> | null;
@@ -147,6 +162,67 @@ function attachPageListeners(session: ManagedBrowserSession, page: Page): void {
         session.consoleErrors.shift();
       }
     }
+  });
+  page.on("response", (res) => {
+    try {
+      const req = res.request();
+      if (req.isNavigationRequest() && req.frame() === page.mainFrame()) {
+        session.lastHttpStatus = res.status();
+      }
+    } catch {
+      // Ignore frame lookup races
+    }
+  });
+  page.on("dialog", (dialog) => {
+    session.activeDialogs.push({
+      type: dialog.type(),
+      message: dialog.message().slice(0, 400),
+      timestamp: new Date().toISOString(),
+    });
+    if (session.activeDialogs.length > 10) {
+      session.activeDialogs.shift();
+    }
+    void dialog.dismiss().catch(() => {});
+  });
+  page.on("download", (download) => {
+    const dlEntry: TrackedBrowserDownload = {
+      id: crypto.randomUUID(),
+      url: download.url(),
+      suggestedFilename: download.suggestedFilename() || "download",
+      status: "in_progress",
+      bytes: 0,
+      filePath: null,
+      error: null,
+      timestamp: new Date().toISOString(),
+    };
+    session.trackedDownloads.push(dlEntry);
+    if (session.trackedDownloads.length > 30) {
+      session.trackedDownloads.shift();
+    }
+    void (async () => {
+      try {
+        const failure = await download.failure();
+        if (failure) {
+          dlEntry.status = "failed";
+          dlEntry.error = failure;
+          return;
+        }
+        const savedPath = await download.path();
+        if (savedPath && fs.existsSync(savedPath)) {
+          const st = fs.statSync(savedPath);
+          dlEntry.filePath = savedPath;
+          dlEntry.bytes = st.size;
+          dlEntry.status = st.size > 0 ? "completed" : "failed";
+          if (st.size <= 0) dlEntry.error = "Downloaded file is 0 bytes.";
+        } else {
+          dlEntry.status = "failed";
+          dlEntry.error = "Download finished without a readable file path.";
+        }
+      } catch (err) {
+        dlEntry.status = "failed";
+        dlEntry.error = err instanceof Error ? err.message : String(err);
+      }
+    })();
   });
   page.on("requestfailed", (req) => {
     const failure = req.failure()?.errorText || "failed";
@@ -250,7 +326,7 @@ export async function createBrowserSession(options: {
     );
   }
 
-  const { browser } = await launchChromiumBrowser(options.launchTimeoutMs ?? 30_000);
+  const { browser } = await launchConfiguredBrowser(options.launchTimeoutMs ?? 30_000);
   const blockPrivateNetworks = options.blockPrivateNetworks ?? true;
   const appPort = options.appPort ?? Number(process.env.PORT || 3000);
   const idleTtlMs = Math.max(options.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS, DEFAULT_SESSION_TTL_MS);
@@ -258,11 +334,11 @@ export async function createBrowserSession(options: {
   let context: BrowserContext | null = null;
   let page: Page | null = null;
   try {
+    const userAgent = getBrowserUserAgent();
     context = await browser.newContext({
       viewport: { width: 1280, height: 800 },
       locale: "en-IN",
-      userAgent:
-        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+      ...(userAgent ? { userAgent } : {}),
       ignoreHTTPSErrors: false,
     });
     await context.addInitScript(() => {
@@ -306,6 +382,9 @@ export async function createBrowserSession(options: {
     suppressAutoTrackCount: 0,
     consoleErrors: [],
     networkErrors: [],
+    lastHttpStatus: null,
+    activeDialogs: [],
+    trackedDownloads: [],
     previewInFlight: null,
   };
 
@@ -435,13 +514,17 @@ export async function navigatePage(
   }
   touchSession(session);
   const page = getActivePage(session);
+  session.lastHttpStatus = null;
   const resp = await page.goto(check.normalizedUrl, {
     waitUntil: "domcontentloaded",
     timeout: timeoutMs,
   });
   await page.waitForLoadState("networkidle", { timeout: 900 }).catch(() => {});
   let title = await page.title().catch(() => "");
-  const status = resp ? resp.status() : null;
+  const status = resp ? resp.status() : session.lastHttpStatus;
+  if (typeof status === "number") {
+    session.lastHttpStatus = status;
+  }
   if (status === 202 && !title) {
     await page.waitForTimeout(800).catch(() => {});
     title = await page.title().catch(() => "");
@@ -1006,6 +1089,80 @@ async function extractPageObservation(
         .filter(Boolean)
     )).slice(0, 25);
 
+    const blockingOverlays = [];
+    const vpArea = Math.max(1, window.innerWidth * window.innerHeight);
+    const overlayCandidates = Array.from(
+      document.querySelectorAll('[role="dialog"], [aria-modal="true"], dialog[open], [class*="modal"], [class*="Modal"], [class*="overlay"], [class*="Overlay"], [class*="cookie"], [class*="Cookie"], [id*="cookie"], [id*="paywall"], [class*="paywall"]')
+    );
+    for (const ov of overlayCandidates) {
+      if (!isVisible(ov)) continue;
+      const rect = ov.getBoundingClientRect();
+      const style = window.getComputedStyle(ov);
+      const areaRatio = (rect.width * rect.height) / vpArea;
+      const isModalRole = ov.getAttribute("aria-modal") === "true" || ov.getAttribute("role") === "dialog" || ov.tagName.toLowerCase() === "dialog";
+      const isFixedLarge = (style.position === "fixed" || style.position === "sticky") && areaRatio >= 0.16;
+      if (!isModalRole && !isFixedLarge) continue;
+      if (rect.width < 220 || rect.height < 90) continue;
+      const ovText = (ov.innerText || ov.textContent || "").replace(/\\s+/g, " ").trim();
+      if (!ovText || ovText.length < 12) continue;
+      let kind = "modal";
+      if (/\\b(subscribe to continue|subscription required|paywall|unlock this article|members only|start your free trial to read)\\b/i.test(ovText)) {
+        kind = "paywall";
+      } else if (/\\b(cookie|cookies|privacy preferences|consent|accept all|manage cookies)\\b/i.test(ovText)) {
+        kind = "cookie";
+      } else if (ov.getAttribute("role") === "dialog") {
+        kind = "dialog";
+      } else if (!isModalRole) {
+        kind = "overlay";
+      }
+      blockingOverlays.push({
+        kind,
+        text: ovText.slice(0, 240),
+        ref: ov.getAttribute("data-zop-ref") || undefined,
+      });
+      if (blockingOverlays.length >= 4) break;
+    }
+
+    const hasCardInput = visibleInputs.some(function (inp) {
+      const ac = (inp.getAttribute("autocomplete") || "").toLowerCase();
+      if (/^cc-/.test(ac)) return true;
+      const meta = [
+        inp.getAttribute("name") || "",
+        inp.getAttribute("id") || "",
+        inp.getAttribute("placeholder") || "",
+        getLabel(inp) || "",
+      ].join(" ");
+      return /\\b(card number|credit card|debit card|cvv|cvc|expiry|expiration date|billing address)\\b/i.test(meta);
+    });
+    const hasPaymentButton = interactiveElements.some(function (el) {
+      const label = ((el.text || "") + " " + (el.label || "")).trim();
+      return /\\b(pay now|place order|place your order|complete purchase|confirm payment|submit payment|confirm order)\\b/i.test(label);
+    });
+    const paymentOrConfirmationDetected =
+      hasCardInput || hasPaymentButton
+        ? "Payment details or final purchase/order confirmation control detected."
+        : null;
+
+    const permissionPromptDetected =
+      /\\b(wants to access your (location|camera|microphone)|allow notifications|grant permission|authorize access to your account)\\b/i.test(
+        titleAndTop
+      )
+        ? "Website requested explicit browser or account permission."
+        : null;
+
+    const statusSignals = [];
+    const statusNodes = Array.from(
+      document.querySelectorAll('[role="alert"], [role="status"], [aria-live], .alert, .toast, .notification, .success, .error, .status-banner, main h1, main h2')
+    );
+    for (const sn of statusNodes) {
+      if (!isVisible(sn)) continue;
+      const txt = (sn.innerText || sn.textContent || "").replace(/\\s+/g, " ").trim();
+      if (txt && txt.length >= 4 && txt.length <= 240 && statusSignals.indexOf(txt) === -1) {
+        statusSignals.push(txt);
+      }
+      if (statusSignals.length >= 10) break;
+    }
+
     return {
       title: document.title,
       url: window.location.href,
@@ -1016,6 +1173,10 @@ async function extractPageObservation(
       paginationHints,
       forms,
       authChallengeDetected,
+      blockingOverlays,
+      paymentOrConfirmationDetected,
+      permissionPromptDetected,
+      statusSignals,
       canonicalUrl,
       metaTags,
       structuredData,
@@ -1023,7 +1184,7 @@ async function extractPageObservation(
     };
   })()`)) as Omit<
     PageObservation,
-    "tabs" | "consoleErrors" | "networkErrors" | "accessBlockedReason" | "pageType"
+    "tabs" | "consoleErrors" | "networkErrors" | "accessBlockedReason" | "pageType" | "lastHttpStatus" | "activeDialogs"
   >;
 
   if (domSnapshot.url && /^https?:\/\//i.test(domSnapshot.url)) {
@@ -1073,11 +1234,51 @@ async function extractPageObservation(
     repeatedItems: normalizedItems,
     paginationHints: normalizedPagination,
     accessBlockedReason,
+    lastHttpStatus: session.lastHttpStatus,
+    activeDialogs: [...session.activeDialogs],
     pageType,
     tabs,
     consoleErrors: [...session.consoleErrors],
     networkErrors: [...session.networkErrors],
   };
+}
+
+export async function dismissBlockingOverlay(session: ManagedBrowserSession): Promise<{
+  dismissed: boolean;
+  action: string;
+}> {
+  touchSession(session);
+  const page = getActivePage(session);
+  const clickedLabel = await page
+    .evaluate(`(() => {
+      const btnRe = /\\b(accept all|accept cookies|accept|agree|allow all|got it|ok|close|dismiss|no thanks|skip|continue without)\\b/i;
+      const candidates = Array.from(
+        document.querySelectorAll('[role="dialog"] button, [aria-modal="true"] button, dialog[open] button, [class*="cookie"] button, [class*="modal"] button, [aria-label*="close" i], [aria-label*="dismiss" i]')
+      );
+      for (const el of candidates) {
+        if (!(el instanceof HTMLElement)) continue;
+        const st = window.getComputedStyle(el);
+        if (st.display === "none" || st.visibility === "hidden") continue;
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue;
+        const label = ((el.innerText || el.textContent || "") + " " + (el.getAttribute("aria-label") || "")).replace(/\\s+/g, " ").trim();
+        if (btnRe.test(label) || label === "×" || label.toLowerCase() === "x") {
+          el.click();
+          return label || "close button";
+        }
+      }
+      return null;
+    })()`)
+    .catch(() => null);
+
+  if (typeof clickedLabel === "string" && clickedLabel) {
+    await page.waitForTimeout(250).catch(() => {});
+    return { dismissed: true, action: `Clicked "${clickedLabel}" on overlay` };
+  }
+
+  await page.keyboard.press("Escape").catch(() => {});
+  await page.waitForTimeout(200).catch(() => {});
+  return { dismissed: false, action: "Pressed Escape on active overlay" };
 }
 
 export interface BatchUrlInspectionResult {
@@ -1518,25 +1719,51 @@ export async function captureScreenshotPng(
   taskId: string,
   stepIndex: number,
   timeoutMs = 10_000
-): Promise<{ filename: string; publicPath: string; base64: string }> {
+): Promise<{ filename: string; publicPath: string; base64: string; buffer: Buffer; mimeType: string }> {
   touchSession(session);
   const page = getActivePage(session);
-  const buffer = await page.screenshot({
+  const pngBuffer = await page.screenshot({
     type: "png",
     fullPage: false,
     timeout: timeoutMs,
   });
+
+  let buffer = pngBuffer;
+  let ext = "png";
+  let mimeType = "image/png";
+
+  // Optimize oversized PNGs into high-quality JPEG when noticeably smaller (<70%) so Firestore chunks stay compact
+  if (pngBuffer.length > 390 * 1024) {
+    try {
+      const jpegBuffer = await page.screenshot({
+        type: "jpeg",
+        quality: 85,
+        fullPage: false,
+        timeout: timeoutMs,
+      });
+      if (jpegBuffer.length > 0 && jpegBuffer.length < pngBuffer.length * 0.7) {
+        buffer = jpegBuffer;
+        ext = "jpg";
+        mimeType = "image/jpeg";
+      }
+    } catch {
+      // Keep original PNG if JPEG optimization capture fails
+    }
+  }
+
   session.lastPreviewBuffer = buffer;
   session.lastPreviewAt = Date.now();
   const taskDir = path.join(screenshotsDir, taskId);
   fs.mkdirSync(taskDir, { recursive: true });
-  const filename = `${stepIndex}-${Date.now()}.png`;
+  const filename = `${stepIndex}-${Date.now()}.${ext}`;
   const filePath = path.join(taskDir, filename);
   fs.writeFileSync(filePath, buffer);
   return {
     filename,
     publicPath: `/api/tasks/${encodeURIComponent(taskId)}/screenshots/${encodeURIComponent(filename)}`,
     base64: buffer.toString("base64"),
+    buffer,
+    mimeType,
   };
 }
 

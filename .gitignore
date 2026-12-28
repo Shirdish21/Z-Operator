@@ -2,6 +2,7 @@
 .env
 .env.*
 !.env.example
+!.env.local.windows.example
 
 # Python
 venv/
@@ -14,6 +15,12 @@ __pycache__/
 node_modules/
 dist/
 build/
+
+# Local runtime artifacts
+data/voice_tmp/
+data/voice_retained/
+local_agent/.env
+local_agent/.venv/
 
 # Databases
 *.db

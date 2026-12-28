@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { GoogleGenAI } from "@google/genai";
 import * as browserCtrl from "./browserController.ts";
-import { describeChromiumError } from "./chromiumRuntime.ts";
+import { describeBrowserError as describeChromiumError } from "./runtimeConfig.ts";
 import {
   DEFAULT_MODEL,
   formatTimeoutLabel,
@@ -37,6 +37,14 @@ import {
   sanitizeFilename,
 } from "./downloads.ts";
 import { validateNavigationUrl } from "./urlSafety.ts";
+import { getValidUserFirebaseToken } from "./firebaseContext.ts";
+import { uploadScreenshotToFirestore } from "./firestoreScreenshots.ts";
+import {
+  buildInterventionPrompt,
+  detectRuntimeObstacle,
+  evaluateGoalCompletion,
+  type DetectedObstacleResult,
+} from "./completionVerifier.ts";
 import {
   TERMINAL_TASK_STATUSES,
   type ActionType,
@@ -44,6 +52,9 @@ import {
   type ApprovalDecisionPayload,
   type ApprovalRecord,
   type DiscoveryDecisionAction,
+  type InterventionAction,
+  type InterventionEvent,
+  type PendingIntervention,
   type PendingUserDecision,
   type PlanItem,
   type ReportFileRecord,
@@ -58,6 +69,7 @@ import {
   type TaskStatus,
   type TaskTimings,
   type UserSettings,
+  type VerificationRecord,
 } from "./types.ts";
 
 export { DEFAULT_MODEL };
@@ -83,6 +95,9 @@ export interface AgentControlSignal {
   awaitingDecision: boolean;
   resumeWaiters: Array<() => void>;
   pendingDecisionResolver?: ((action: DiscoveryDecisionAction) => void) | null;
+  pendingInterventionResolver?:
+    | ((choice: { action: InterventionAction; note?: string }) => void)
+    | null;
   additionalInstructions?: AdditionalInstructionItem[];
 }
 
@@ -431,12 +446,23 @@ function formatObservationForPrompt(obs: browserCtrl.PageObservation | null): st
     obs.canonicalUrl ? `Canonical URL: ${obs.canonicalUrl}` : "",
     `Page Title: ${obs.title}`,
     `Page Type: ${obs.pageType}`,
+    obs.lastHttpStatus ? `Last Navigation HTTP Status: ${obs.lastHttpStatus}` : "",
     `Open Tabs: ${JSON.stringify(obs.tabs)}`,
     obs.accessBlockedReason ? `ACCESS BLOCKED WARNING: ${obs.accessBlockedReason}` : "",
     isSoftInterstitial
       ? "INTERSTITIAL HINT: Page shows a 'Continue shopping' confirmation button — click it to enter the storefront, then use the site search box or browse links."
       : "",
     obs.authChallengeDetected ? `AUTH/CAPTCHA WARNING: ${obs.authChallengeDetected}` : "",
+    obs.paymentOrConfirmationDetected
+      ? `PAYMENT/CONFIRMATION SCREEN: ${obs.paymentOrConfirmationDetected}`
+      : "",
+    obs.permissionPromptDetected ? `PERMISSION PROMPT: ${obs.permissionPromptDetected}` : "",
+    obs.blockingOverlays?.length
+      ? `BLOCKING OVERLAYS: ${JSON.stringify(obs.blockingOverlays)}`
+      : "",
+    obs.statusSignals?.length
+      ? `DOM Status/Alert Signals: ${JSON.stringify(obs.statusSignals)}`
+      : "",
     obs.consoleErrors.length ? `Recent console errors: ${obs.consoleErrors.slice(-3).join(" | ")}` : "",
     obs.networkErrors.length ? `Recent network errors: ${obs.networkErrors.slice(-3).join(" | ")}` : "",
     metaText,
@@ -712,6 +738,19 @@ export async function runAutonomousAgentTask(params: {
     store.appendTaskLog(taskId, msg);
   };
 
+  let pendingIntervention: PendingIntervention | null = null;
+  const interventionHistory: InterventionEvent[] = [];
+  const completedOperations: string[] = [];
+  const domMutationEvidence: string[] = [];
+  const recordCompletedOperation = (entry: string) => {
+    const cleaned = String(entry || "").trim();
+    if (!cleaned) return;
+    if (!completedOperations.includes(cleaned)) {
+      completedOperations.push(cleaned);
+      if (completedOperations.length > 20) completedOperations.shift();
+    }
+  };
+
   const emitTaskUpdate = (status: TaskStatus, extra: Record<string, unknown> = {}) => {
     if ((isFinalized || control.cancelled) && !TERMINAL_TASK_STATUSES.has(status)) {
       return;
@@ -731,6 +770,8 @@ export async function runAutonomousAgentTask(params: {
         research_stats: stats,
         research_candidates: researchCandidates,
         pending_decision: pendingDecision,
+        pending_intervention: pendingIntervention,
+        intervention_history: interventionHistory,
         ...extra,
       },
       true
@@ -746,6 +787,8 @@ export async function runAutonomousAgentTask(params: {
       research_mode: researchMode,
       research_stats: stats,
       pending_decision: pendingDecision,
+      pending_intervention: pendingIntervention,
+      intervention_history: interventionHistory,
     });
   };
 
@@ -767,6 +810,9 @@ export async function runAutonomousAgentTask(params: {
     const idx = data.stepIndex ?? ++stepCounter;
     let shotPath: string | null = null;
     let shotBase64: string | null = null;
+    let shotCloudStatus: StepRecord["screenshot_cloud_status"] = null;
+    let shotChunkCount: number | null = null;
+    let shotCloudError: string | null = null;
 
     if (data.takeScreenshot && settings.capture_screenshots && session) {
       try {
@@ -777,9 +823,75 @@ export async function runAutonomousAgentTask(params: {
           idx,
           10_000
         );
+        const sha256 = store.computeBufferSha256(snap.buffer);
+        const createdIso = store.utcNowIso();
+        const fbAuth = getValidUserFirebaseToken(ownerId);
+
+        store.saveTaskScreenshot(taskId, snap.filename, snap.buffer, snap.mimeType, {
+          stepIndex: idx,
+          sha256,
+          cloudStatus: fbAuth ? "uploading" : "local_only",
+          createdAt: createdIso,
+        });
+
         shotPath = snap.publicPath;
         shotBase64 = snap.base64;
         if (!screenshots.includes(shotPath)) screenshots.push(shotPath);
+
+        if (fbAuth) {
+          shotCloudStatus = "uploading";
+          try {
+            const up = await uploadScreenshotToFirestore({
+              idToken: fbAuth.idToken,
+              firebaseUid: fbAuth.firebaseUid,
+              taskId,
+              filename: snap.filename,
+              buffer: snap.buffer,
+              mimeType: snap.mimeType,
+              stepIndex: idx,
+              createdAtIso: createdIso,
+            });
+            if (up.ok) {
+              shotCloudStatus = "synced";
+              shotChunkCount = up.chunkCount;
+              store.updateTaskScreenshotCloudState(taskId, snap.filename, {
+                cloudStatus: "synced",
+                cloudProvider: "firestore",
+                cloudScreenshotId: up.screenshotId,
+                cloudChunkCount: up.chunkCount,
+                cloudUploadedAt: store.utcNowIso(),
+                cloudError: null,
+                sha256: up.sha256,
+              });
+            } else {
+              const failedStatus = up.errorKind === "quota_exceeded" ? "quota_exceeded" : "failed";
+              shotCloudStatus = failedStatus;
+              shotCloudError = up.errorMessage || "Cloud Firestore screenshot upload failed.";
+              store.updateTaskScreenshotCloudState(taskId, snap.filename, {
+                cloudStatus: failedStatus,
+                cloudProvider: "firestore",
+                cloudScreenshotId: up.screenshotId,
+                cloudChunkCount: up.chunkCount || null,
+                cloudError: shotCloudError,
+                sha256: up.sha256 || sha256,
+              });
+              log(`Firestore screenshot upload incomplete at step ${idx}: ${shotCloudError}`);
+            }
+          } catch (cloudErr) {
+            shotCloudStatus = "failed";
+            shotCloudError = cloudErr instanceof Error ? cloudErr.message : String(cloudErr);
+            store.updateTaskScreenshotCloudState(taskId, snap.filename, {
+              cloudStatus: "failed",
+              cloudProvider: "firestore",
+              cloudError: shotCloudError,
+              sha256,
+            });
+            log(`Firestore screenshot sync failed at step ${idx}: ${shotCloudError}`);
+          }
+        } else {
+          shotCloudStatus = "local_only";
+          shotCloudError = "Google sign-in required for Cloud Firestore screenshot backup.";
+        }
       } catch (shotErr) {
         log(`Screenshot skipped at step ${idx}: ${shotErr instanceof Error ? shotErr.message : shotErr}`);
       }
@@ -809,7 +921,13 @@ export async function runAutonomousAgentTask(params: {
 
     emit({
       type: data.eventType ?? "step_update",
-      step: { ...stored, screenshot_base64: shotBase64 },
+      step: {
+        ...stored,
+        screenshot_base64: shotBase64,
+        screenshot_cloud_status: shotCloudStatus,
+        screenshot_chunk_count: shotChunkCount,
+        screenshot_cloud_error: shotCloudError,
+      },
     });
     return stored;
   };
@@ -817,7 +935,7 @@ export async function runAutonomousAgentTask(params: {
   const finalize = async (
     status: TaskStatus,
     summary: string,
-    verification: NonNullable<TaskRecord["verification"]>,
+    verification: VerificationRecord,
     errorStage: string | null = null,
     errorMessage: string | null = null
   ) => {
@@ -830,11 +948,21 @@ export async function runAutonomousAgentTask(params: {
       errorMessage = null;
     }
 
+    const enrichedVerification: VerificationRecord = {
+      ...verification,
+      gate_verified: true,
+      final_decision: status,
+      browser_evidence: verification.browser_evidence || verification.evidence || [],
+    };
+    verification = enrichedVerification;
+
     control.paused = false;
     control.manualTakeover = false;
     control.awaitingDecision = false;
     control.pendingDecisionResolver = null;
+    control.pendingInterventionResolver = null;
     pendingDecision = null;
+    pendingIntervention = null;
 
     if (activePlan.length > 0) {
       activePlan = activePlan.map((p) => {
@@ -952,6 +1080,8 @@ export async function runAutonomousAgentTask(params: {
           research_stats: stats,
           research_candidates: researchCandidates,
           pending_decision: null,
+          pending_intervention: null,
+          intervention_history: interventionHistory,
           report_json: reportJson,
           verification,
           error_stage: errorStage,
@@ -990,6 +1120,8 @@ export async function runAutonomousAgentTask(params: {
         research_stats: stats,
         research_candidates: researchCandidates,
         pending_decision: null,
+        pending_intervention: null,
+        intervention_history: interventionHistory,
         report_json: reportJson,
         report_ids: reportIds,
         verification,
@@ -1652,11 +1784,31 @@ export async function runAutonomousAgentTask(params: {
         emitTaskUpdate("resuming", { manual_takeover: false });
         const fresh = await settleAndReobserve();
 
-        // Re-evaluate live page instead of trusting cached challenge state
-        if (fresh.authChallengeDetected) {
+        // Re-evaluate live page instead of trusting cached challenge/obstacle state
+        const blockingObstacleAfterTakeover = detectRuntimeObstacle({
+          observation: fresh,
+          trackedDownloads: session?.trackedDownloads,
+          hasPartialProgress:
+            completedOperations.length > 0 || accumulatedRecords.length > 0,
+        });
+        const stillBlockedByHumanStep =
+          Boolean(fresh.authChallengeDetected) ||
+          (blockingObstacleAfterTakeover.detected &&
+            (blockingObstacleAfterTakeover.kind === "captcha" ||
+              blockingObstacleAfterTakeover.kind === "mfa_otp" ||
+              blockingObstacleAfterTakeover.kind === "login_required" ||
+              blockingObstacleAfterTakeover.kind === "google_oauth_handoff" ||
+              blockingObstacleAfterTakeover.kind === "payment_confirmation" ||
+              blockingObstacleAfterTakeover.kind === "permission_request" ||
+              blockingObstacleAfterTakeover.kind === "bot_protection"));
+
+        if (stillBlockedByHumanStep) {
           hadAuthChallenge = true;
-          const remainingChallenge = fresh.authChallengeDetected;
-          log(`Auth/CAPTCHA challenge still active after Return Control on ${fresh.url}: ${remainingChallenge}`);
+          const remainingChallenge =
+            fresh.authChallengeDetected ||
+            blockingObstacleAfterTakeover.explanation ||
+            "Verification or obstacle is still active on this page.";
+          log(`Obstacle still active after Return Control on ${fresh.url}: ${remainingChallenge}`);
           control.manualTakeover = true;
           control.paused = true;
           browserCtrl.setSessionStatus(session!.id, "manual_takeover");
@@ -1685,7 +1837,7 @@ export async function runAutonomousAgentTask(params: {
               description: remainingChallenge,
               details: { type: "auth_challenge", url: fresh.url || "" },
               rationale:
-                "Sign-in, login, credentials, or human verification must be completed directly by the user on the live browser page.",
+                "Sign-in, login, credentials, payment, or human verification must be completed directly by the user on the live browser page.",
               status: "pending",
               reason: null,
               screenshot_path: updatedStep.screenshot_path,
@@ -1741,6 +1893,316 @@ export async function runAutonomousAgentTask(params: {
         emitTaskUpdate("running", { manual_takeover: false });
         return true;
       }
+    };
+
+    let lastAttemptedAction = "Start executing requested task workflow";
+    let userStoppedAction: "finish_partial" | "stop_task" | null = null;
+    let userStopNote: string | null = null;
+    const lastUnresolvedObstacleState: { current: DetectedObstacleResult | null } = {
+      current: null,
+    };
+    let timedOutRun = false;
+    let prematureFinishRejections = 0;
+    const acknowledgedObstacles = new Set<string>();
+
+    const pauseForIntervention = async (
+      obstacle: DetectedObstacleResult,
+      unfinishedAction: string
+    ): Promise<"continue" | "break" | "return"> => {
+      const completedDownloadsCount =
+        store.listDownloadsForOwner(ownerId, { taskId }).filter((d) => d.status === "completed" || d.status === "ready").length +
+        (session?.trackedDownloads.filter((d) => d.status === "completed").length || 0);
+      const hasPartialWork =
+        completedOperations.length > 0 ||
+        accumulatedRecords.length > 0 ||
+        completedDownloadsCount > 0;
+
+      const completedSummary = [
+        ...completedOperations.slice(-6),
+        accumulatedRecords.length > 0 ? `Extracted ${deduplicateRecords(accumulatedRecords).length} structured record(s).` : "",
+        completedDownloadsCount > 0 ? `Completed ${completedDownloadsCount} file download(s).` : "",
+      ].filter(Boolean);
+
+      const remainingSummary = [
+        `Unfinished step: ${unfinishedAction}`,
+        ...activePlan
+          .filter((p) => p.status !== "completed" && p.status !== "skipped")
+          .slice(0, 4)
+          .map((p) => p.label),
+      ];
+
+      let actions = obstacle.availableActions ? [...obstacle.availableActions] : ["take_over_browser", "retry", "stop_task"];
+      if (!session) {
+        actions = actions.filter((a) => a !== "take_over_browser");
+      }
+      if (!hasPartialWork) {
+        actions = actions.filter((a) => a !== "finish_partial");
+      } else if (!actions.includes("finish_partial")) {
+        const stopIdx = actions.indexOf("stop_task");
+        if (stopIdx >= 0) actions.splice(stopIdx, 0, "finish_partial");
+        else actions.push("finish_partial");
+      }
+      if (!actions.includes("stop_task")) actions.push("stop_task");
+
+      if (session) browserCtrl.setSessionStatus(session.id, "paused");
+
+      const provisionalStep = await emitStep({
+        action_type: "consequential",
+        tool_name: "human_intervention",
+        description: `${obstacle.title}: ${obstacle.explanation}`,
+        reason: `Unfinished action: ${unfinishedAction}`,
+        status: "paused",
+        observation_summary: summarizeObservation(currentObservation),
+        takeScreenshot: Boolean(session),
+      });
+
+      const promptObj = buildInterventionPrompt({
+        obstacle: {
+          ...obstacle,
+          availableActions: actions as InterventionAction[],
+          recommendedAction: actions.includes(obstacle.recommendedAction as InterventionAction)
+            ? obstacle.recommendedAction
+            : (actions[0] as InterventionAction),
+        },
+        unfinishedAction,
+        completedSummary,
+        remainingSummary,
+        targetUrl: currentUrl,
+        screenshotPath: provisionalStep.screenshot_path,
+      });
+
+      pendingIntervention = promptObj;
+      lastUnresolvedObstacleState.current = obstacle;
+      const evt: InterventionEvent = {
+        id: promptObj.id,
+        obstacle_kind: promptObj.obstacle_kind,
+        title: promptObj.title,
+        explanation: promptObj.explanation,
+        unfinished_action: unfinishedAction,
+        decision: null,
+        resolved: false,
+        created_at: promptObj.created_at,
+        resolved_at: null,
+      };
+      interventionHistory.push(evt);
+      if (interventionHistory.length > 50) interventionHistory.shift();
+
+      emitTaskUpdate("needs_user_action");
+      emit({
+        type: "intervention_required",
+        intervention: promptObj,
+        intervention_history: interventionHistory,
+        task: store.getTask(taskId),
+      });
+      log(`Paused for human intervention (${promptObj.obstacle_kind}): ${promptObj.title}`);
+
+      const waitStart = Date.now();
+      const choice = await new Promise<{ action: InterventionAction; note?: string }>((resolve) => {
+        control.pendingInterventionResolver = resolve;
+      });
+      const waitMs = Math.max(0, Date.now() - waitStart);
+      approvalWaitMsTotal += waitMs;
+      deadline += waitMs;
+      control.pendingInterventionResolver = null;
+      pendingIntervention = null;
+
+      if (control.cancelled) {
+        evt.decision = "cancelled";
+        evt.resolved = true;
+        evt.resumed_cleanly = false;
+        evt.resolved_at = store.utcNowIso();
+        await emitStep({
+          stepIndex: provisionalStep.step_index,
+          action_type: "consequential",
+          tool_name: "human_intervention",
+          description: "Task cancelled while awaiting user intervention.",
+          status: "cancelled",
+          duration_ms: waitMs,
+        });
+        await finalize("cancelled", "Task cancelled while awaiting user action.", {
+          passed: false,
+          gate_verified: true,
+          final_decision: "cancelled",
+          summary: "Cancelled by user.",
+        });
+        return "return";
+      }
+
+      if (choice.note?.trim()) {
+        historyForModel.push(
+          `USER INTERVENTION NOTE (${choice.action}): "${choice.note.trim()}". Follow this guidance when resuming.`
+        );
+      }
+
+      if (choice.action === "take_over_browser") {
+        evt.decision = "take_over_browser";
+        control.manualTakeover = true;
+        control.paused = true;
+        const ok = await waitForTakeoverCompletion(
+          obstacle.kind === "captcha" || obstacle.kind === "login_required" || obstacle.kind === "mfa_otp"
+            ? "auth_challenge"
+            : "manual_pause"
+        );
+        if (!ok) return "return";
+        evt.decision = "return_control";
+        evt.decision_note = choice.note || null;
+        evt.resolved = true;
+        evt.resumed_cleanly = true;
+        evt.resolved_at = store.utcNowIso();
+        lastUnresolvedObstacleState.current = null;
+        acknowledgedObstacles.add(`${obstacle.kind}:${currentUrl || ""}`);
+        needsFreshObserve = false;
+        actionSignatureCounts.clear();
+        consecutiveErrors = 0;
+        await emitStep({
+          stepIndex: provisionalStep.step_index,
+          action_type: "consequential",
+          tool_name: "human_intervention",
+          description: `User took over browser and returned control cleanly on ${currentUrl}. Resuming unfinished action: ${unfinishedAction}`,
+          status: "done",
+          duration_ms: waitMs,
+          takeScreenshot: Boolean(session),
+        });
+        emit({
+          type: "intervention_resolved",
+          intervention_id: promptObj.id,
+          decision: "return_control",
+          intervention_history: interventionHistory,
+        });
+        emitTaskUpdate("running");
+        historyForModel.push(
+          `INTERVENTION RESOLVED VIA BROWSER TAKEOVER: Live URL is now ${currentUrl}. Resume cleanly from the exact unfinished step ("${unfinishedAction}") without repeating already completed steps.`
+        );
+        return "continue";
+      }
+
+      if (choice.action === "continue_automatically") {
+        evt.decision = "continue_automatically";
+        evt.decision_note = choice.note || null;
+        evt.resolved = true;
+        evt.resumed_cleanly = true;
+        evt.resolved_at = store.utcNowIso();
+        acknowledgedObstacles.add(`${obstacle.kind}:${currentUrl || ""}`);
+        lastUnresolvedObstacleState.current = null;
+
+        let autoNote = "Resuming automated execution with fallback recovery.";
+        if (obstacle.kind === "popup_overlay" && session) {
+          const dim = await browserCtrl.dismissBlockingOverlay(session);
+          currentObservation = await browserCtrl.observePage(session);
+          currentUrl = currentObservation.url;
+          autoNote = `${dim.action}. Live URL: ${currentUrl}`;
+        } else if (
+          (obstacle.kind === "bot_protection" || obstacle.kind === "website_error" || obstacle.kind === "captcha") &&
+          currentUrl
+        ) {
+          const adapter = findOfficialApiAdapter(currentUrl);
+          const endpoints = adapter ? adapter.buildEndpoints(new URL(currentUrl)) : [];
+          if (endpoints.length > 0) {
+            const ep = endpoints[0];
+            const apiRes = await fetchOfficialApi(ep.url, {
+              adapterId: ep.adapterId,
+              blockPrivateNetworks: settings.block_private_networks,
+            });
+            if (apiRes.ok && apiRes.summary?.records?.length) {
+              for (const rec of apiRes.summary.records) {
+                accumulatedRecords.push({
+                  ...rec,
+                  source_url: String(rec.source_url || ep.url),
+                  _source_url: ep.url,
+                  _access_method: "official_api",
+                });
+              }
+              persistResearchState();
+              activeAccessMethod = "official_api";
+              recordCompletedOperation(`Fetched structured records via official API (${ep.label})`);
+              autoNote = `Switched legitimately to official API (${ep.label}) and extracted ${apiRes.summary.records.length} record(s).`;
+            }
+          }
+        }
+
+        if (session) browserCtrl.setSessionStatus(session.id, "active");
+        actionSignatureCounts.clear();
+        consecutiveErrors = 0;
+        needsFreshObserve = true;
+        await emitStep({
+          stepIndex: provisionalStep.step_index,
+          action_type: "consequential",
+          tool_name: "human_intervention",
+          description: `Operator chose Continue Automatically: ${autoNote}`,
+          status: "recovered",
+          duration_ms: waitMs,
+        });
+        emit({
+          type: "intervention_resolved",
+          intervention_id: promptObj.id,
+          decision: "continue_automatically",
+          intervention_history: interventionHistory,
+        });
+        emitTaskUpdate("running");
+        historyForModel.push(`OPERATOR CHOSE CONTINUE AUTOMATICALLY: ${autoNote}. Proceed with "${unfinishedAction}".`);
+        return "continue";
+      }
+
+      if (choice.action === "retry") {
+        evt.decision = "retry";
+        evt.decision_note = choice.note || null;
+        evt.resolved = true;
+        evt.resumed_cleanly = true;
+        evt.resolved_at = store.utcNowIso();
+        acknowledgedObstacles.add(`${obstacle.kind}:${currentUrl || ""}`);
+        lastUnresolvedObstacleState.current = null;
+        if (session) browserCtrl.setSessionStatus(session.id, "active");
+        actionSignatureCounts.clear();
+        consecutiveErrors = 0;
+        needsFreshObserve = true;
+        await emitStep({
+          stepIndex: provisionalStep.step_index,
+          action_type: "consequential",
+          tool_name: "human_intervention",
+          description: `Operator chose Retry for interrupted step: ${unfinishedAction}`,
+          status: "recovered",
+          duration_ms: waitMs,
+        });
+        emit({
+          type: "intervention_resolved",
+          intervention_id: promptObj.id,
+          decision: "retry",
+          intervention_history: interventionHistory,
+        });
+        emitTaskUpdate("running");
+        historyForModel.push(
+          `OPERATOR CHOSE RETRY: Re-observe the live page and retry "${unfinishedAction}".`
+        );
+        return "continue";
+      }
+
+      // finish_partial or stop_task
+      evt.decision = choice.action;
+      evt.decision_note = choice.note || null;
+      evt.resolved = true;
+      evt.resumed_cleanly = false;
+      evt.resolved_at = store.utcNowIso();
+      userStoppedAction = choice.action === "finish_partial" ? "finish_partial" : "stop_task";
+      userStopNote = choice.note?.trim() || null;
+      finishedSummary =
+        choice.action === "finish_partial"
+          ? `Finished with preserved partial work as requested after obstacle (${obstacle.title}).`
+          : `Stopped cleanly due to unresolved obstacle (${obstacle.title}). Preserved all completed work.`;
+      await emitStep({
+        stepIndex: provisionalStep.step_index,
+        action_type: "consequential",
+        tool_name: "human_intervention",
+        description: finishedSummary,
+        status: "done",
+        duration_ms: waitMs,
+      });
+      emit({
+        type: "intervention_resolved",
+        intervention_id: promptObj.id,
+        decision: choice.action,
+        intervention_history: interventionHistory,
+      });
+      return "break";
     };
 
     const effectiveMaxSteps =
@@ -1943,14 +2405,9 @@ export async function runAutonomousAgentTask(params: {
       if (Date.now() > deadline) {
         const msg = `Task exceeded configured timeout (${formatTimeoutLabel(effectiveTaskTimeoutMs)}).`;
         errors.push(msg);
-        await finalize(
-          accumulatedRecords.length > 0 ? "partial" : "failed",
-          msg,
-          { passed: false, summary: msg },
-          "task_timeout",
-          msg
-        );
-        return;
+        timedOutRun = true;
+        finishedSummary = msg;
+        break;
       }
 
       // Observe only when no up-to-date observation exists from the previous step
@@ -1961,7 +2418,7 @@ export async function runAutonomousAgentTask(params: {
         needsFreshObserve = false;
       }
 
-      // Unified restriction detection & legitimate recovery (Universal Website Access Layer)
+      // Unified obstacle & restriction detection (DOM + browser events + Universal Website Access Layer)
       if (currentObservation) {
         const restriction = detectAccessRestriction({
           url: currentObservation.url,
@@ -1971,149 +2428,145 @@ export async function runAutonomousAgentTask(params: {
           accessBlockedReason: currentObservation.accessBlockedReason,
         });
 
-        if (restriction.kind === "google_embedded_auth_blocked") {
-          const authRef: { stepIndex: number | null; approvalId: string | null; waitStart: number } = {
-            stepIndex: pendingAuthStepIndex,
-            approvalId: pendingAuthApprovalId,
-            waitStart: pendingAuthWaitStart,
-          };
-          await handleGoogleOAuthHandoff(
-            currentObservation.url,
-            restriction.googleService,
-            restriction.message,
-            authRef
-          );
-          pendingAuthStepIndex = authRef.stepIndex;
-          pendingAuthApprovalId = authRef.approvalId;
-          pendingAuthWaitStart = authRef.waitStart;
-          const shouldContinue = await waitForTakeoverCompletion("manual_pause");
-          if (!shouldContinue) return;
-          needsFreshObserve = false;
-        } else if (restriction.kind !== "none") {
+        // Rate-limit polite backoff (non-blocking recovery)
+        if (restriction.kind === "rate_limited") {
           const recovery = planAccessRecovery(restriction, {
             attemptNumber: 0,
             query: instruction,
             alreadyTriedApi: apiTriedUrls.has(currentObservation.url.toLowerCase()),
           });
-
-          if (recovery.action === "switch_to_official_api" && recovery.apiEndpoints?.length) {
-            const ep = recovery.apiEndpoints[0];
-            apiTriedUrls.add(currentObservation.url.toLowerCase());
-            const apiStart = Date.now();
-            const apiRes = await fetchOfficialApi(ep.url, {
-              adapterId: ep.adapterId,
-              blockPrivateNetworks: settings.block_private_networks,
+          const waitMs = Math.min(recovery.waitMs ?? 2_500, 10_000);
+          const rateNote = `Rate limit detected on ${currentObservation.url}; waiting ${Math.round(waitMs / 1000)}s respectfully (Retry-After).`;
+          if (!limitations.includes(rateNote)) limitations.push(rateNote);
+          emitAccessEvent({
+            method: activeAccessMethod,
+            restriction_kind: "rate_limited",
+            message: rateNote,
+            url: currentObservation.url,
+            action_required: "rate_limit_wait",
+          });
+          await emitStep({
+            action_type: "readonly",
+            tool_name: "rate_limit_backoff",
+            description: rateNote,
+            status: "recovered",
+            duration_ms: waitMs,
+          });
+          await new Promise<void>((r) => setTimeout(r, waitMs));
+        } else {
+          // Try legitimate official public API recovery first if available for a blocked page
+          if (
+            restriction.kind !== "none" &&
+            !apiTriedUrls.has(currentObservation.url.toLowerCase())
+          ) {
+            const recovery = planAccessRecovery(restriction, {
+              attemptNumber: 0,
+              query: instruction,
+              alreadyTriedApi: false,
             });
-            if (apiRes.ok) {
-              recordAccessAttempt({
-                url: ep.url,
-                method: "official_api",
-                status: "recovered",
-                restriction_kind: restriction.kind,
-                adapter_id: apiRes.adapterId,
-                attempts: apiRes.attempts,
-                note: recovery.reason,
+            if (recovery.action === "switch_to_official_api" && recovery.apiEndpoints?.length) {
+              const ep = recovery.apiEndpoints[0];
+              apiTriedUrls.add(currentObservation.url.toLowerCase());
+              const apiStart = Date.now();
+              const apiRes = await fetchOfficialApi(ep.url, {
+                adapterId: ep.adapterId,
+                blockPrivateNetworks: settings.block_private_networks,
               });
-              emitAccessEvent({
-                method: "official_api",
-                restriction_kind: restriction.kind,
-                message: `Recovered from ${restriction.kind} using official public API (${ep.label}).`,
-                url: ep.url,
-                action_required: "none",
-              });
-              if (apiRes.summary?.records?.length) {
-                for (const rec of apiRes.summary.records) {
-                  accumulatedRecords.push({
-                    ...rec,
-                    source_url: String(rec.source_url || ep.url),
-                    _source_url: ep.url,
-                    _access_method: "official_api",
+              if (apiRes.ok) {
+                recordAccessAttempt({
+                  url: ep.url,
+                  method: "official_api",
+                  status: "recovered",
+                  restriction_kind: restriction.kind,
+                  adapter_id: apiRes.adapterId,
+                  attempts: apiRes.attempts,
+                  note: recovery.reason,
+                });
+                emitAccessEvent({
+                  method: "official_api",
+                  restriction_kind: restriction.kind,
+                  message: `Recovered from ${restriction.kind} using official public API (${ep.label}).`,
+                  url: ep.url,
+                  action_required: "none",
+                });
+                if (apiRes.summary?.records?.length) {
+                  for (const rec of apiRes.summary.records) {
+                    accumulatedRecords.push({
+                      ...rec,
+                      source_url: String(rec.source_url || ep.url),
+                      _source_url: ep.url,
+                      _access_method: "official_api",
+                    });
+                  }
+                  persistResearchState();
+                  recordCompletedOperation(
+                    `Recovered data via official API (${ep.label})`
+                  );
+                }
+                historyForModel.push(
+                  `RECOVERED VIA OFFICIAL API (${ep.label}) after ${restriction.kind} on ${currentObservation.url}: "${apiRes.summary?.title || ""}".`
+                );
+                await emitStep({
+                  action_type: "readonly",
+                  tool_name: "official_api_fetch",
+                  description: `Recovered from ${restriction.kind} via ${ep.label} (${apiRes.summary?.records?.length || 0} record(s))`,
+                  reason: recovery.reason,
+                  status: "recovered",
+                  duration_ms: Date.now() - apiStart,
+                });
+              }
+            }
+          }
+
+          const taskDownloadsNow = store.listDownloadsForOwner(ownerId, { taskId });
+          const failedDownloadsNow = taskDownloadsNow.filter((d) => d.status === "failed");
+          const hasOfficialApiFallback = Boolean(
+            currentObservation.url && findOfficialApiAdapter(currentObservation.url)
+          );
+          const runtimeObstacle = detectRuntimeObstacle({
+            observation: currentObservation,
+            trackedDownloads: session?.trackedDownloads,
+            failedTaskDownloads: failedDownloadsNow,
+            hasPartialProgress:
+              completedOperations.length > 0 || accumulatedRecords.length > 0,
+            hasOfficialApiFallback,
+          });
+
+          if (runtimeObstacle.detected) {
+            const obsKey = `${runtimeObstacle.kind}:${currentObservation.url || ""}`;
+            const isHardHumanBlocker =
+              runtimeObstacle.kind === "captcha" ||
+              runtimeObstacle.kind === "mfa_otp" ||
+              runtimeObstacle.kind === "login_required" ||
+              runtimeObstacle.kind === "google_oauth_handoff" ||
+              runtimeObstacle.kind === "payment_confirmation" ||
+              runtimeObstacle.kind === "permission_request";
+
+            if (isHardHumanBlocker || !acknowledgedObstacles.has(obsKey)) {
+              if (
+                runtimeObstacle.kind === "bot_protection" ||
+                runtimeObstacle.kind === "website_error"
+              ) {
+                const blockNote = `${runtimeObstacle.explanation} (URL: ${currentObservation.url})`;
+                if (!limitations.includes(blockNote)) limitations.push(blockNote);
+                if (!unsupportedSites.some((s) => s.url === currentObservation!.url)) {
+                  unsupportedSites.push({
+                    url: currentObservation.url,
+                    reason: runtimeObstacle.explanation || "Access restricted",
+                    kind: runtimeObstacle.kind || "bot_protection",
                   });
                 }
-                persistResearchState();
               }
-              historyForModel.push(
-                `RECOVERED VIA OFFICIAL API (${ep.label}) after ${restriction.kind} on ${currentObservation.url}: "${apiRes.summary?.title || ""}" — ${apiRes.summary?.summary || apiRes.textExcerpt.slice(0, 500)}. Saved ${apiRes.summary?.records?.length || 0} record(s).`
-              );
-              await emitStep({
-                action_type: "readonly",
-                tool_name: "official_api_fetch",
-                description: `Recovered from ${restriction.kind} via ${ep.label} (${apiRes.summary?.records?.length || 0} record(s))`,
-                reason: recovery.reason,
-                status: "recovered",
-                duration_ms: Date.now() - apiStart,
-              });
-            } else {
-              const blockNote = `${restriction.message} (URL: ${currentObservation.url})`;
-              if (!limitations.includes(blockNote)) limitations.push(blockNote);
-              unsupportedSites.push({
-                url: currentObservation.url,
-                reason: restriction.message,
-                kind: restriction.kind,
-              });
+
+              const flow = await pauseForIntervention(runtimeObstacle, lastAttemptedAction);
+              if (flow === "return") return;
+              if (flow === "break") break;
+              if (needsFreshObserve && session) {
+                currentObservation = await browserCtrl.observePage(session);
+                currentUrl = currentObservation.url;
+                needsFreshObserve = false;
+              }
             }
-          } else if (restriction.kind === "rate_limited") {
-            const waitMs = Math.min(recovery.waitMs ?? 2_500, 10_000);
-            const rateNote = `Rate limit detected on ${currentObservation.url}; waiting ${Math.round(waitMs / 1000)}s respectfully (Retry-After).`;
-            if (!limitations.includes(rateNote)) limitations.push(rateNote);
-            emitAccessEvent({
-              method: activeAccessMethod,
-              restriction_kind: "rate_limited",
-              message: rateNote,
-              url: currentObservation.url,
-              action_required: "rate_limit_wait",
-            });
-            recordAccessAttempt({
-              url: currentObservation.url,
-              method: activeAccessMethod,
-              status: "recovered",
-              restriction_kind: "rate_limited",
-              note: rateNote,
-            });
-            await emitStep({
-              action_type: "readonly",
-              tool_name: "rate_limit_backoff",
-              description: rateNote,
-              status: "recovered",
-              duration_ms: waitMs,
-            });
-            await new Promise<void>((r) => setTimeout(r, waitMs));
-          } else if (
-            restriction.kind === "captcha" ||
-            restriction.kind === "mfa" ||
-            restriction.kind === "login_required" ||
-            (restriction.kind === "bot_protection" && currentObservation.authChallengeDetected)
-          ) {
-            emitAccessEvent({
-              method: "human_takeover",
-              restriction_kind: restriction.kind,
-              message: restriction.message,
-              url: currentObservation.url,
-              action_required: "human_takeover",
-            });
-            const shouldContinue = await waitForTakeoverCompletion("auth_challenge");
-            if (!shouldContinue) return;
-            needsFreshObserve = false;
-          } else if (currentObservation.accessBlockedReason || restriction.kind === "bot_protection" || restriction.kind === "http_blocked") {
-            const blockNote = `${currentObservation.accessBlockedReason || restriction.message} (URL: ${currentObservation.url})`;
-            if (!limitations.includes(blockNote)) {
-              limitations.push(blockNote);
-              log(`Access block detected: ${blockNote}`);
-            }
-            if (!unsupportedSites.some((s) => s.url === currentObservation!.url)) {
-              unsupportedSites.push({
-                url: currentObservation.url,
-                reason: currentObservation.accessBlockedReason || restriction.message,
-                kind: restriction.kind,
-              });
-            }
-            emitAccessEvent({
-              method: "unsupported",
-              restriction_kind: restriction.kind,
-              message: restriction.message,
-              url: currentObservation.url,
-              action_required: "unsupported",
-            });
           }
         }
       }
@@ -2413,7 +2866,61 @@ export async function runAutonomousAgentTask(params: {
         }
       }
 
+      lastAttemptedAction = decision.thought_summary || `${decision.tool}(${JSON.stringify(args).slice(0, 120)})`;
+
       if (decision.tool === "finish") {
+        // Gate pre-check BEFORE accepting finish: verify actual goal outcomes against concrete evidence
+        const preCheck = evaluateGoalCompletion({
+          taskId,
+          instruction,
+          additionalInstructions: getLatestAdditionalInstructions(),
+          researchMode,
+          reportRequested,
+          requestedFields,
+          hadRealBrowserSession: Boolean(session),
+          finalObservation: currentObservation,
+          visitedUrls: session ? session.visitedUrls : new Set<string>(),
+          recordedSteps,
+          extractedRecords: deduplicateRecords(accumulatedRecords),
+          reports: store.listReportsForTask(taskId),
+          taskDownloads: store.listDownloadsForOwner(ownerId, { taskId }),
+          browserDownloads: session?.trackedDownloads || [],
+          interventionHistory,
+          unresolvedObstacle: lastUnresolvedObstacleState.current,
+          rejectedAnyAction,
+          finishedSummary: args.summary?.trim() || decision.thought_summary,
+          finishedVerificationNotes: args.verification_notes?.trim() || "",
+          consecutiveErrors,
+          domMutationEvidence,
+          limitations,
+          accessMethod: activeAccessMethod,
+          accessAttemptsCount: accessAttempts.length,
+          unsupportedSites,
+        });
+
+        if (
+          !preCheck.passed &&
+          prematureFinishRejections < 1 &&
+          iter < dynamicMaxSteps - 1 &&
+          !rejectedAnyAction &&
+          limitations.length === 0
+        ) {
+          prematureFinishRejections++;
+          const missingTxt = (preCheck.incomplete_requirements || []).join(" | ");
+          log(`Rejected premature agent finish claim (${preCheck.goal_category}): ${missingTxt}`);
+          historyForModel.push(
+            `VERIFICATION GATE REJECTED EARLY FINISH: Cannot mark task complete because essential requirements remain unverified (${missingTxt}). Continue executing or verifying on the live page before calling finish.`
+          );
+          await emitStep({
+            action_type: "readonly",
+            tool_name: "completion_gate",
+            description: `Verification gate held task open: ${preCheck.incomplete_requirements?.[0] || "outcome not yet verified"}`,
+            reason: decision.thought_summary,
+            status: "recovered",
+          });
+          continue;
+        }
+
         finishedSummary = args.summary?.trim() || decision.thought_summary;
         finishedVerificationNotes = args.verification_notes?.trim() || "";
         await emitStep({
@@ -2791,6 +3298,9 @@ export async function runAutonomousAgentTask(params: {
               note: `HTTP ${nav.status ?? "?"} "${nav.title}"`,
             });
             outcome = `Navigated to ${nav.url} (HTTP ${nav.status ?? "?"}, title="${nav.title}")`;
+            if (!nav.status || nav.status < 400) {
+              recordCompletedOperation(`Opened ${nav.url} ("${nav.title || "untitled"}")`);
+            }
           }
         } else if (decision.tool === "web_search") {
           const resolvedQuery = String(args.query || args.text || args.value || "").trim();
@@ -2817,12 +3327,50 @@ export async function runAutonomousAgentTask(params: {
           currentUrl = tab.url;
           outcome = `Switched to tab #${tab.tabIndex} (${tab.url})`;
         } else if (decision.tool === "click") {
+          const beforeUrl = currentUrl;
+          const beforeTextLen = currentObservation?.visibleText?.length || 0;
+          const beforeSignals = (currentObservation?.statusSignals || []).join("|");
+          const beforeDlCount = session.trackedDownloads.length;
           const res = await browserCtrl.clickElement(
             session,
             { ref: args.ref, text: args.text, role: args.role },
             Math.min(settings.step_timeout_ms, 10_000)
           );
+          if (session.trackedDownloads.length > beforeDlCount) {
+            // Wait up to 2.5s for an initiated browser download to finish cleanly
+            const waitDlDeadline = Date.now() + 2_500;
+            while (
+              Date.now() < waitDlDeadline &&
+              session.trackedDownloads.slice(beforeDlCount).some((d) => d.status === "in_progress")
+            ) {
+              await new Promise<void>((r) => setTimeout(r, 150));
+            }
+          }
           currentUrl = res.url;
+          const postObs = await browserCtrl.observePage(session);
+          currentObservation = postObs;
+          const afterSignals = (postObs.statusSignals || []).join("|");
+          const newDl = session.trackedDownloads.slice(beforeDlCount);
+          const completedNewDl = newDl.filter((d) => d.status === "completed");
+          if (completedNewDl.length > 0) {
+            const msg = `Browser download completed: "${completedNewDl[0].suggestedFilename}" (${completedNewDl[0].bytes} bytes)`;
+            domMutationEvidence.push(msg);
+            recordCompletedOperation(msg);
+          } else if (res.url !== beforeUrl) {
+            const msg = `Clicked ${res.clicked} -> navigated to ${res.url}`;
+            domMutationEvidence.push(msg);
+            recordCompletedOperation(msg);
+          } else if (afterSignals && afterSignals !== beforeSignals) {
+            const msg = `Clicked ${res.clicked} -> DOM status changed (${postObs.statusSignals.slice(0, 2).join("; ")})`;
+            domMutationEvidence.push(msg);
+            recordCompletedOperation(msg);
+          } else if (Math.abs((postObs.visibleText?.length || 0) - beforeTextLen) > 25) {
+            const msg = `Clicked ${res.clicked} -> page content updated`;
+            domMutationEvidence.push(msg);
+            recordCompletedOperation(`Clicked ${res.clicked}`);
+          } else {
+            recordCompletedOperation(`Clicked ${res.clicked}`);
+          }
           outcome = `Clicked ${res.clicked}; now at ${res.url} ("${res.title}")`;
         } else if (decision.tool === "fill") {
           if (args.value === undefined) throw new Error("fill requires args.value.");
@@ -2831,6 +3379,7 @@ export async function runAutonomousAgentTask(params: {
             { ref: args.ref, label: args.label, value: String(args.value) },
             Math.min(settings.step_timeout_ms, 10_000)
           );
+          recordCompletedOperation(`Filled ${res.filled}`);
           outcome = `Filled ${res.filled}`;
         } else if (decision.tool === "select") {
           if (args.value === undefined) throw new Error("select requires args.value.");
@@ -2839,6 +3388,7 @@ export async function runAutonomousAgentTask(params: {
             { ref: args.ref, label: args.label, value: String(args.value) },
             Math.min(settings.step_timeout_ms, 10_000)
           );
+          recordCompletedOperation(`Selected "${res.selected}"`);
           outcome = `Selected option "${res.selected}"`;
         } else if (decision.tool === "check") {
           if (!args.ref) throw new Error("check requires args.ref.");
@@ -2846,6 +3396,7 @@ export async function runAutonomousAgentTask(params: {
             ref: args.ref,
             checked: Boolean(args.checked ?? true),
           });
+          recordCompletedOperation(`Checked ${res.ref}`);
           outcome = `Set ${res.ref} checked=${res.checked}`;
         } else if (decision.tool === "press_key") {
           outcome = await browserCtrl.pressKey(session, args.key || "Enter");
@@ -3467,125 +4018,95 @@ export async function runAutonomousAgentTask(params: {
             takeScreenshot: true,
           });
 
-          if (consecutiveErrors >= 3) {
-            if (researchCandidates.length > 0 || accumulatedRecords.length > 0) {
-              const chosen = await promptUserDecision(
-                "repeated_action_guard",
-                "Action errors paused execution",
-                `Encountered repeated step errors (${msg}). Preserved ${researchCandidates.length} candidate(s) and ${deduplicateRecords(accumulatedRecords).length} saved record(s). Choose how to proceed.`
-              );
-              const flow = await applyDecisionOutcome(chosen, iter);
-              if (flow === "return") return;
-              if (flow === "break") break;
-            } else {
-              throw new Error(`Exceeded consecutive recovery attempts (${consecutiveErrors}): ${msg}`);
-            }
+          if (consecutiveErrors >= 2) {
+            const errObstacle = detectRuntimeObstacle({
+              observation: currentObservation,
+              trackedDownloads: session?.trackedDownloads,
+              actionError: msg,
+              hasPartialProgress:
+                completedOperations.length > 0 || accumulatedRecords.length > 0,
+              hasOfficialApiFallback: Boolean(
+                currentUrl && findOfficialApiAdapter(currentUrl)
+              ),
+            });
+            const flow = await pauseForIntervention(errObstacle, lastAttemptedAction);
+            if (flow === "return") return;
+            if (flow === "break") break;
           }
         }
       }
 
       timings.agent_loop_ms = Math.max(0, Date.now() - loopStart);
 
-      // Stage 4: Strict field-level verification against real visited browser state
+      // Stage 4: Mandatory Goal-Based Completion Verification against real browser, download, and report evidence
       const verStart = Date.now();
       const deduped = deduplicateRecords(accumulatedRecords);
       const hadRealBrowserSession = Boolean(session);
-      const finalObs = session ? await browserCtrl.observePage(session).catch(() => currentObservation) : currentObservation;
+      const finalObs = session
+        ? await browserCtrl.observePage(session).catch(() => currentObservation)
+        : currentObservation;
       const visitedUrls = session ? session.visitedUrls : new Set<string>();
-      const nonSearchVisited = Array.from(visitedUrls).filter((u) => !isSearchResultsUrl(u));
-      const finalStats = computeResearchStats();
+      const finalReports = store.listReportsForTask(taskId);
+      const finalDownloads = store.listDownloadsForOwner(ownerId, { taskId });
+      const finalBrowserDownloads = session?.trackedDownloads || [];
 
-      const verifiedCount = deduped.filter((r) => r.verification_status === "verified").length;
-      const partialCount = deduped.filter((r) => r.verification_status === "partial").length;
-      const unverifiedCount = deduped.filter((r) => r.verification_status === "unverified").length;
-      const unavailableCount = deduped.filter((r) => r.verification_status === "unavailable").length;
-
-      const checks: Record<string, boolean> = {
-        real_browser_used: hadRealBrowserSession,
-        page_loaded: Boolean(finalObs && finalObs.url && finalObs.url !== "about:blank"),
-      };
-    const evidence: string[] = [];
-    if (finalObs) {
-      evidence.push(`Final URL: ${finalObs.url}`);
-      evidence.push(`Final Title: ${finalObs.title}`);
-    }
-    evidence.push(
-      `Research funnel: ${finalStats.discovered} discovered, ${finalStats.inspected} inspected, ${finalStats.verified} verified, ${finalStats.unavailable} unavailable, ${finalStats.skipped} skipped, ${finalStats.pages_visited} page(s) visited.`
-    );
-
-    if (researchMode === "single_item" || researchMode === "multi_item") {
-      checks.non_search_source_verified = nonSearchVisited.length > 0;
-      if (!checks.non_search_source_verified) {
-        evidence.push("Only search results pages were visited — no direct product/official page was verified.");
-      }
-      checks.records_extracted = deduped.length > 0;
-      checks.required_fields_verified =
-        deduped.length > 0 && verifiedCount > 0 && unverifiedCount === 0 && partialCount === 0;
-      if (partialCount > 0 || unverifiedCount > 0) {
-        evidence.push(
-          `Field verification incomplete: ${verifiedCount} verified, ${partialCount} partial, ${unverifiedCount} unverified, ${unavailableCount} unavailable.`
-        );
-      } else if (verifiedCount > 0) {
-        evidence.push(`All ${verifiedCount} saved record(s) passed field-level verification.`);
-      }
-      if (limitations.length > 0) {
-        if (verifiedCount === 0) {
-          checks.no_access_block = false;
-        }
-        evidence.push(`Access limitations encountered: ${limitations.join(" | ")}`);
-      }
-    } else if (deduped.length > 0) {
-      checks.records_extracted = true;
-      evidence.push(`Extracted ${deduped.length} unique record(s) from live DOM.`);
-    }
-
-    if (rejectedAnyAction) {
-      checks.rejected_action_blocked = true;
-      evidence.push("One or more consequential actions were rejected by human review and blocked.");
-    }
-    checks.completed_within_budget = recordedSteps.length > 0 && consecutiveErrors < 3;
-    timings.verification_ms = Math.max(0, Date.now() - verStart);
-
-    const passed = Object.values(checks).every(Boolean) && !rejectedAnyAction;
-    const finalStatus: TaskStatus = rejectedAnyAction
-      ? "partial"
-      : passed
-        ? "completed"
-        : deduped.length > 0 || limitations.length > 0 || nonSearchVisited.length > 0
-          ? "partial"
-          : "failed";
-
-    const finalSummary =
-      finishedSummary ||
-      `Task finished (${finalStatus}) after ${stepCounter} step(s). Final URL: ${finalObs?.url ?? "unknown"}. Extracted ${deduped.length} unique record(s) (${verifiedCount} verified, ${partialCount} partial, ${unverifiedCount} unverified, ${unavailableCount} unavailable).`;
-
-    activePlan = activePlan.map((p) => ({
-      ...p,
-      status: finalStatus === "failed" && p.status !== "completed" ? "failed" : "completed",
-    }));
-
-    await finalize(finalStatus, finalSummary, {
-      passed,
-      checks,
-      details: {
-        final_url: finalObs?.url ?? null,
-        final_title: finalObs?.title ?? null,
-        extracted_count: deduped.length,
-        verified_count: verifiedCount,
-        partial_count: partialCount,
-        unverified_count: unverifiedCount,
-        unavailable_count: unavailableCount,
-        pages_visited: visitedUrls.size,
-        non_search_pages_visited: nonSearchVisited.length,
-        access_method: activeAccessMethod,
-        access_attempts_count: accessAttempts.length,
-        unsupported_sites: unsupportedSites,
+      const finalVerification = evaluateGoalCompletion({
+        taskId,
+        instruction,
+        additionalInstructions: getLatestAdditionalInstructions(),
+        researchMode,
+        reportRequested,
+        requestedFields,
+        hadRealBrowserSession,
+        finalObservation: finalObs,
+        visitedUrls,
+        recordedSteps,
+        extractedRecords: deduped,
+        reports: finalReports,
+        taskDownloads: finalDownloads,
+        browserDownloads: finalBrowserDownloads,
+        interventionHistory,
+        unresolvedObstacle: lastUnresolvedObstacleState.current,
+        rejectedAnyAction,
+        finishedSummary,
+        finishedVerificationNotes,
+        consecutiveErrors,
+        maxStepsReached: !finishedSummary && recordedSteps.length >= dynamicMaxSteps,
+        timedOut: timedOutRun,
+        userStoppedAction,
+        userStopNote,
         limitations,
-        verification_notes: finishedVerificationNotes,
-      },
-      summary: finalSummary,
-      evidence,
-    });
+        domMutationEvidence,
+        accessMethod: activeAccessMethod,
+        accessAttemptsCount: accessAttempts.length,
+        unsupportedSites,
+      });
+
+      const finalStatus: TaskStatus = finalVerification.final_decision || "partial";
+      const finalSummary = finalVerification.summary || finishedSummary || `Task finished (${finalStatus}).`;
+
+      timings.verification_ms = Math.max(0, Date.now() - verStart);
+
+      activePlan = activePlan.map((p) => {
+        if (p.status === "completed") return p;
+        if (finalStatus === "failed") return { ...p, status: "failed" };
+        if (finalStatus === "blocked" || finalStatus === "partial") {
+          return { ...p, status: p.status === "in_progress" ? "failed" : "skipped" };
+        }
+        return { ...p, status: "completed" };
+      });
+
+      await finalize(
+        finalStatus,
+        finalSummary,
+        finalVerification,
+        finalStatus === "blocked" || finalStatus === "failed"
+          ? lastUnresolvedObstacleState.current?.kind || (timedOutRun ? "task_timeout" : "verification_failed")
+          : null,
+        finalStatus === "blocked" || finalStatus === "failed"
+          ? finalVerification.incomplete_requirements?.[0] || finalSummary
+          : null
+      );
   } catch (err) {
     if (control.cancelled) {
       await finalize("cancelled", "Task cancelled or browser session terminated by operator.", {

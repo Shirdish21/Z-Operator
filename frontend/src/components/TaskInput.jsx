@@ -1,6 +1,7 @@
 import React, { useState } from "react";
-import { Play, Globe, Sparkles } from "lucide-react";
+import { Play, Globe, Sparkles, Mic } from "lucide-react";
 import GlowCard from "./GlowCard.jsx";
+import VoiceInputPanel from "./VoiceInputPanel.jsx";
 
 const PRESETS = [
   {
@@ -23,6 +24,7 @@ const PRESETS = [
 export default function TaskInput({ onRun, disabled = false }) {
   const [instruction, setInstruction] = useState("");
   const [targetUrl, setTargetUrl] = useState("");
+  const [voiceOpen, setVoiceOpen] = useState(false);
 
   const handleSubmit = (e) => {
     e.preventDefault();
@@ -77,20 +79,47 @@ export default function TaskInput({ onRun, disabled = false }) {
           className="w-full resize-none rounded-xl border border-[#525252]/60 bg-[#000000]/60 px-3.5 py-2.5 text-sm text-white placeholder-[#A3A3A3]/50 outline-none transition focus:border-[#3B82F6]"
         />
 
-        <div className="flex items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <p className="text-[11px] text-[#A3A3A3]">
             Executes in a real headless Chromium session with automatic approval gating on consequential writes.
           </p>
-          <button
-            type="submit"
-            disabled={disabled || !instruction.trim()}
-            className="btn-primary shrink-0 px-5 py-2.5 text-sm font-semibold"
-          >
-            <Play className="h-4 w-4" />
-            Launch Agent
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={() => setVoiceOpen(true)}
+              className="btn-secondary shrink-0 px-3.5 py-2.5 text-xs font-semibold disabled:opacity-50"
+              title="Speak your task in Tamil, English, or Tanglish"
+            >
+              <Mic className="h-4 w-4 text-[#3B82F6]" />
+              Voice Input
+            </button>
+            <button
+              type="submit"
+              disabled={disabled || !instruction.trim()}
+              className="btn-primary shrink-0 px-5 py-2.5 text-sm font-semibold"
+            >
+              <Play className="h-4 w-4" />
+              Launch Agent
+            </button>
+          </div>
         </div>
       </form>
+
+      <VoiceInputPanel
+        open={voiceOpen}
+        onClose={() => setVoiceOpen(false)}
+        disabled={disabled}
+        onApplyToForm={(prompt, url) => {
+          setInstruction(prompt);
+          if (url) setTargetUrl(url);
+        }}
+        onConfirmLaunch={(prompt, url) => {
+          setInstruction(prompt);
+          if (url) setTargetUrl(url);
+          onRun(prompt, url || null);
+        }}
+      />
     </GlowCard>
   );
 }

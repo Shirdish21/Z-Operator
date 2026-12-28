@@ -32,9 +32,11 @@ const STATUS_OPTIONS = [
   "running",
   "waiting_for_approval",
   "awaiting_decision",
+  "needs_user_action",
   "paused",
   "completed",
   "partial",
+  "blocked",
   "failed",
   "cancelled",
 ];
@@ -207,6 +209,8 @@ export default function MyTasksView({ onOpenTask, onRerunTask, onTaskDeleted }) 
                     "running",
                     "waiting_for_approval",
                     "awaiting_decision",
+                    "needs_user_action",
+                    "paused",
                     "resuming",
                   ].includes(t.status);
                   return (

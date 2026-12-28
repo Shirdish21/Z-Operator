@@ -2,7 +2,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { PROJECT_ROOT } from "./chromiumRuntime.ts";
+import { PROJECT_ROOT } from "./paths.ts";
+import { enforceTaskCompletionTransition } from "./completionVerifier.ts";
 import {
   clampTaskTimeoutMs,
   getEnvTaskTimeoutMs,
@@ -21,19 +22,24 @@ import {
   type DownloadFileCategory,
   type EmailVerificationRecord,
   type IntegrationConfig,
+  type InterventionEvent,
   type PasswordResetRecord,
+  type PendingIntervention,
   type PlanItem,
   type ReportFileRecord,
   type ResearchCandidate,
   type ResearchMode,
   type ResearchStats,
+  type ScreenshotCloudStatus,
   type SessionTokenRecord,
   type StepRecord,
   type StepStatus,
   type TaskRecord,
+  type TaskScreenshotMeta,
   type TaskStatus,
   type UserRecord,
   type UserSettings,
+  type VerificationRecord,
 } from "./types.ts";
 
 export const DATA_DIR = path.resolve(PROJECT_ROOT, "data");
@@ -152,6 +158,8 @@ db.exec(`
     research_stats_json TEXT,
     research_candidates_json TEXT,
     pending_decision_json TEXT,
+    pending_intervention_json TEXT,
+    intervention_history_json TEXT,
     verification_json TEXT
   );
 
@@ -254,14 +262,58 @@ db.exec(`
     completed_at TEXT
   );
 
+  CREATE TABLE IF NOT EXISTS voice_vocabulary (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    term TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT 'custom',
+    hints TEXT,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS voice_recordings (
+    id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    task_id TEXT,
+    stored_name TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    duration_ms INTEGER,
+    pass1_transcript TEXT,
+    corrected_transcript TEXT,
+    detected_language TEXT,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS task_screenshots (
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    filename TEXT NOT NULL,
+    step_index INTEGER,
+    mime_type TEXT NOT NULL DEFAULT 'image/png',
+    data BLOB NOT NULL,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    sha256 TEXT,
+    cloud_status TEXT NOT NULL DEFAULT 'pending',
+    cloud_provider TEXT,
+    cloud_screenshot_id TEXT,
+    cloud_chunk_count INTEGER,
+    cloud_uploaded_at TEXT,
+    cloud_error TEXT,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (task_id, filename)
+  );
+
   CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(owner_id, created_at DESC);
   CREATE INDEX IF NOT EXISTS idx_task_steps_task ON task_steps(task_id, step_index);
+  CREATE INDEX IF NOT EXISTS idx_task_screenshots_task ON task_screenshots(task_id);
   CREATE INDEX IF NOT EXISTS idx_approvals_owner ON approvals(owner_id, created_at DESC);
   CREATE INDEX IF NOT EXISTS idx_approvals_task ON approvals(task_id);
   CREATE INDEX IF NOT EXISTS idx_reports_owner ON reports(owner_id, created_at DESC);
   CREATE INDEX IF NOT EXISTS idx_reports_task ON reports(task_id);
   CREATE INDEX IF NOT EXISTS idx_downloads_owner ON downloads(owner_id, created_at DESC);
   CREATE INDEX IF NOT EXISTS idx_downloads_task ON downloads(task_id);
+  CREATE INDEX IF NOT EXISTS idx_voice_vocab_owner ON voice_vocabulary(owner_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_voice_rec_owner ON voice_recordings(owner_id, created_at DESC);
   CREATE INDEX IF NOT EXISTS idx_integrations_owner ON integrations(owner_id);
   CREATE INDEX IF NOT EXISTS idx_sessions_user ON session_tokens(user_id);
   CREATE INDEX IF NOT EXISTS idx_password_resets_user ON password_resets(user_id);
@@ -279,6 +331,38 @@ if (!existingTaskCols.includes("short_title")) {
 }
 if (!existingTaskCols.includes("additional_instructions_json")) {
   db.exec("ALTER TABLE tasks ADD COLUMN additional_instructions_json TEXT");
+}
+if (!existingTaskCols.includes("pending_intervention_json")) {
+  db.exec("ALTER TABLE tasks ADD COLUMN pending_intervention_json TEXT");
+}
+if (!existingTaskCols.includes("intervention_history_json")) {
+  db.exec("ALTER TABLE tasks ADD COLUMN intervention_history_json TEXT");
+}
+
+const existingUserCols = (
+  db.prepare("PRAGMA table_info(users)").all() as Array<{ name: string }>
+).map((c) => c.name);
+if (!existingUserCols.includes("firebase_uid")) {
+  db.exec("ALTER TABLE users ADD COLUMN firebase_uid TEXT");
+}
+
+const existingShotCols = (
+  db.prepare("PRAGMA table_info(task_screenshots)").all() as Array<{ name: string }>
+).map((c) => c.name);
+const shotColumnMigrations: Array<[string, string]> = [
+  ["step_index", "INTEGER"],
+  ["sha256", "TEXT"],
+  ["cloud_status", "TEXT NOT NULL DEFAULT 'pending'"],
+  ["cloud_provider", "TEXT"],
+  ["cloud_screenshot_id", "TEXT"],
+  ["cloud_chunk_count", "INTEGER"],
+  ["cloud_uploaded_at", "TEXT"],
+  ["cloud_error", "TEXT"],
+];
+for (const [col, def] of shotColumnMigrations) {
+  if (!existingShotCols.includes(col)) {
+    db.exec(`ALTER TABLE task_screenshots ADD COLUMN ${col} ${def}`);
+  }
 }
 
 export function deriveShortTaskTitle(instruction: string): string {
@@ -356,16 +440,97 @@ if (!crmCountRow || crmCountRow.count === 0) {
   );
 }
 
-// Crash / restart recovery: Active tasks from a killed process must be normalized
-db.exec(`
-  UPDATE tasks
-  SET status = 'paused',
-      session_id = NULL,
-      pending_decision_json = NULL,
-      error_stage = 'session_lost_on_restart',
-      error_message = 'Backend restarted while this task was active. Recorded history is preserved in SQLite, but the live browser session was lost and must be rerun to continue.'
-  WHERE status IN ('running', 'planning', 'resuming', 'waiting_for_approval', 'awaiting_decision');
-`);
+// Crash / restart recovery: Active tasks from a killed process must never remain stuck in running state or be marked completed
+{
+  const activeRows = db
+    .prepare(
+      `SELECT id, current_url, extracted_records_json, report_ids_json, pending_intervention_json, intervention_history_json
+       FROM tasks
+       WHERE status IN ('running', 'planning', 'resuming', 'waiting_for_approval', 'awaiting_decision', 'needs_user_action')`
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  const recoverStmt = db.prepare(`
+    UPDATE tasks
+    SET status = 'needs_user_action',
+        session_id = NULL,
+        manual_takeover = 0,
+        pending_decision_json = NULL,
+        pending_intervention_json = ?,
+        intervention_history_json = ?,
+        error_stage = 'session_lost_on_restart',
+        error_message = 'Backend restarted while this task was awaiting execution or user action. Recorded history is preserved, and the live browser session was closed.'
+    WHERE id = ?
+  `);
+
+  for (const r of activeRows) {
+    let extractedCount = 0;
+    let reportCount = 0;
+    try {
+      extractedCount = JSON.parse(String(r.extracted_records_json || "[]")).length;
+    } catch {
+      extractedCount = 0;
+    }
+    try {
+      reportCount = JSON.parse(String(r.report_ids_json || "[]")).length;
+    } catch {
+      reportCount = 0;
+    }
+    const hasPartial = extractedCount > 0 || reportCount > 0;
+    const completedSummary: string[] = [];
+    if (extractedCount > 0) completedSummary.push(`Preserved ${extractedCount} extracted record(s).`);
+    if (reportCount > 0) completedSummary.push(`Preserved ${reportCount} stored report(s).`);
+
+    let existingHistory: InterventionEvent[] = [];
+    try {
+      const parsedHist = JSON.parse(String(r.intervention_history_json || "[]"));
+      if (Array.isArray(parsedHist)) existingHistory = parsedHist;
+    } catch {
+      existingHistory = [];
+    }
+
+    const recoveryId = crypto.randomUUID();
+    const nowIso = utcNowIso();
+    const pendingIntervention: PendingIntervention = {
+      id: recoveryId,
+      obstacle_kind: "navigation_interrupted",
+      title: "Backend restarted while task was in progress",
+      explanation:
+        "The server restarted, which closed the temporary live browser session. Preserved task history and data remain intact — choose Rerun Task, Finish Partial Results, or Stop cleanly.",
+      unfinished_action: "Resume live browser execution after server restart",
+      completed_summary: completedSummary,
+      remaining_summary: ["Re-open live session or finalize with preserved results."],
+      target_url: r.current_url ? String(r.current_url) : null,
+      screenshot_path: null,
+      available_actions: hasPartial
+        ? ["retry", "finish_partial", "stop_task"]
+        : ["retry", "stop_task"],
+      recommended_action: hasPartial ? "finish_partial" : "retry",
+      can_finish_partial: hasPartial,
+      created_at: nowIso,
+    };
+
+    if (!r.pending_intervention_json) {
+      existingHistory.push({
+        id: recoveryId,
+        obstacle_kind: pendingIntervention.obstacle_kind,
+        title: pendingIntervention.title,
+        explanation: pendingIntervention.explanation,
+        unfinished_action: pendingIntervention.unfinished_action,
+        decision: null,
+        resolved: false,
+        created_at: nowIso,
+        resolved_at: null,
+      });
+    }
+
+    recoverStmt.run(
+      JSON.stringify(pendingIntervention),
+      JSON.stringify(existingHistory.slice(-50)),
+      String(r.id)
+    );
+  }
+}
 
 // Clean expired session tokens on startup
 db.prepare("DELETE FROM session_tokens WHERE expires_at <= ?").run(utcNowIso());
@@ -542,7 +707,7 @@ function createOrMigrateTask(t: Partial<TaskRecord>): void {
       approval_wait_ms, model_name, extracted_records_json, report_json,
       report_ids_json, error_stage, error_message, logs_json, research_mode,
       requested_fields_json, research_stats_json, research_candidates_json,
-      pending_decision_json, verification_json
+      pending_decision_json, pending_intervention_json, intervention_history_json, verification_json
     ) VALUES (
       ?, ?, ?, ?, ?, ?, ?, ?, ?,
       ?, ?, ?, ?, ?,
@@ -550,7 +715,7 @@ function createOrMigrateTask(t: Partial<TaskRecord>): void {
       ?, ?, ?, ?,
       ?, ?, ?, ?, ?,
       ?, ?, ?,
-      ?, ?
+      ?, ?, ?, ?
     )
   `);
   ins.run(
@@ -561,7 +726,7 @@ function createOrMigrateTask(t: Partial<TaskRecord>): void {
     JSON.stringify(parseAdditionalInstructions(t.additional_instructions)),
     t.target_url ?? null,
     t.objective ?? null,
-    t.status || "completed",
+    t.status || "partial",
     JSON.stringify(t.plan || []),
     t.current_step_index ?? 0,
     t.current_url ?? null,
@@ -586,6 +751,8 @@ function createOrMigrateTask(t: Partial<TaskRecord>): void {
     t.research_stats ? JSON.stringify(t.research_stats) : null,
     t.research_candidates ? JSON.stringify(t.research_candidates) : null,
     t.pending_decision ? JSON.stringify(t.pending_decision) : null,
+    t.pending_intervention ? JSON.stringify(t.pending_intervention) : null,
+    t.intervention_history ? JSON.stringify(t.intervention_history) : null,
     t.verification ? JSON.stringify(t.verification) : null
   );
 }
@@ -611,6 +778,7 @@ export function getUserById(id: string): UserRecord | null {
     password_hash: String(row.password_hash),
     password_salt: String(row.password_salt),
     email_verified: Boolean(row.email_verified),
+    firebase_uid: row.firebase_uid ? String(row.firebase_uid) : null,
     created_at: String(row.created_at),
     updated_at: row.updated_at ? String(row.updated_at) : undefined,
   };
@@ -627,22 +795,34 @@ export function getUserByEmail(email: string): UserRecord | null {
     password_hash: String(row.password_hash),
     password_salt: String(row.password_salt),
     email_verified: Boolean(row.email_verified),
+    firebase_uid: row.firebase_uid ? String(row.firebase_uid) : null,
     created_at: String(row.created_at),
     updated_at: row.updated_at ? String(row.updated_at) : undefined,
   };
 }
 
+export function setUserFirebaseUid(userId: string, firebaseUid: string): void {
+  if (!userId || !firebaseUid) return;
+  const now = utcNowIso();
+  db.prepare("UPDATE users SET firebase_uid = ?, updated_at = ? WHERE id = ?").run(
+    firebaseUid.trim().slice(0, 128),
+    now,
+    userId
+  );
+}
+
 export function saveUser(user: UserRecord): UserRecord {
   const now = utcNowIso();
   const stmt = db.prepare(`
-    INSERT INTO users (id, email, display_name, password_hash, password_salt, email_verified, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO users (id, email, display_name, password_hash, password_salt, email_verified, firebase_uid, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       email = excluded.email,
       display_name = excluded.display_name,
       password_hash = excluded.password_hash,
       password_salt = excluded.password_salt,
       email_verified = excluded.email_verified,
+      firebase_uid = coalesce(excluded.firebase_uid, users.firebase_uid),
       updated_at = excluded.updated_at
   `);
   stmt.run(
@@ -652,6 +832,7 @@ export function saveUser(user: UserRecord): UserRecord {
     user.password_hash,
     user.password_salt,
     user.email_verified ? 1 : 0,
+    user.firebase_uid ?? null,
     user.created_at || now,
     now
   );
@@ -953,7 +1134,15 @@ function deserializeTask(row: Record<string, unknown>): TaskRecord {
       ? (JSON.parse(String(row.research_candidates_json)) as ResearchCandidate[])
       : undefined,
     pending_decision: row.pending_decision_json ? JSON.parse(String(row.pending_decision_json)) : null,
-    verification: row.verification_json ? JSON.parse(String(row.verification_json)) : null,
+    pending_intervention: row.pending_intervention_json
+      ? (JSON.parse(String(row.pending_intervention_json)) as PendingIntervention)
+      : null,
+    intervention_history: row.intervention_history_json
+      ? (JSON.parse(String(row.intervention_history_json)) as InterventionEvent[])
+      : [],
+    verification: row.verification_json
+      ? (JSON.parse(String(row.verification_json)) as VerificationRecord)
+      : null,
   };
 }
 
@@ -1000,6 +1189,8 @@ export function createTask(params: {
     error_message: null,
     logs: [],
     pending_decision: null,
+    pending_intervention: null,
+    intervention_history: [],
     verification: null,
   };
 
@@ -1045,6 +1236,9 @@ export function updateTask(
         : existing.additional_instructions || [],
   };
 
+  // Mandatory backend completion verification gate (rejects unverified transitions to COMPLETED)
+  enforceTaskCompletionTransition(existing, updated);
+
   const stmt = db.prepare(`
     UPDATE tasks SET
       short_title = ?,
@@ -1076,6 +1270,8 @@ export function updateTask(
       research_stats_json = ?,
       research_candidates_json = ?,
       pending_decision_json = ?,
+      pending_intervention_json = ?,
+      intervention_history_json = ?,
       verification_json = ?
     WHERE id = ?
   `);
@@ -1110,6 +1306,8 @@ export function updateTask(
     updated.research_stats ? JSON.stringify(updated.research_stats) : null,
     updated.research_candidates ? JSON.stringify(updated.research_candidates) : null,
     updated.pending_decision ? JSON.stringify(updated.pending_decision) : null,
+    updated.pending_intervention ? JSON.stringify(updated.pending_intervention) : null,
+    updated.intervention_history ? JSON.stringify(updated.intervention_history) : null,
     updated.verification ? JSON.stringify(updated.verification) : null,
     taskId
   );
@@ -1276,6 +1474,28 @@ export function upsertStep(
     data.observation_summary ?? null
   );
 
+  const row = db
+    .prepare("SELECT * FROM task_steps WHERE task_id = ? AND step_index = ?")
+    .get(taskId, stepIndex) as Record<string, unknown> | undefined;
+
+  if (row) {
+    return {
+      step_index: Number(row.step_index),
+      action_type: row.action_type as ActionType,
+      tool_name: row.tool_name ? String(row.tool_name) : undefined,
+      description: String(row.description),
+      reason: row.reason ? String(row.reason) : null,
+      status: row.status as StepStatus,
+      url: row.url ? String(row.url) : null,
+      screenshot_path: row.screenshot_path ? String(row.screenshot_path) : null,
+      timestamp: String(row.timestamp),
+      duration_ms:
+        row.duration_ms !== null && row.duration_ms !== undefined ? Number(row.duration_ms) : null,
+      error: row.error ? String(row.error) : null,
+      observation_summary: row.observation_summary ? String(row.observation_summary) : null,
+    };
+  }
+
   return {
     step_index: stepIndex,
     action_type: data.action_type,
@@ -1311,6 +1531,422 @@ export function listSteps(taskId: string): StepRecord[] {
     observation_summary: r.observation_summary ? String(r.observation_summary) : null,
   }));
 }
+
+// ---- Task Screenshots Cache + Cloud Sync Metadata ----
+const SCREENSHOT_FILENAME_RE = /^[a-zA-Z0-9._-]+\.(png|jpg|jpeg|webp)$/i;
+
+export function isValidScreenshotFilename(filename: string): boolean {
+  const safeName = path.basename(filename);
+  return Boolean(safeName && safeName === filename && SCREENSHOT_FILENAME_RE.test(safeName));
+}
+
+function inferMimeFromFilename(filename: string): string {
+  const lower = filename.toLowerCase();
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+  if (lower.endsWith(".webp")) return "image/webp";
+  return "image/png";
+}
+
+function parseStepIndexFromFilename(filename: string): number | null {
+  const m = filename.match(/^(\d+)-/);
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isInteger(n) && n >= 0 && n <= 500 ? n : null;
+}
+
+export function computeBufferSha256(data: Buffer): string {
+  return crypto.createHash("sha256").update(data).digest("hex");
+}
+
+export function saveTaskScreenshot(
+  taskId: string,
+  filename: string,
+  data: Buffer,
+  mimeType?: string,
+  options?: {
+    stepIndex?: number | null;
+    sha256?: string | null;
+    cloudStatus?: ScreenshotCloudStatus;
+    cloudProvider?: string | null;
+    cloudScreenshotId?: string | null;
+    cloudChunkCount?: number | null;
+    cloudUploadedAt?: string | null;
+    cloudError?: string | null;
+    createdAt?: string;
+  }
+): void {
+  if (!taskId || !filename || !data || data.length === 0) return;
+  if (!isValidScreenshotFilename(filename)) return;
+  const resolvedMime = mimeType || inferMimeFromFilename(filename);
+  const sha256 = options?.sha256 || computeBufferSha256(data);
+  const stepIndex =
+    typeof options?.stepIndex === "number"
+      ? options.stepIndex
+      : parseStepIndexFromFilename(filename);
+  const cloudStatus: ScreenshotCloudStatus = options?.cloudStatus || "pending";
+  const createdAt = options?.createdAt || utcNowIso();
+
+  try {
+    db.prepare(`
+      INSERT INTO task_screenshots (
+        task_id, filename, step_index, mime_type, data, size_bytes, sha256,
+        cloud_status, cloud_provider, cloud_screenshot_id, cloud_chunk_count,
+        cloud_uploaded_at, cloud_error, created_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(task_id, filename) DO UPDATE SET
+        step_index = coalesce(excluded.step_index, task_screenshots.step_index),
+        mime_type = excluded.mime_type,
+        data = excluded.data,
+        size_bytes = excluded.size_bytes,
+        sha256 = excluded.sha256,
+        cloud_status = CASE
+          WHEN task_screenshots.sha256 = excluded.sha256 AND task_screenshots.cloud_status = 'synced' THEN 'synced'
+          ELSE excluded.cloud_status
+        END,
+        cloud_provider = coalesce(excluded.cloud_provider, task_screenshots.cloud_provider),
+        cloud_screenshot_id = coalesce(excluded.cloud_screenshot_id, task_screenshots.cloud_screenshot_id),
+        cloud_chunk_count = coalesce(excluded.cloud_chunk_count, task_screenshots.cloud_chunk_count),
+        cloud_uploaded_at = coalesce(excluded.cloud_uploaded_at, task_screenshots.cloud_uploaded_at),
+        cloud_error = excluded.cloud_error
+    `).run(
+      taskId,
+      filename,
+      stepIndex,
+      resolvedMime,
+      data,
+      data.length,
+      sha256,
+      cloudStatus,
+      options?.cloudProvider ?? null,
+      options?.cloudScreenshotId ?? null,
+      options?.cloudChunkCount ?? null,
+      options?.cloudUploadedAt ?? null,
+      options?.cloudError ?? null,
+      createdAt
+    );
+  } catch (err) {
+    console.warn(
+      `[store] Failed to persist screenshot ${taskId}/${filename} in SQLite:`,
+      err instanceof Error ? err.message : err
+    );
+  }
+}
+
+export function updateTaskScreenshotCloudState(
+  taskId: string,
+  filename: string,
+  patch: {
+    cloudStatus: ScreenshotCloudStatus;
+    cloudProvider?: string | null;
+    cloudScreenshotId?: string | null;
+    cloudChunkCount?: number | null;
+    cloudUploadedAt?: string | null;
+    cloudError?: string | null;
+    sha256?: string | null;
+  }
+): void {
+  if (!taskId || !isValidScreenshotFilename(filename)) return;
+  db.prepare(`
+    UPDATE task_screenshots
+    SET cloud_status = ?,
+        cloud_provider = coalesce(?, cloud_provider),
+        cloud_screenshot_id = coalesce(?, cloud_screenshot_id),
+        cloud_chunk_count = coalesce(?, cloud_chunk_count),
+        cloud_uploaded_at = coalesce(?, cloud_uploaded_at),
+        cloud_error = ?,
+        sha256 = coalesce(?, sha256)
+    WHERE task_id = ? AND filename = ?
+  `).run(
+    patch.cloudStatus,
+    patch.cloudProvider ?? null,
+    patch.cloudScreenshotId ?? null,
+    patch.cloudChunkCount ?? null,
+    patch.cloudUploadedAt ?? null,
+    patch.cloudError ?? null,
+    patch.sha256 ?? null,
+    taskId,
+    filename
+  );
+}
+
+export function getTaskScreenshot(
+  taskId: string,
+  filename: string
+): {
+  data: Buffer;
+  mime_type: string;
+  size_bytes: number;
+  sha256: string;
+  step_index: number | null;
+  cloud_status: ScreenshotCloudStatus;
+  cloud_screenshot_id: string | null;
+  cloud_chunk_count: number | null;
+  cloud_uploaded_at: string | null;
+  cloud_error: string | null;
+  created_at: string;
+} | null {
+  if (!isValidScreenshotFilename(filename)) {
+    return null;
+  }
+  const row = db
+    .prepare(
+      `SELECT data, mime_type, size_bytes, sha256, step_index, cloud_status,
+              cloud_screenshot_id, cloud_chunk_count, cloud_uploaded_at, cloud_error, created_at
+       FROM task_screenshots WHERE task_id = ? AND filename = ?`
+    )
+    .get(taskId, filename) as Record<string, unknown> | undefined;
+  if (!row || !row.data) return null;
+  const buf = Buffer.isBuffer(row.data)
+    ? row.data
+    : Buffer.from(row.data as Uint8Array);
+  if (buf.length === 0) return null;
+  const sha = row.sha256 ? String(row.sha256) : computeBufferSha256(buf);
+  return {
+    data: buf,
+    mime_type: row.mime_type ? String(row.mime_type) : inferMimeFromFilename(filename),
+    size_bytes: Number(row.size_bytes || buf.length),
+    sha256: sha,
+    step_index:
+      row.step_index !== null && row.step_index !== undefined ? Number(row.step_index) : null,
+    cloud_status: (row.cloud_status ? String(row.cloud_status) : "pending") as ScreenshotCloudStatus,
+    cloud_screenshot_id: row.cloud_screenshot_id ? String(row.cloud_screenshot_id) : null,
+    cloud_chunk_count:
+      row.cloud_chunk_count !== null && row.cloud_chunk_count !== undefined
+        ? Number(row.cloud_chunk_count)
+        : null,
+    cloud_uploaded_at: row.cloud_uploaded_at ? String(row.cloud_uploaded_at) : null,
+    cloud_error: row.cloud_error ? String(row.cloud_error) : null,
+    created_at: String(row.created_at),
+  };
+}
+
+export function listTaskScreenshotsForTask(taskId: string): TaskScreenshotMeta[] {
+  const rows = db
+    .prepare(
+      `SELECT task_id, filename, step_index, mime_type, size_bytes, sha256,
+              cloud_status, cloud_provider, cloud_screenshot_id, cloud_chunk_count,
+              cloud_uploaded_at, cloud_error, created_at
+       FROM task_screenshots WHERE task_id = ? ORDER BY COALESCE(step_index, 999999) ASC, created_at ASC`
+    )
+    .all(taskId) as Array<Record<string, unknown>>;
+
+  return rows.map((r) => ({
+    task_id: String(r.task_id),
+    filename: String(r.filename),
+    step_index:
+      r.step_index !== null && r.step_index !== undefined ? Number(r.step_index) : null,
+    mime_type: r.mime_type ? String(r.mime_type) : inferMimeFromFilename(String(r.filename)),
+    size_bytes: Number(r.size_bytes || 0),
+    sha256: r.sha256 ? String(r.sha256) : null,
+    cloud_status: (r.cloud_status ? String(r.cloud_status) : "pending") as ScreenshotCloudStatus,
+    cloud_provider: r.cloud_provider ? String(r.cloud_provider) : null,
+    cloud_screenshot_id: r.cloud_screenshot_id ? String(r.cloud_screenshot_id) : null,
+    cloud_chunk_count:
+      r.cloud_chunk_count !== null && r.cloud_chunk_count !== undefined
+        ? Number(r.cloud_chunk_count)
+        : null,
+    cloud_uploaded_at: r.cloud_uploaded_at ? String(r.cloud_uploaded_at) : null,
+    cloud_error: r.cloud_error ? String(r.cloud_error) : null,
+    created_at: String(r.created_at),
+    has_local_cache: true,
+  }));
+}
+
+export function listOwnerScreenshotsForMigration(
+  ownerId: string,
+  includeSynced = false
+): Array<{
+  task_id: string;
+  filename: string;
+  step_index: number | null;
+  mime_type: string;
+  data: Buffer;
+  size_bytes: number;
+  sha256: string;
+  cloud_status: ScreenshotCloudStatus;
+  created_at: string;
+}> {
+  const sql = includeSynced
+    ? `SELECT ts.task_id, ts.filename, ts.step_index, ts.mime_type, ts.data, ts.size_bytes, ts.sha256, ts.cloud_status, ts.created_at
+       FROM task_screenshots ts
+       JOIN tasks t ON t.id = ts.task_id
+       WHERE t.owner_id = ?
+       ORDER BY ts.created_at ASC`
+    : `SELECT ts.task_id, ts.filename, ts.step_index, ts.mime_type, ts.data, ts.size_bytes, ts.sha256, ts.cloud_status, ts.created_at
+       FROM task_screenshots ts
+       JOIN tasks t ON t.id = ts.task_id
+       WHERE t.owner_id = ? AND ts.cloud_status != 'synced'
+       ORDER BY ts.created_at ASC`;
+
+  const rows = db.prepare(sql).all(ownerId) as Array<Record<string, unknown>>;
+  const results: Array<{
+    task_id: string;
+    filename: string;
+    step_index: number | null;
+    mime_type: string;
+    data: Buffer;
+    size_bytes: number;
+    sha256: string;
+    cloud_status: ScreenshotCloudStatus;
+    created_at: string;
+  }> = [];
+
+  for (const r of rows) {
+    if (!r.data) continue;
+    const buf = Buffer.isBuffer(r.data)
+      ? r.data
+      : Buffer.from(r.data as Uint8Array);
+    if (buf.length === 0) continue;
+    const filename = String(r.filename);
+    results.push({
+      task_id: String(r.task_id),
+      filename,
+      step_index:
+        r.step_index !== null && r.step_index !== undefined
+          ? Number(r.step_index)
+          : parseStepIndexFromFilename(filename),
+      mime_type: r.mime_type ? String(r.mime_type) : inferMimeFromFilename(filename),
+      data: buf,
+      size_bytes: Number(r.size_bytes || buf.length),
+      sha256: r.sha256 ? String(r.sha256) : computeBufferSha256(buf),
+      cloud_status: (r.cloud_status ? String(r.cloud_status) : "pending") as ScreenshotCloudStatus,
+      created_at: String(r.created_at),
+    });
+  }
+  return results;
+}
+
+export function getScreenshotSyncSummaryForOwner(ownerId: string): {
+  total: number;
+  synced: number;
+  pending: number;
+  uploading: number;
+  failed: number;
+  quota_exceeded: number;
+  local_only: number;
+  total_bytes: number;
+  recent_errors: Array<{ task_id: string; filename: string; cloud_status: string; cloud_error: string }>;
+} {
+  const rows = db
+    .prepare(
+      `SELECT ts.task_id, ts.filename, ts.size_bytes, ts.cloud_status, ts.cloud_error
+       FROM task_screenshots ts
+       JOIN tasks t ON t.id = ts.task_id
+       WHERE t.owner_id = ?
+       ORDER BY ts.created_at DESC`
+    )
+    .all(ownerId) as Array<Record<string, unknown>>;
+
+  const summary = {
+    total: rows.length,
+    synced: 0,
+    pending: 0,
+    uploading: 0,
+    failed: 0,
+    quota_exceeded: 0,
+    local_only: 0,
+    total_bytes: 0,
+    recent_errors: [] as Array<{
+      task_id: string;
+      filename: string;
+      cloud_status: string;
+      cloud_error: string;
+    }>,
+  };
+
+  for (const r of rows) {
+    summary.total_bytes += Number(r.size_bytes || 0);
+    const status = String(r.cloud_status || "pending");
+    if (status === "synced") summary.synced++;
+    else if (status === "uploading") summary.uploading++;
+    else if (status === "failed") summary.failed++;
+    else if (status === "quota_exceeded") summary.quota_exceeded++;
+    else if (status === "local_only") summary.local_only++;
+    else summary.pending++;
+
+    if (
+      r.cloud_error &&
+      (status === "failed" || status === "quota_exceeded") &&
+      summary.recent_errors.length < 5
+    ) {
+      summary.recent_errors.push({
+        task_id: String(r.task_id),
+        filename: String(r.filename),
+        cloud_status: status,
+        cloud_error: String(r.cloud_error),
+      });
+    }
+  }
+  return summary;
+}
+
+function backfillDiskScreenshotsIntoSqlite(): void {
+  try {
+    if (fs.existsSync(SCREENSHOTS_DIR)) {
+      const validTaskIds = new Set(
+        (db.prepare("SELECT id FROM tasks").all() as Array<{ id: string }>).map((r) => r.id)
+      );
+      const insertStmt = db.prepare(`
+        INSERT OR IGNORE INTO task_screenshots (
+          task_id, filename, step_index, mime_type, data, size_bytes, sha256,
+          cloud_status, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+      `);
+      for (const entry of fs.readdirSync(SCREENSHOTS_DIR, { withFileTypes: true })) {
+        if (!entry.isDirectory() || !validTaskIds.has(entry.name)) continue;
+        const taskDir = path.join(SCREENSHOTS_DIR, entry.name);
+        for (const file of fs.readdirSync(taskDir)) {
+          if (!isValidScreenshotFilename(file)) continue;
+          const fullPath = path.join(taskDir, file);
+          try {
+            const stat = fs.statSync(fullPath);
+            if (!stat.isFile() || stat.size === 0) continue;
+            const buf = fs.readFileSync(fullPath);
+            const sha = computeBufferSha256(buf);
+            insertStmt.run(
+              entry.name,
+              file,
+              parseStepIndexFromFilename(file),
+              inferMimeFromFilename(file),
+              buf,
+              buf.length,
+              sha,
+              stat.mtime.toISOString()
+            );
+          } catch {
+            // Skip unreadable screenshot file
+          }
+        }
+      }
+    }
+
+    // Backfill sha256 on any pre-migration SQLite rows that lack a checksum
+    const missingShaRows = db
+      .prepare("SELECT task_id, filename, data FROM task_screenshots WHERE sha256 IS NULL")
+      .all() as Array<{ task_id: string; filename: string; data: Uint8Array | Buffer }>;
+    const updSha = db.prepare(
+      "UPDATE task_screenshots SET sha256 = ?, step_index = coalesce(step_index, ?) WHERE task_id = ? AND filename = ?"
+    );
+    for (const r of missingShaRows) {
+      const buf = Buffer.isBuffer(r.data) ? r.data : Buffer.from(r.data);
+      updSha.run(
+        computeBufferSha256(buf),
+        parseStepIndexFromFilename(r.filename),
+        r.task_id,
+        r.filename
+      );
+    }
+  } catch (err) {
+    console.warn(
+      "[store] Screenshot backfill skipped:",
+      err instanceof Error ? err.message : err
+    );
+  }
+}
+
+backfillDiskScreenshotsIntoSqlite();
 
 // ---- Approvals ----
 export function createApproval(approval: ApprovalRecord): ApprovalRecord {
@@ -1588,16 +2224,29 @@ export function importTaskIfMissingOrNewer(
     "running",
     "waiting_for_approval",
     "awaiting_decision",
+    "needs_user_action",
     "paused",
     "resuming",
     "completed",
     "partial",
+    "blocked",
     "failed",
     "cancelled",
   ]);
-  const safeStatus: TaskStatus = validStatuses.has(incoming.status as TaskStatus)
+  let safeStatus: TaskStatus = validStatuses.has(incoming.status as TaskStatus)
     ? (incoming.status as TaskStatus)
-    : "completed";
+    : "partial";
+
+  // Never trust an imported "completed" claim without backend-shaped passed verification evidence
+  if (safeStatus === "completed") {
+    const v = incoming.verification;
+    const hasEvidence =
+      Boolean(v?.browser_evidence?.length) || Boolean(v?.evidence?.length);
+    const hasIncomplete = Array.isArray(v?.incomplete_requirements) && v.incomplete_requirements.length > 0;
+    if (!v || v.passed !== true || !hasEvidence || hasIncomplete) {
+      safeStatus = "partial";
+    }
+  }
 
   if (!existing) {
     const shortTitle =
@@ -1612,7 +2261,7 @@ export function importTaskIfMissingOrNewer(
         approval_wait_ms, model_name, extracted_records_json, report_json,
         report_ids_json, error_stage, error_message, logs_json, research_mode,
         requested_fields_json, research_stats_json, research_candidates_json,
-        pending_decision_json, verification_json
+        pending_decision_json, pending_intervention_json, intervention_history_json, verification_json
       ) VALUES (
         ?, ?, ?, ?, ?, ?, ?, ?, ?,
         ?, ?, ?, ?, ?,
@@ -1620,7 +2269,7 @@ export function importTaskIfMissingOrNewer(
         ?, ?, ?, ?,
         ?, ?, ?, ?, ?,
         ?, ?, ?,
-        ?, ?
+        ?, ?, ?, ?
       )
     `);
     stmt.run(
@@ -1632,7 +2281,7 @@ export function importTaskIfMissingOrNewer(
       incoming.target_url ? String(incoming.target_url).slice(0, 2048) : null,
       incoming.objective ? String(incoming.objective).slice(0, 2000) : null,
       // Normalize non-terminal active statuses from cloud on import because no live browser session exists here
-      TERMINAL_TASK_STATUSES.has(safeStatus) ? safeStatus : "paused",
+      TERMINAL_TASK_STATUSES.has(safeStatus) ? safeStatus : "needs_user_action",
       JSON.stringify(Array.isArray(incoming.plan) ? incoming.plan : []),
       Number(incoming.current_step_index ?? 0),
       incoming.current_url ? String(incoming.current_url).slice(0, 2048) : null,
@@ -1657,6 +2306,8 @@ export function importTaskIfMissingOrNewer(
       incoming.research_stats ? JSON.stringify(incoming.research_stats) : null,
       null,
       null,
+      incoming.pending_intervention ? JSON.stringify(incoming.pending_intervention) : null,
+      incoming.intervention_history ? JSON.stringify(incoming.intervention_history) : null,
       incoming.verification ? JSON.stringify(incoming.verification) : null
     );
     return "inserted";
@@ -1711,6 +2362,11 @@ export function importTaskIfMissingOrNewer(
     changed = true;
   }
   if (!TERMINAL_TASK_STATUSES.has(existing.status) && TERMINAL_TASK_STATUSES.has(safeStatus)) {
+    if (safeStatus === "completed" && incoming.verification) {
+      patch.verification = { ...incoming.verification, gate_verified: true, final_decision: "completed" };
+    } else if (incoming.verification && !existing.verification) {
+      patch.verification = incoming.verification;
+    }
     patch.status = safeStatus;
     patch.completed_at = incoming.completed_at || utcNowIso();
     changed = true;
@@ -2069,6 +2725,92 @@ export function deleteDownloadRecordForOwner(id: string, ownerId: string): Downl
   return existing;
 }
 
+export interface VoiceVocabularyRow {
+  id: string;
+  owner_id: string;
+  term: string;
+  category: string;
+  hints: string | null;
+  created_at: string;
+}
+
+export function listVoiceVocabulary(ownerId: string): VoiceVocabularyRow[] {
+  return db
+    .prepare(
+      "SELECT id, owner_id, term, category, hints, created_at FROM voice_vocabulary WHERE owner_id = ? ORDER BY created_at DESC LIMIT 200"
+    )
+    .all(ownerId) as unknown as VoiceVocabularyRow[];
+}
+
+export function addVoiceVocabulary(
+  ownerId: string,
+  term: string,
+  category = "custom",
+  hints: string | null = null
+): VoiceVocabularyRow {
+  const cleanTerm = String(term || "").trim().slice(0, 80);
+  const cleanCat = String(category || "custom").trim().slice(0, 32);
+  const cleanHints = hints ? String(hints).trim().slice(0, 200) : null;
+  const id = crypto.randomUUID();
+  const created_at = utcNowIso();
+  db.prepare(
+    "INSERT INTO voice_vocabulary (id, owner_id, term, category, hints, created_at) VALUES (?, ?, ?, ?, ?, ?)"
+  ).run(id, ownerId, cleanTerm, cleanCat, cleanHints, created_at);
+  return { id, owner_id: ownerId, term: cleanTerm, category: cleanCat, hints: cleanHints, created_at };
+}
+
+export function deleteVoiceVocabularyForOwner(id: string, ownerId: string): boolean {
+  const res = db
+    .prepare("DELETE FROM voice_vocabulary WHERE id = ? AND owner_id = ?")
+    .run(id, ownerId) as { changes?: number };
+  return (res?.changes ?? 0) > 0;
+}
+
+export interface VoiceRecordingRow {
+  id: string;
+  owner_id: string;
+  task_id: string | null;
+  stored_name: string;
+  mime_type: string;
+  size_bytes: number;
+  duration_ms: number | null;
+  pass1_transcript: string | null;
+  corrected_transcript: string | null;
+  detected_language: string | null;
+  created_at: string;
+}
+
+export function saveVoiceRecordingRecord(rec: Omit<VoiceRecordingRow, "created_at">): VoiceRecordingRow {
+  const created_at = utcNowIso();
+  db.prepare(
+    `INSERT INTO voice_recordings
+      (id, owner_id, task_id, stored_name, mime_type, size_bytes, duration_ms, pass1_transcript, corrected_transcript, detected_language, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    rec.id,
+    rec.owner_id,
+    rec.task_id ?? null,
+    rec.stored_name,
+    rec.mime_type,
+    rec.size_bytes,
+    rec.duration_ms ?? null,
+    rec.pass1_transcript ?? null,
+    rec.corrected_transcript ?? null,
+    rec.detected_language ?? null,
+    created_at
+  );
+  return { ...rec, created_at };
+}
+
+export function deleteVoiceRecordingForOwner(id: string, ownerId: string): VoiceRecordingRow | null {
+  const existing = db
+    .prepare("SELECT * FROM voice_recordings WHERE id = ? AND owner_id = ?")
+    .get(id, ownerId) as unknown as VoiceRecordingRow | undefined;
+  if (!existing) return null;
+  db.prepare("DELETE FROM voice_recordings WHERE id = ? AND owner_id = ?").run(id, ownerId);
+  return existing;
+}
+
 // Storage metadata
 export function getStorageMeta() {
   return {
@@ -2081,5 +2823,6 @@ export function getStorageMeta() {
     note: "Google-authenticated accounts automatically sync tasks, execution steps, reports, settings, approvals, and integrations to Cloud Firestore for persistence across container wipes, restarts, and relogins. Email/password accounts use local SQLite storage until linked via Google sign-in.",
   };
 }
+
 
 

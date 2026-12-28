@@ -1,16 +1,37 @@
-import React, { useEffect, useState } from "react";
-import { ChevronLeft, ChevronRight, RotateCcw, History, ShieldCheck } from "lucide-react";
+import React, { useCallback, useEffect, useState } from "react";
+import {
+  ChevronLeft,
+  ChevronRight,
+  RotateCcw,
+  History,
+  ShieldCheck,
+  Cloud,
+  CloudOff,
+  RefreshCw,
+} from "lucide-react";
 import GlowCard from "../components/GlowCard.jsx";
 import StatusBadge from "../components/StatusBadge.jsx";
 import AuthImage from "../components/AuthImage.jsx";
 import { apiFetch } from "../api.js";
 
-export default function HistoryView({ onRerunTask }) {
+export default function HistoryView({ onRerunTask, cloudSyncStatus = "local_only" }) {
   const [tasks, setTasks] = useState([]);
   const [selectedId, setSelectedId] = useState(null);
   const [detail, setDetail] = useState(null);
   const [stepCursor, setStepCursor] = useState(0);
   const [error, setError] = useState("");
+  const [globalShotSummary, setGlobalShotSummary] = useState(null);
+  const [taskShotList, setTaskShotList] = useState([]);
+  const [migrating, setMigrating] = useState(false);
+  const [migrationMsg, setMigrationMsg] = useState("");
+  const [migrationErr, setMigrationErr] = useState("");
+  const [activeShotMeta, setActiveShotMeta] = useState(null);
+
+  const refreshGlobalShotStatus = useCallback(() => {
+    apiFetch("/api/screenshots/status")
+      .then((res) => setGlobalShotSummary(res))
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     apiFetch("/api/tasks")
@@ -22,17 +43,68 @@ export default function HistoryView({ onRerunTask }) {
   }, []);
 
   useEffect(() => {
+    refreshGlobalShotStatus();
+  }, [cloudSyncStatus, refreshGlobalShotStatus]);
+
+  useEffect(() => {
     if (!selectedId) {
       setDetail(null);
+      setTaskShotList([]);
       return;
     }
+    setActiveShotMeta(null);
     apiFetch(`/api/tasks/${encodeURIComponent(selectedId)}`)
       .then((d) => {
         setDetail(d);
         setStepCursor(0);
       })
       .catch((err) => setError(err.message || "Failed to load execution replay."));
-  }, [selectedId]);
+
+    apiFetch(`/api/tasks/${encodeURIComponent(selectedId)}/screenshots`)
+      .then((res) => setTaskShotList(Array.isArray(res?.screenshots) ? res.screenshots : []))
+      .catch(() => setTaskShotList([]));
+  }, [selectedId, cloudSyncStatus]);
+
+  const handleMigrateNow = async () => {
+    if (migrating) return;
+    setMigrating(true);
+    setMigrationMsg("");
+    setMigrationErr("");
+    try {
+      const res = await apiFetch("/api/screenshots/migrate", {
+        method: "POST",
+        body: { force: false },
+      });
+      if (res?.summary) {
+        setGlobalShotSummary((prev) => ({ ...(prev || {}), ...res.summary }));
+      } else {
+        refreshGlobalShotStatus();
+      }
+      if (selectedId) {
+        apiFetch(`/api/tasks/${encodeURIComponent(selectedId)}/screenshots`)
+          .then((r) => setTaskShotList(Array.isArray(r?.screenshots) ? r.screenshots : []))
+          .catch(() => {});
+        apiFetch(`/api/tasks/${encodeURIComponent(selectedId)}`)
+          .then((d) => setDetail(d))
+          .catch(() => {});
+      }
+      if (res?.halted_reason || (res?.failed || 0) > 0) {
+        setMigrationErr(
+          res?.halted_reason || `${res.failed} screenshot(s) failed to upload to Cloud Firestore.`
+        );
+      } else {
+        setMigrationMsg(
+          res?.migrated > 0
+            ? `Migrated ${res.migrated} cached screenshot(s) into Cloud Firestore.`
+            : "All cached screenshots are synced to Cloud Firestore."
+        );
+      }
+    } catch (err) {
+      setMigrationErr(err?.message || "Failed to migrate screenshots to Cloud Firestore.");
+    } finally {
+      setMigrating(false);
+    }
+  };
 
   const steps = detail?.steps || [];
   const activeStep = steps[stepCursor] || null;
@@ -47,6 +119,57 @@ export default function HistoryView({ onRerunTask }) {
           Review persisted runs step-by-step using recorded screenshots and observations. Replay inspects past evidence; Rerun starts a fresh live Chromium session.
         </p>
       </div>
+
+      {globalShotSummary && (globalShotSummary.total > 0 || globalShotSummary.firebase_linked) && (
+        <GlowCard className="px-4 py-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              {globalShotSummary.failed > 0 || globalShotSummary.quota_exceeded > 0 ? (
+                <CloudOff className="h-4 w-4 text-rose-400" />
+              ) : (
+                <Cloud className="h-4 w-4 text-emerald-400" />
+              )}
+              <span className="font-semibold text-white">Cloud Firestore Screenshots</span>
+              <span className="font-mono text-[11px] text-[#A3A3A3]">
+                {globalShotSummary.synced || 0}/{globalShotSummary.total || 0} cached synced
+              </span>
+              {(globalShotSummary.pending || 0) + (globalShotSummary.local_only || 0) > 0 && (
+                <span className="font-mono text-[11px] text-amber-300">
+                  • {(globalShotSummary.pending || 0) + (globalShotSummary.local_only || 0)} awaiting sync
+                </span>
+              )}
+              {(globalShotSummary.failed || 0) + (globalShotSummary.quota_exceeded || 0) > 0 && (
+                <span className="font-mono text-[11px] text-rose-300">
+                  • {(globalShotSummary.failed || 0) + (globalShotSummary.quota_exceeded || 0)} failed
+                </span>
+              )}
+            </div>
+            {(globalShotSummary.synced < globalShotSummary.total || migrating) && (
+              <button
+                type="button"
+                disabled={migrating}
+                onClick={handleMigrateNow}
+                className="btn-secondary px-3 py-1 text-[11px] font-medium disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3 w-3 ${migrating ? "animate-spin" : ""}`} />
+                {migrating ? "Migrating..." : "Migrate to Firestore"}
+              </button>
+            )}
+          </div>
+          {migrationErr && (
+            <p className="mt-1.5 text-[11px] text-rose-300">{migrationErr}</p>
+          )}
+          {!migrationErr && globalShotSummary.recent_errors?.[0]?.cloud_error && (
+            <p className="mt-1.5 text-[11px] text-rose-300">
+              Latest sync issue ({globalShotSummary.recent_errors[0].filename}):{" "}
+              {globalShotSummary.recent_errors[0].cloud_error}
+            </p>
+          )}
+          {migrationMsg && (
+            <p className="mt-1.5 text-[11px] text-emerald-300">{migrationMsg}</p>
+          )}
+        </GlowCard>
+      )}
 
       {error && (
         <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-2 text-xs text-rose-200">
@@ -123,6 +246,41 @@ export default function HistoryView({ onRerunTask }) {
                 </button>
               </div>
 
+              {detail.verification && (
+                <div className="rounded-xl border border-[#525252]/40 bg-[#000000]/45 p-3 text-xs space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[10px] font-semibold uppercase tracking-wider text-[#A3A3A3]">
+                      Goal Verification
+                    </span>
+                    <div className="flex flex-wrap items-center gap-2 font-mono text-[10px]">
+                      {detail.verification.goal_category && (
+                        <span className="rounded-md border border-[#525252]/50 px-2 py-0.5 text-white">
+                          {String(detail.verification.goal_category).replace(/_/g, " ")}
+                        </span>
+                      )}
+                      <span
+                        className={`rounded-md border px-2 py-0.5 font-semibold uppercase ${
+                          detail.verification.passed
+                            ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                            : "border-amber-500/40 bg-amber-500/15 text-amber-300"
+                        }`}
+                      >
+                        {detail.verification.passed ? "Verified Complete" : detail.verification.final_decision || "Unverified"}
+                      </span>
+                    </div>
+                  </div>
+                  {detail.verification.summary && (
+                    <p className="text-[#A3A3A3]">{detail.verification.summary}</p>
+                  )}
+                  {Array.isArray(detail.verification.incomplete_requirements) &&
+                    detail.verification.incomplete_requirements.length > 0 && (
+                      <p className="text-[11px] text-amber-300">
+                        Unmet: {detail.verification.incomplete_requirements.join(" • ")}
+                      </p>
+                    )}
+                </div>
+              )}
+
               {steps.length === 0 ? (
                 <p className="py-8 text-center text-xs text-[#A3A3A3]">
                   No steps were recorded for this task.
@@ -188,15 +346,54 @@ export default function HistoryView({ onRerunTask }) {
                           <span className="font-medium text-white">Reasoning:</span> {activeStep.reason}
                         </p>
                       )}
-                      {activeStep.screenshot_path ? (
-                        <div className="overflow-hidden rounded-xl border border-[#525252]/40 bg-[#000000]/60">
-                          <AuthImage
-                            src={activeStep.screenshot_path}
-                            alt={`Replay step ${activeStep.step_index}`}
-                            className="max-h-96 w-full object-contain"
-                          />
-                        </div>
-                      ) : (
+                      {activeStep.screenshot_path ? (() => {
+                        const fileMeta = taskShotList.find((s) =>
+                          activeStep.screenshot_path.endsWith(`/${s.filename}`) ||
+                          activeStep.screenshot_path.endsWith(`/${encodeURIComponent(s.filename)}`)
+                        );
+                        const cloudStatus =
+                          activeShotMeta?.cloudStatus ||
+                          fileMeta?.cloud_status ||
+                          activeStep.screenshot_cloud_status ||
+                          null;
+                        const chunks =
+                          activeShotMeta?.chunkCount ||
+                          fileMeta?.cloud_chunk_count ||
+                          activeStep.screenshot_chunk_count ||
+                          null;
+                        const fromFirestore = activeShotMeta?.source === "firestore";
+                        return (
+                          <div className="space-y-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono text-[#A3A3A3]">
+                              <span>
+                                {fromFirestore
+                                  ? `Retrieved & SHA-256 verified from Cloud Firestore${chunks ? ` (${chunks} chunks)` : ""}`
+                                  : cloudStatus === "synced"
+                                    ? `Backed up in Cloud Firestore${chunks ? ` (${chunks} chunks)` : ""}`
+                                    : cloudStatus === "failed" || cloudStatus === "quota_exceeded"
+                                      ? `Cloud backup failed: ${fileMeta?.cloud_error || activeStep.screenshot_cloud_error || "error"}`
+                                      : cloudStatus === "pending"
+                                        ? "Awaiting Cloud Firestore migration"
+                                        : cloudStatus === "local_only"
+                                          ? "Local cache only (sign in with Google for Cloud Firestore)"
+                                          : "Screenshot preview"}
+                              </span>
+                              {activeShotMeta?.sha256 && (
+                                <span>SHA-256: {activeShotMeta.sha256.slice(0, 14)}…</span>
+                              )}
+                            </div>
+                            <div className="overflow-hidden rounded-xl border border-[#525252]/40 bg-[#000000]/60">
+                              <AuthImage
+                                key={activeStep.screenshot_path}
+                                src={activeStep.screenshot_path}
+                                alt={`Replay step ${activeStep.step_index}`}
+                                onStatusChange={(_st, meta) => setActiveShotMeta(meta || null)}
+                                className="max-h-96 w-full object-contain"
+                              />
+                            </div>
+                          </div>
+                        );
+                      })() : (
                         <div className="rounded-xl border border-dashed border-[#525252]/40 py-6 text-center text-xs text-[#A3A3A3]">
                           No screenshot captured for this step.
                         </div>

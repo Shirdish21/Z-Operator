@@ -26,6 +26,19 @@ import {
 } from "./server/auth.ts";
 import { verifyFirebaseIdToken } from "./server/firebaseAuth.ts";
 import {
+  clearUserFirebaseToken,
+  FirebaseContextError,
+  getValidUserFirebaseToken,
+  rememberUserFirebaseToken,
+  resolveFirebaseAuthForRequest,
+} from "./server/firebaseContext.ts";
+import {
+  deleteTaskScreenshotsFromFirestore,
+  downloadScreenshotFromFirestore,
+  listTaskScreenshotsInFirestore,
+  uploadScreenshotToFirestore,
+} from "./server/firestoreScreenshots.ts";
+import {
   type AgentControlSignal,
   getConfiguredModel,
   runAutonomousAgentTask,
@@ -64,21 +77,35 @@ import {
   sanitizeDestinationFolder,
   sanitizeFilename,
 } from "./server/downloads.ts";
+import {
+  MAX_AUDIO_BYTES,
+  deleteRetainedAudioIfPresent,
+  getVoiceEngineStatus,
+  interpretVoiceIntent,
+  transcribeAndVerifyAudio,
+} from "./server/voice.ts";
+import { BUILTIN_VOICE_VOCABULARY } from "./server/voiceDictionary.ts";
 import { validateNavigationUrl } from "./server/urlSafety.ts";
+import { detectRuntimeObstacle, evaluateGoalCompletion } from "./server/completionVerifier.ts";
+import { getRuntimeConfig } from "./server/runtimeConfig.ts";
+import { probeLocalComputerAgent } from "./server/localComputerAgent.ts";
 import {
   TERMINAL_TASK_STATUSES,
   type ApprovalDecisionPayload,
   type ApprovalRecord,
   type DiscoveryDecisionAction,
   type IntegrationConfig,
+  type InterventionAction,
   type TaskDetail,
+  type VerificationRecord,
 } from "./server/types.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEMO_DIR = path.resolve(__dirname, "demo");
 const DIST_DIR = path.resolve(__dirname, "dist");
-const PORT = Number(process.env.PORT || 3000);
-const HOST = "0.0.0.0";
+const RUNTIME_CONFIG = getRuntimeConfig();
+const PORT = RUNTIME_CONFIG.port;
+const HOST = RUNTIME_CONFIG.host;
 
 fs.mkdirSync(DEMO_DIR, { recursive: true });
 fs.mkdirSync(store.SCREENSHOTS_DIR, { recursive: true });
@@ -106,6 +133,7 @@ function createEmptyControl(): AgentControlSignal {
     awaitingDecision: false,
     resumeWaiters: [],
     pendingDecisionResolver: null,
+    pendingInterventionResolver: null,
     additionalInstructions: [],
   };
 }
@@ -176,9 +204,23 @@ function resolvePendingApproval(
 function buildTaskDetail(taskId: string): TaskDetail | null {
   const task = store.getTask(taskId);
   if (!task) return null;
+  const shotMetaList = store.listTaskScreenshotsForTask(task.id);
+  const shotByFilename = new Map(shotMetaList.map((s) => [s.filename, s]));
+  const enrichedSteps = store.listSteps(task.id).map((step) => {
+    if (!step.screenshot_path) return step;
+    const filename = path.basename(step.screenshot_path.split("?")[0]);
+    const meta = shotByFilename.get(filename);
+    if (!meta) return step;
+    return {
+      ...step,
+      screenshot_cloud_status: meta.cloud_status,
+      screenshot_chunk_count: meta.cloud_chunk_count,
+      screenshot_cloud_error: meta.cloud_error,
+    };
+  });
   return {
     ...task,
-    steps: store.listSteps(task.id),
+    steps: enrichedSteps,
     approvals: store.listApprovalsForTask(task.id),
     reports: store.listReportsForTask(task.id),
   };
@@ -307,6 +349,7 @@ function launchTaskRun(params: {
       if (runtime) {
         runtime.pendingApproval = null;
         runtime.control.pendingDecisionResolver = null;
+        runtime.control.pendingInterventionResolver = null;
       }
     });
 
@@ -327,7 +370,16 @@ function sendReplayState(ws: WebSocket, taskId: string): void {
 
   const approvals = store.listApprovalsForTask(taskId);
   const pendingApproval = approvals.find((a) => a.status === "pending");
-  if (task.status === "waiting_for_approval" && pendingApproval) {
+  if (task.status === "needs_user_action" && task.pending_intervention) {
+    ws.send(
+      JSON.stringify({
+        type: "intervention_required",
+        intervention: task.pending_intervention,
+        intervention_history: task.intervention_history || [],
+        task,
+      })
+    );
+  } else if (task.status === "waiting_for_approval" && pendingApproval) {
     ws.send(
       JSON.stringify({
         type: "approval_created",
@@ -339,7 +391,8 @@ function sendReplayState(ws: WebSocket, taskId: string): void {
     );
   } else if (
     task.status === "completed" ||
-    task.status === "partial"
+    task.status === "partial" ||
+    task.status === "blocked"
   ) {
     ws.send(
       JSON.stringify({
@@ -379,9 +432,30 @@ async function startServer() {
 
   // Health probe
   app.get("/api/health", (_req, res) => {
+    const cfg = getRuntimeConfig();
     res.json({
       status: "ok",
       storage: store.getStorageMeta().backend,
+      execution_mode: cfg.executionMode,
+      browser_runtime: cfg.browserRuntime,
+    });
+  });
+
+  // Authenticated dual-mode runtime & local Windows agent status (never exposes secrets)
+  app.get("/api/runtime/status", requireAuth, async (_req: AuthenticatedRequest, res) => {
+    const cfg = getRuntimeConfig();
+    const localAgent = await probeLocalComputerAgent();
+    res.json({
+      execution_mode: cfg.executionMode,
+      browser_runtime: cfg.browserRuntime,
+      browser_headless: cfg.browserHeadless,
+      browser_executable_configured: Boolean(cfg.browserExecutablePath),
+      download_bridge_port: cfg.downloadBridgePort,
+      platform: cfg.platform,
+      node_version: cfg.nodeVersion,
+      host: cfg.host,
+      port: cfg.port,
+      local_computer_agent: localAgent,
     });
   });
 
@@ -503,6 +577,7 @@ async function startServer() {
   });
 
   app.post("/api/auth/logout", requireAuth, (req: AuthenticatedRequest, res) => {
+    clearUserFirebaseToken(req.user!.id);
     logoutToken(req.rawToken);
     res.json({ ok: true });
   });
@@ -618,6 +693,7 @@ async function startServer() {
       }
       const verified = await verifyFirebaseIdToken(idToken);
       const result = authenticateVerifiedFirebaseUser(verified);
+      rememberUserFirebaseToken(result.user.id, verified.uid, verified.email, idToken);
       res.json(result);
     } catch (err) {
       const status = err instanceof AuthError ? err.statusCode : 401;
@@ -792,6 +868,13 @@ async function startServer() {
               t.research_stats && typeof t.research_stats === "object"
                 ? (t.research_stats as any)
                 : undefined,
+            pending_intervention:
+              t.pending_intervention && typeof t.pending_intervention === "object"
+                ? (t.pending_intervention as any)
+                : null,
+            intervention_history: Array.isArray(t.intervention_history)
+              ? (t.intervention_history as any)
+              : [],
             verification:
               t.verification && typeof t.verification === "object"
                 ? (t.verification as any)
@@ -974,9 +1057,11 @@ async function startServer() {
       counts: {
         total_tasks: tasks.length,
         running_tasks: tasks.filter((t) => activeStatuses.has(t.status)).length,
+        needs_user_action_tasks: tasks.filter((t) => t.status === "needs_user_action").length,
         paused_tasks: tasks.filter((t) => t.status === "paused").length,
         completed_tasks: tasks.filter((t) => t.status === "completed").length,
         partial_tasks: tasks.filter((t) => t.status === "partial").length,
+        blocked_tasks: tasks.filter((t) => t.status === "blocked").length,
         failed_tasks: tasks.filter((t) => t.status === "failed").length,
         cancelled_tasks: tasks.filter((t) => t.status === "cancelled").length,
         pending_approvals: approvals.filter((a) => a.status === "pending").length,
@@ -1056,6 +1141,8 @@ async function startServer() {
       explicitTargetUrl = check.normalizedUrl || rawTargetUrl;
     }
 
+    await resolveFirebaseAuthForRequest(req).catch(() => null);
+
     const task = launchTaskRun({
       ownerId,
       instruction,
@@ -1091,6 +1178,14 @@ async function startServer() {
     }
     if (task.session_id) {
       await closeBrowserSession(task.session_id, "closed");
+    }
+    const fbAuth = await resolveFirebaseAuthForRequest(req).catch(() => null);
+    if (fbAuth) {
+      await deleteTaskScreenshotsFromFirestore({
+        idToken: fbAuth.idToken,
+        firebaseUid: fbAuth.firebaseUid,
+        taskId: task.id,
+      }).catch(() => {});
     }
     store.deleteTaskForOwner(task.id, req.user!.id);
     taskRuntimes.delete(task.id);
@@ -1154,6 +1249,170 @@ async function startServer() {
     rt.control.awaitingDecision = false;
     resolver(action);
     res.json({ ok: true, action, task: store.getTask(task.id) });
+  });
+
+  app.post("/api/tasks/:taskId/intervention", requireAuth, async (req: AuthenticatedRequest, res) => {
+    const task = getOwnedTask(req.params.taskId, req.user!.id, res);
+    if (!task) return;
+    if (TERMINAL_TASK_STATUSES.has(task.status)) {
+      res.status(409).json({
+        detail: `Task is already ${task.status} and cannot process an intervention action.`,
+      });
+      return;
+    }
+    const validActions: ReadonlySet<InterventionAction> = new Set([
+      "take_over_browser",
+      "continue_automatically",
+      "retry",
+      "finish_partial",
+      "stop_task",
+    ]);
+    const action = req.body?.action as InterventionAction | undefined;
+    if (!action || !validActions.has(action)) {
+      res.status(400).json({
+        detail:
+          "action must be one of 'take_over_browser', 'continue_automatically', 'retry', 'finish_partial', or 'stop_task'.",
+      });
+      return;
+    }
+    const note = typeof req.body?.note === "string" ? req.body.note.trim().slice(0, 1000) : undefined;
+    const rt = taskRuntimes.get(task.id);
+
+    if (rt && rt.control.pendingInterventionResolver) {
+      if (
+        task.pending_intervention?.available_actions?.length &&
+        !task.pending_intervention.available_actions.includes(action)
+      ) {
+        res.status(400).json({
+          detail: `Action '${action}' is not available for this obstacle.`,
+        });
+        return;
+      }
+      const resolver = rt.control.pendingInterventionResolver;
+      rt.control.pendingInterventionResolver = null;
+      resolver({ action, note });
+      res.json({ ok: true, action, task: store.getTask(task.id) });
+      return;
+    }
+
+    // Fallback when task survived a server restart in 'needs_user_action' without an active runtime resolver
+    if (task.status !== "needs_user_action") {
+      res.status(409).json({
+        detail: "Task is not currently waiting for human intervention.",
+      });
+      return;
+    }
+
+    const nowIso = store.utcNowIso();
+    const updatedHistory = (task.intervention_history || []).map((ev, idx, arr) =>
+      !ev.resolved && idx === arr.length - 1
+        ? {
+            ...ev,
+            decision: action,
+            decision_note: note || null,
+            resolved: true,
+            resumed_cleanly: action === "retry",
+            resolved_at: nowIso,
+          }
+        : ev
+    );
+
+    if (action === "finish_partial" || action === "stop_task") {
+      const unresolvedFromPending = task.pending_intervention
+        ? {
+            detected: true,
+            kind: task.pending_intervention.obstacle_kind,
+            title: task.pending_intervention.title,
+            explanation: task.pending_intervention.explanation,
+            requiresHuman: true,
+            recoverableAutomatically: false,
+            availableActions: task.pending_intervention.available_actions,
+            recommendedAction: task.pending_intervention.recommended_action,
+          }
+        : null;
+      const verification: VerificationRecord = evaluateGoalCompletion({
+        taskId: task.id,
+        instruction: task.instruction,
+        additionalInstructions: task.additional_instructions || [],
+        researchMode: task.research_mode || "general",
+        reportRequested: (task.report_ids || []).length > 0,
+        requestedFields: task.requested_fields || [],
+        hadRealBrowserSession: true,
+        finalObservation: task.current_url
+          ? {
+              url: task.current_url,
+              title: task.short_title || "",
+              visibleText: "",
+              authChallengeDetected: null,
+              accessBlockedReason: null,
+            }
+          : null,
+        visitedUrls: task.current_url ? [task.current_url] : [],
+        recordedSteps: store.listSteps(task.id),
+        extractedRecords: task.extracted_records || [],
+        reports: store.listReportsForTask(task.id),
+        taskDownloads: store.listDownloadsForOwner(req.user!.id, { taskId: task.id }),
+        browserDownloads: [],
+        interventionHistory: updatedHistory,
+        unresolvedObstacle: unresolvedFromPending,
+        userStoppedAction: action === "finish_partial" ? "finish_partial" : "stop_task",
+        userStopNote: note || null,
+      });
+      const targetStatus = verification.final_decision || (action === "finish_partial" ? "partial" : "blocked");
+      const updated = store.updateTask(
+        task.id,
+        {
+          status: targetStatus,
+          pending_intervention: null,
+          intervention_history: updatedHistory,
+          verification,
+          completed_at: nowIso,
+        },
+        true
+      );
+      broadcast(task.id, {
+        type: "task_complete",
+        status: targetStatus,
+        task: updated,
+        reports: store.listReportsForTask(task.id),
+      });
+      res.json({ ok: true, action, task: updated });
+      return;
+    }
+
+    if (action === "retry") {
+      const archived = store.updateTask(
+        task.id,
+        {
+          status: (task.extracted_records?.length || task.report_ids?.length) ? "partial" : "blocked",
+          pending_intervention: null,
+          intervention_history: updatedHistory,
+          completed_at: nowIso,
+          verification: {
+            passed: false,
+            gate_verified: true,
+            final_decision: (task.extracted_records?.length || task.report_ids?.length) ? "partial" : "blocked",
+            incomplete_requirements: ["Original live session restarted; started fresh retry run."],
+            browser_evidence: task.current_url ? [`Last URL before restart: ${task.current_url}`] : [],
+            summary: "Restarted fresh run after backend restart.",
+          },
+        },
+        true
+      );
+      const rerunTask = launchTaskRun({
+        ownerId: req.user!.id,
+        instruction: task.instruction,
+        explicitTargetUrl: task.target_url,
+        originUrl: getOriginUrl(req),
+      });
+      res.json({ ok: true, action, task: archived, rerun_task: rerunTask });
+      return;
+    }
+
+    res.status(409).json({
+      detail:
+        "The live browser session closed during a previous restart. Choose Retry (to launch a fresh run), Finish Partial, or Stop Task.",
+    });
   });
 
   app.post(
@@ -1297,6 +1556,11 @@ async function startServer() {
         rt.control.pendingDecisionResolver = null;
         resolver("finish_with_current");
       }
+      if (rt.control.pendingInterventionResolver) {
+        const iResolver = rt.control.pendingInterventionResolver;
+        rt.control.pendingInterventionResolver = null;
+        iResolver({ action: "stop_task", note: "Cancelled by operator." });
+      }
       resolvePendingApproval(task.id, {
         decision: "reject",
         reason: "Task cancelled by operator.",
@@ -1308,12 +1572,25 @@ async function startServer() {
     } else if (task.session_id) {
       await closeBrowserSession(task.session_id, "closed");
     }
+    const cancelledHistory = (task.intervention_history || []).map((ev) =>
+      ev.resolved
+        ? ev
+        : {
+            ...ev,
+            decision: "cancelled" as const,
+            resolved: true,
+            resumed_cleanly: false,
+            resolved_at: store.utcNowIso(),
+          }
+    );
     const updated = store.updateTask(
       task.id,
       {
         status: "cancelled",
         manual_takeover: false,
         pending_decision: null,
+        pending_intervention: null,
+        intervention_history: cancelledHistory,
         session_id: null,
         completed_at: store.utcNowIso(),
       },
@@ -1392,11 +1669,28 @@ async function startServer() {
         accessBlockedReason: freshObs.accessBlockedReason,
       });
 
-      if (freshObs.authChallengeDetected || restriction.kind === "google_embedded_auth_blocked") {
+      const obstacleAfterTakeover = detectRuntimeObstacle({
+        observation: freshObs,
+        trackedDownloads: session.trackedDownloads,
+        hasPartialProgress: (task.extracted_records?.length || 0) > 0,
+      });
+      const blockingObstacleRemains =
+        obstacleAfterTakeover.detected &&
+        (obstacleAfterTakeover.kind === "captcha" ||
+          obstacleAfterTakeover.kind === "mfa_otp" ||
+          obstacleAfterTakeover.kind === "login_required" ||
+          obstacleAfterTakeover.kind === "google_oauth_handoff" ||
+          obstacleAfterTakeover.kind === "payment_confirmation" ||
+          obstacleAfterTakeover.kind === "permission_request" ||
+          obstacleAfterTakeover.kind === "bot_protection");
+
+      if (freshObs.authChallengeDetected || restriction.kind === "google_embedded_auth_blocked" || blockingObstacleRemains) {
         const challenge =
           restriction.kind === "google_embedded_auth_blocked"
             ? restriction.message
-            : freshObs.authChallengeDetected!;
+            : freshObs.authChallengeDetected ||
+              obstacleAfterTakeover.explanation ||
+              "Blocking obstacle still active on this page.";
         rt.control.manualTakeover = true;
         rt.control.paused = true;
         setSessionStatus(session.id, "manual_takeover");
@@ -1467,6 +1761,7 @@ async function startServer() {
   app.post("/api/tasks/:taskId/rerun", requireAuth, async (req: AuthenticatedRequest, res) => {
     const source = getOwnedTask(req.params.taskId, req.user!.id, res);
     if (!source) return;
+    await resolveFirebaseAuthForRequest(req).catch(() => null);
     const settings = store.getUserSettings(req.user!.id);
     const existingSessions = await listBrowserSessionsForOwner(req.user!.id);
     if (existingSessions.length >= settings.max_concurrent_sessions) {
@@ -1484,28 +1779,433 @@ async function startServer() {
     res.status(201).json(task);
   });
 
-  // Authenticated screenshot serving with strict path-traversal confinement
+  // Global & per-task Cloud Firestore screenshot sync status and migration
+  app.get("/api/screenshots/status", requireAuth, async (req: AuthenticatedRequest, res) => {
+    let fbAuth = getValidUserFirebaseToken(req.user!.id);
+    if (!fbAuth) {
+      fbAuth = await resolveFirebaseAuthForRequest(req).catch(() => null);
+    }
+    const summary = store.getScreenshotSyncSummaryForOwner(req.user!.id);
+    res.json({
+      ...summary,
+      firebase_linked: Boolean(req.user?.firebase_uid),
+      firebase_session_active: Boolean(fbAuth),
+    });
+  });
+
+  app.post("/api/screenshots/migrate", requireAuth, async (req: AuthenticatedRequest, res) => {
+    let fbAuth;
+    try {
+      fbAuth = await resolveFirebaseAuthForRequest(req);
+    } catch (err) {
+      const status = err instanceof FirebaseContextError ? err.statusCode : 401;
+      res.status(status).json({
+        detail: err instanceof Error ? err.message : "Firebase authentication verification failed.",
+        errorKind: "auth_error",
+      });
+      return;
+    }
+    if (!fbAuth) {
+      res.status(401).json({
+        detail: "Sign in with Google to migrate screenshots to Cloud Firestore.",
+        errorKind: "auth_required",
+      });
+      return;
+    }
+
+    const force = Boolean(req.body?.force);
+    const candidates = store.listOwnerScreenshotsForMigration(req.user!.id, force);
+    const results: Array<{
+      task_id: string;
+      filename: string;
+      status: string;
+      chunk_count?: number;
+      sha256?: string;
+      error?: string;
+    }> = [];
+    let migrated = 0;
+    let skipped = 0;
+    let failed = 0;
+    let haltedReason: string | null = null;
+
+    for (const item of candidates) {
+      store.updateTaskScreenshotCloudState(item.task_id, item.filename, {
+        cloudStatus: "uploading",
+        cloudProvider: "firestore",
+        cloudError: null,
+        sha256: item.sha256,
+      });
+
+      const up = await uploadScreenshotToFirestore({
+        idToken: fbAuth.idToken,
+        firebaseUid: fbAuth.firebaseUid,
+        taskId: item.task_id,
+        filename: item.filename,
+        buffer: item.data,
+        mimeType: item.mime_type,
+        stepIndex: item.step_index,
+        createdAtIso: item.created_at,
+        forceReupload: force,
+      });
+
+      if (up.ok) {
+        store.updateTaskScreenshotCloudState(item.task_id, item.filename, {
+          cloudStatus: "synced",
+          cloudProvider: "firestore",
+          cloudScreenshotId: up.screenshotId,
+          cloudChunkCount: up.chunkCount,
+          cloudUploadedAt: store.utcNowIso(),
+          cloudError: null,
+          sha256: up.sha256,
+        });
+        if (up.skippedDuplicate) {
+          skipped++;
+        } else {
+          migrated++;
+        }
+        results.push({
+          task_id: item.task_id,
+          filename: item.filename,
+          status: up.skippedDuplicate ? "already_synced" : "synced",
+          chunk_count: up.chunkCount,
+          sha256: up.sha256,
+        });
+      } else {
+        const nextStatus = up.errorKind === "quota_exceeded" ? "quota_exceeded" : "failed";
+        store.updateTaskScreenshotCloudState(item.task_id, item.filename, {
+          cloudStatus: nextStatus,
+          cloudProvider: "firestore",
+          cloudScreenshotId: up.screenshotId,
+          cloudChunkCount: up.chunkCount || null,
+          cloudError: up.errorMessage || "Upload failed.",
+          sha256: up.sha256 || item.sha256,
+        });
+        failed++;
+        results.push({
+          task_id: item.task_id,
+          filename: item.filename,
+          status: nextStatus,
+          error: up.errorMessage,
+        });
+        if (up.errorKind === "quota_exceeded" || up.errorKind === "auth_error") {
+          haltedReason = up.errorMessage || up.errorKind;
+          break;
+        }
+      }
+    }
+
+    res.json({
+      ok: failed === 0 && !haltedReason,
+      total_checked: candidates.length,
+      migrated,
+      skipped,
+      failed,
+      halted_reason: haltedReason,
+      summary: store.getScreenshotSyncSummaryForOwner(req.user!.id),
+      results,
+    });
+  });
+
+  app.get("/api/tasks/:taskId/screenshots", requireAuth, async (req: AuthenticatedRequest, res) => {
+    const task = getOwnedTask(req.params.taskId, req.user!.id, res);
+    if (!task) return;
+    const localList = store.listTaskScreenshotsForTask(task.id);
+    const byFilename = new Map(localList.map((s) => [s.filename, { ...s }]));
+
+    const fbAuth = await resolveFirebaseAuthForRequest(req).catch(() => null);
+    let cloudError: string | null = null;
+    if (fbAuth) {
+      try {
+        const cloudShots = await listTaskScreenshotsInFirestore({
+          idToken: fbAuth.idToken,
+          firebaseUid: fbAuth.firebaseUid,
+          taskId: task.id,
+        });
+        for (const cs of cloudShots) {
+          const existing = byFilename.get(cs.filename);
+          const mappedStatus =
+            cs.uploadStatus === "complete"
+              ? "synced"
+              : cs.uploadStatus === "failed"
+                ? "failed"
+                : "uploading";
+          if (existing) {
+            existing.cloud_status = mappedStatus;
+            existing.cloud_provider = "firestore";
+            existing.cloud_screenshot_id = cs.id;
+            existing.cloud_chunk_count = cs.chunkCount;
+          } else {
+            byFilename.set(cs.filename, {
+              task_id: task.id,
+              filename: cs.filename,
+              step_index: cs.stepIndex,
+              mime_type: cs.mimeType,
+              size_bytes: cs.originalSize,
+              sha256: cs.sha256,
+              cloud_status: mappedStatus,
+              cloud_provider: "firestore",
+              cloud_screenshot_id: cs.id,
+              cloud_chunk_count: cs.chunkCount,
+              cloud_uploaded_at: null,
+              cloud_error: null,
+              created_at: cs.createdAtIso,
+              has_local_cache: false,
+            });
+          }
+        }
+      } catch (err) {
+        cloudError = err instanceof Error ? err.message : "Failed listing cloud screenshots.";
+      }
+    }
+
+    const items = Array.from(byFilename.values()).sort(
+      (a, b) => (a.step_index ?? 999999) - (b.step_index ?? 999999)
+    );
+    res.json({
+      task_id: task.id,
+      firebase_session_active: Boolean(fbAuth),
+      cloud_error: cloudError,
+      screenshots: items,
+    });
+  });
+
+  app.post(
+    "/api/tasks/:taskId/screenshots/:filename/sync",
+    requireAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const task = getOwnedTask(req.params.taskId, req.user!.id, res);
+      if (!task) return;
+      const safeName = path.basename(paramStr(req.params.filename));
+      if (!store.isValidScreenshotFilename(safeName)) {
+        res.status(400).json({ detail: "Invalid screenshot filename." });
+        return;
+      }
+
+      let fbAuth;
+      try {
+        fbAuth = await resolveFirebaseAuthForRequest(req);
+      } catch (err) {
+        const status = err instanceof FirebaseContextError ? err.statusCode : 401;
+        res.status(status).json({
+          detail: err instanceof Error ? err.message : "Firebase authentication verification failed.",
+        });
+        return;
+      }
+      if (!fbAuth) {
+        res.status(401).json({
+          detail: "Sign in with Google to sync screenshots to Cloud Firestore.",
+        });
+        return;
+      }
+
+      const storedShot = store.getTaskScreenshot(task.id, safeName);
+      if (!storedShot) {
+        res.status(404).json({ detail: "Local cached screenshot not found for sync." });
+        return;
+      }
+
+      store.updateTaskScreenshotCloudState(task.id, safeName, {
+        cloudStatus: "uploading",
+        cloudProvider: "firestore",
+        cloudError: null,
+        sha256: storedShot.sha256,
+      });
+
+      const up = await uploadScreenshotToFirestore({
+        idToken: fbAuth.idToken,
+        firebaseUid: fbAuth.firebaseUid,
+        taskId: task.id,
+        filename: safeName,
+        buffer: storedShot.data,
+        mimeType: storedShot.mime_type,
+        stepIndex: storedShot.step_index,
+        createdAtIso: storedShot.created_at,
+        forceReupload: Boolean(req.body?.force),
+      });
+
+      if (up.ok) {
+        const uploadedAt = store.utcNowIso();
+        store.updateTaskScreenshotCloudState(task.id, safeName, {
+          cloudStatus: "synced",
+          cloudProvider: "firestore",
+          cloudScreenshotId: up.screenshotId,
+          cloudChunkCount: up.chunkCount,
+          cloudUploadedAt: uploadedAt,
+          cloudError: null,
+          sha256: up.sha256,
+        });
+        res.json({
+          ok: true,
+          screenshot_id: up.screenshotId,
+          chunk_count: up.chunkCount,
+          sha256: up.sha256,
+          cloud_status: "synced",
+          skipped_duplicate: Boolean(up.skippedDuplicate),
+        });
+        return;
+      }
+
+      const failedStatus = up.errorKind === "quota_exceeded" ? "quota_exceeded" : "failed";
+      store.updateTaskScreenshotCloudState(task.id, safeName, {
+        cloudStatus: failedStatus,
+        cloudProvider: "firestore",
+        cloudScreenshotId: up.screenshotId,
+        cloudChunkCount: up.chunkCount || null,
+        cloudError: up.errorMessage || "Upload failed.",
+        sha256: up.sha256 || storedShot.sha256,
+      });
+      res.status(up.errorKind === "quota_exceeded" ? 429 : 502).json({
+        detail: up.errorMessage || "Cloud Firestore screenshot upload failed.",
+        cloud_status: failedStatus,
+        errorKind: up.errorKind || "unknown",
+      });
+    }
+  );
+
+  // Authenticated screenshot serving: local SQLite/disk cache first, Cloud Firestore chunk reassembly fallback
   app.get(
     "/api/tasks/:taskId/screenshots/:filename",
     requireAuth,
-    (req: AuthenticatedRequest, res) => {
+    async (req: AuthenticatedRequest, res) => {
       const task = getOwnedTask(req.params.taskId, req.user!.id, res);
       if (!task) return;
       const requestedFilename = paramStr(req.params.filename);
       const safeName = path.basename(requestedFilename);
-      if (!safeName || safeName !== requestedFilename || !/^[a-zA-Z0-9._-]+\.png$/i.test(safeName)) {
+      if (!safeName || safeName !== requestedFilename || !store.isValidScreenshotFilename(safeName)) {
         res.status(400).json({ detail: "Invalid screenshot filename." });
         return;
       }
       const taskDir = path.join(store.SCREENSHOTS_DIR, task.id);
       const targetPath = path.join(taskDir, safeName);
-      if (!isPathInsideDir(targetPath, store.SCREENSHOTS_DIR) || !fs.existsSync(targetPath)) {
-        res.status(404).json({ detail: "Screenshot not found." });
+      if (!isPathInsideDir(targetPath, store.SCREENSHOTS_DIR)) {
+        res.status(400).json({ detail: "Invalid screenshot path." });
         return;
       }
-      res.setHeader("Content-Type", "image/png");
+
+      let fbAuth: ReturnType<typeof getValidUserFirebaseToken> = null;
+      let fbAuthError: FirebaseContextError | null = null;
+      try {
+        fbAuth = await resolveFirebaseAuthForRequest(req);
+      } catch (err) {
+        fbAuthError =
+          err instanceof FirebaseContextError
+            ? err
+            : new FirebaseContextError("Invalid Firebase authentication token.", 401);
+      }
+
+      const forceCloud = req.query.source === "cloud";
+
+      if (!forceCloud) {
+        const storedShot = store.getTaskScreenshot(task.id, safeName);
+        if (storedShot) {
+          try {
+            if (!fs.existsSync(targetPath)) {
+              fs.mkdirSync(taskDir, { recursive: true });
+              fs.writeFileSync(targetPath, storedShot.data);
+            }
+          } catch {
+            // Best-effort disk cache write; still serve directly
+          }
+          res.setHeader("Content-Type", storedShot.mime_type || "image/png");
+          res.setHeader("X-Content-Type-Options", "nosniff");
+          res.setHeader("X-Screenshot-Source", "local_cache");
+          res.setHeader("X-Screenshot-Cloud-Status", storedShot.cloud_status || "pending");
+          res.setHeader("X-Screenshot-Sha256", storedShot.sha256 || "");
+          res.setHeader("X-Screenshot-Chunks", String(storedShot.cloud_chunk_count ?? ""));
+          res.setHeader("Cache-Control", "private, max-age=300");
+          res.send(storedShot.data);
+          return;
+        }
+
+        if (fs.existsSync(targetPath)) {
+          try {
+            const diskBuf = fs.readFileSync(targetPath);
+            if (diskBuf.length > 0) {
+              const lower = safeName.toLowerCase();
+              const mime =
+                lower.endsWith(".jpg") || lower.endsWith(".jpeg")
+                  ? "image/jpeg"
+                  : lower.endsWith(".webp")
+                    ? "image/webp"
+                    : "image/png";
+              const sha = store.computeBufferSha256(diskBuf);
+              store.saveTaskScreenshot(task.id, safeName, diskBuf, mime, {
+                sha256: sha,
+                cloudStatus: "pending",
+              });
+              res.setHeader("Content-Type", mime);
+              res.setHeader("X-Content-Type-Options", "nosniff");
+              res.setHeader("X-Screenshot-Source", "local_cache");
+              res.setHeader("X-Screenshot-Cloud-Status", "pending");
+              res.setHeader("X-Screenshot-Sha256", sha);
+              res.setHeader("Cache-Control", "private, max-age=300");
+              res.send(diskBuf);
+              return;
+            }
+          } catch {
+            // Fall through to Cloud Firestore reconstruction
+          }
+        }
+      }
+
+      if (fbAuthError) {
+        res.status(fbAuthError.statusCode).json({
+          detail: fbAuthError.message,
+          errorKind: "auth_error",
+        });
+        return;
+      }
+
+      if (!fbAuth) {
+        res.status(404).json({
+          detail:
+            "Screenshot is not in local cache. Sign in with your verified Google account to restore it from Cloud Firestore.",
+          errorKind: "auth_required",
+        });
+        return;
+      }
+
+      const cloudShot = await downloadScreenshotFromFirestore({
+        idToken: fbAuth.idToken,
+        firebaseUid: fbAuth.firebaseUid,
+        taskId: task.id,
+        filename: safeName,
+      });
+
+      if (!cloudShot.ok || !cloudShot.buffer) {
+        res.status(cloudShot.statusCode || 404).json({
+          detail: cloudShot.errorMessage || "Screenshot not found in Cloud Firestore.",
+          errorKind: cloudShot.errorKind || "not_found",
+        });
+        return;
+      }
+
+      // Warm local SQLite and disk cache after integrity verification succeeds
+      store.saveTaskScreenshot(task.id, safeName, cloudShot.buffer, cloudShot.mimeType || "image/png", {
+        sha256: cloudShot.sha256 || null,
+        cloudStatus: "synced",
+        cloudProvider: "firestore",
+        cloudScreenshotId: cloudShot.screenshotId || null,
+        cloudChunkCount: cloudShot.chunkCount || null,
+        cloudUploadedAt: store.utcNowIso(),
+        cloudError: null,
+        createdAt: cloudShot.createdAtIso || undefined,
+      });
+      try {
+        fs.mkdirSync(taskDir, { recursive: true });
+        fs.writeFileSync(targetPath, cloudShot.buffer);
+      } catch {
+        // Non-fatal disk cache write failure
+      }
+
+      res.setHeader("Content-Type", cloudShot.mimeType || "image/png");
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      res.setHeader("X-Screenshot-Source", "firestore");
+      res.setHeader("X-Screenshot-Cloud-Status", "synced");
+      res.setHeader("X-Screenshot-Sha256", cloudShot.sha256 || "");
+      res.setHeader("X-Screenshot-Chunks", String(cloudShot.chunkCount || ""));
       res.setHeader("Cache-Control", "private, max-age=300");
-      res.sendFile(targetPath);
+      res.send(cloudShot.buffer);
     }
   );
 
@@ -2053,6 +2753,186 @@ async function startServer() {
     res.json({ ok: true });
   });
 
+  // ---- Voice Intelligence (Tanglish-Aware Speech Pipeline) ----
+  app.get("/api/voice/status", requireAuth, (req: AuthenticatedRequest, res) => {
+    const custom = store.listVoiceVocabulary(req.user!.id);
+    res.json({
+      ...getVoiceEngineStatus(),
+      builtin_vocabulary_count: BUILTIN_VOICE_VOCABULARY.length,
+      custom_vocabulary_count: custom.length,
+    });
+  });
+
+  app.get("/api/voice/vocabulary", requireAuth, (req: AuthenticatedRequest, res) => {
+    res.json({
+      builtin: BUILTIN_VOICE_VOCABULARY,
+      custom: store.listVoiceVocabulary(req.user!.id),
+    });
+  });
+
+  app.post("/api/voice/vocabulary", requireAuth, (req: AuthenticatedRequest, res) => {
+    const term = String(req.body?.term ?? "").trim();
+    const category = String(req.body?.category ?? "custom").trim();
+    const hints = typeof req.body?.hints === "string" ? req.body.hints.trim() : null;
+    if (!term || term.length < 2) {
+      res.status(400).json({ detail: "Vocabulary term must be at least 2 characters." });
+      return;
+    }
+    const allowedCats = new Set(["tech", "website", "tanglish", "output", "action", "custom"]);
+    const safeCat = allowedCats.has(category.toLowerCase()) ? category.toLowerCase() : "custom";
+    const row = store.addVoiceVocabulary(req.user!.id, term, safeCat, hints);
+    res.status(201).json(row);
+  });
+
+  app.delete("/api/voice/vocabulary/:id", requireAuth, (req: AuthenticatedRequest, res) => {
+    const deleted = store.deleteVoiceVocabularyForOwner(paramStr(req.params.id), req.user!.id);
+    if (!deleted) {
+      res.status(404).json({ detail: "Vocabulary term not found." });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  app.post(
+    "/api/voice/transcribe",
+    requireAuth,
+    express.raw({
+      type: ["audio/*", "video/webm", "application/octet-stream"],
+      limit: MAX_AUDIO_BYTES,
+    }),
+    async (req: AuthenticatedRequest, res) => {
+      const ownerId = req.user!.id;
+      const bodyBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (bodyBuf.length === 0) {
+        res.status(400).json({ detail: "No audio bytes received." });
+        return;
+      }
+
+      const rawMime =
+        String(req.headers["x-voice-mime"] || req.headers["content-type"] || "audio/webm").trim();
+      const rawDuration = Number(req.headers["x-voice-duration-ms"] || 0);
+      const durationMs = Number.isFinite(rawDuration) && rawDuration > 0 ? Math.round(rawDuration) : null;
+      const mode =
+        String(req.headers["x-voice-mode"] || "task").toLowerCase() === "additional_instruction"
+          ? "additional_instruction"
+          : "task";
+      const retainRecording = String(req.headers["x-voice-retain"] || "").toLowerCase() === "true";
+      const skipIntent = String(req.headers["x-voice-skip-intent"] || "").toLowerCase() === "true";
+      const forcePass2 = String(req.headers["x-voice-force-pass2"] || "").toLowerCase() === "true";
+      let activeTaskContext: string | null = null;
+      const rawTaskId = typeof req.headers["x-voice-task-id"] === "string" ? req.headers["x-voice-task-id"].trim() : "";
+      if (rawTaskId) {
+        const t = store.getTask(rawTaskId);
+        if (t && t.owner_id === ownerId) {
+          activeTaskContext = t.instruction;
+        }
+      }
+
+      const ac = new AbortController();
+      req.on("aborted", () => ac.abort());
+      res.on("close", () => {
+        if (!res.writableEnded) ac.abort();
+      });
+
+      try {
+        const customTerms = store.listVoiceVocabulary(ownerId);
+        const result = await transcribeAndVerifyAudio({
+          audioBuffer: bodyBuf,
+          rawMimeType: rawMime,
+          durationMs,
+          mode,
+          activeTaskContext,
+          customTerms,
+          forcePass2,
+          skipIntent,
+          retainRecording,
+          signal: ac.signal,
+        });
+
+        let recordingId: string | null = null;
+        if (result.retainedStoredName) {
+          recordingId = crypto.randomUUID();
+          store.saveVoiceRecordingRecord({
+            id: recordingId,
+            owner_id: ownerId,
+            task_id: rawTaskId || null,
+            stored_name: result.retainedStoredName,
+            mime_type: result.mime_type,
+            size_bytes: result.size_bytes,
+            duration_ms: result.duration_ms,
+            pass1_transcript: result.pass1_transcript,
+            corrected_transcript: result.corrected_transcript,
+            detected_language: result.detected_language,
+          });
+        }
+
+        const { retainedStoredName: _omit, ...publicPayload } = result;
+        res.json({ ...publicPayload, recording_id: recordingId });
+      } catch (err) {
+        if (ac.signal.aborted) {
+          return;
+        }
+        const status =
+          typeof (err as { status?: number })?.status === "number" &&
+          (err as { status?: number }).status! >= 400
+            ? (err as { status?: number }).status!
+            : 500;
+        res.status(status).json({
+          detail: err instanceof Error ? err.message : "Voice transcription failed.",
+          code: (err as { code?: string })?.code || "voice_error",
+        });
+      }
+    }
+  );
+
+  app.post("/api/voice/interpret", requireAuth, async (req: AuthenticatedRequest, res) => {
+    const ownerId = req.user!.id;
+    const transcript = String(req.body?.transcript ?? "").trim();
+    if (!transcript) {
+      res.status(400).json({ detail: "transcript is required." });
+      return;
+    }
+    const mode =
+      String(req.body?.mode || "task").toLowerCase() === "additional_instruction"
+        ? "additional_instruction"
+        : "task";
+    let activeTaskContext: string | null = null;
+    if (typeof req.body?.task_id === "string" && req.body.task_id.trim()) {
+      const t = store.getTask(req.body.task_id.trim());
+      if (t && t.owner_id === ownerId) {
+        activeTaskContext = t.instruction;
+      }
+    }
+    try {
+      const customTerms = store.listVoiceVocabulary(ownerId);
+      const intent = await interpretVoiceIntent({
+        transcript: transcript.slice(0, 4000),
+        originalTranscript:
+          typeof req.body?.original_transcript === "string"
+            ? req.body.original_transcript.slice(0, 4000)
+            : undefined,
+        mode,
+        activeTaskContext,
+        customTerms,
+      });
+      res.json(intent);
+    } catch (err) {
+      res.status(500).json({
+        detail: err instanceof Error ? err.message : "Intent interpretation failed.",
+      });
+    }
+  });
+
+  app.delete("/api/voice/recordings/:id", requireAuth, (req: AuthenticatedRequest, res) => {
+    const deleted = store.deleteVoiceRecordingForOwner(paramStr(req.params.id), req.user!.id);
+    if (!deleted) {
+      res.status(404).json({ detail: "Recording not found." });
+      return;
+    }
+    deleteRetainedAudioIfPresent(deleted.stored_name);
+    res.json({ ok: true });
+  });
+
   // ---- Browser Sessions ----
   app.get("/api/sessions", requireAuth, async (req: AuthenticatedRequest, res) => {
     const sessions = await listBrowserSessionsForOwner(req.user!.id);
@@ -2570,7 +3450,9 @@ async function startServer() {
   });
 
   httpServer.listen(PORT, HOST, () => {
-    console.log(`Z-Operator listening on http://${HOST}:${PORT}`);
+    console.log(
+      `Z-Operator listening on http://${HOST}:${PORT} [mode=${RUNTIME_CONFIG.executionMode}, browser=${RUNTIME_CONFIG.browserRuntime}]`
+    );
   });
 }
 

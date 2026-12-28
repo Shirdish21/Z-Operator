@@ -38,12 +38,16 @@ service cloud.firestore {
       return val is string && val.size() > 0 && val.size() <= maxLen;
     }
 
+    function isValidSha256(val) {
+      return val is string && val.size() == 64 && val.matches('^[a-f0-9]{64}$');
+    }
+
     function isValidOptionalMap(data, key, maxKeys) {
-      return !(key in data) || (data[key] is map && data[key].size() <= maxKeys);
+      return !(key in data) || data[key] == null || (data[key] is map && data[key].size() <= maxKeys);
     }
 
     function isTerminalTaskStatus(status) {
-      return status in ['completed', 'partial', 'failed', 'cancelled'];
+      return status in ['completed', 'partial', 'blocked', 'failed', 'cancelled'];
     }
 
     function isValidTaskStatus(status) {
@@ -52,10 +56,12 @@ service cloud.firestore {
         'running',
         'waiting_for_approval',
         'awaiting_decision',
+        'needs_user_action',
         'paused',
         'resuming',
         'completed',
         'partial',
+        'blocked',
         'failed',
         'cancelled'
       ];
@@ -212,6 +218,8 @@ service cloud.firestore {
         'requestedFields',
         'researchStats',
         'verification',
+        'pendingIntervention',
+        'interventionHistory',
         'createdAt',
         'updatedAt'
       ])
@@ -245,7 +253,9 @@ service cloud.firestore {
       && isStr(data.researchMode, 40)
       && data.requestedFields is list && data.requestedFields.size() <= 50
       && isValidOptionalMap(data, 'researchStats', 30)
-      && isValidOptionalMap(data, 'verification', 20)
+      && isValidOptionalMap(data, 'verification', 25)
+      && isValidOptionalMap(data, 'pendingIntervention', 25)
+      && (!('interventionHistory' in data) || (data.interventionHistory is list && data.interventionHistory.size() <= 50))
       && data.createdAt is timestamp
       && data.updatedAt is timestamp;
     }
@@ -300,6 +310,105 @@ service cloud.firestore {
       && data.durationMs is number && data.durationMs >= 0 && data.durationMs <= 3600000
       && isStr(data.error, 2000)
       && isStr(data.observationSummary, 4000)
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidScreenshot(data, userId, taskId, screenshotId) {
+      return data.keys().hasAll([
+        'id',
+        'taskId',
+        'ownerId',
+        'stepIndex',
+        'filename',
+        'mimeType',
+        'originalSize',
+        'chunkSize',
+        'chunkCount',
+        'sha256',
+        'uploadStatus',
+        'uploadedChunks',
+        'createdAtIso',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'id',
+        'taskId',
+        'ownerId',
+        'stepIndex',
+        'filename',
+        'mimeType',
+        'originalSize',
+        'chunkSize',
+        'chunkCount',
+        'sha256',
+        'uploadStatus',
+        'uploadedChunks',
+        'createdAtIso',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.id == screenshotId
+      && isValidId(data.id)
+      && data.taskId == taskId
+      && isValidId(data.taskId)
+      && data.ownerId == userId
+      && isValidId(data.ownerId)
+      && data.stepIndex is number && data.stepIndex >= 0 && data.stepIndex <= 500
+      && isNonEmptyStr(data.filename, 256)
+      && data.mimeType in ['image/png', 'image/jpeg', 'image/webp']
+      && data.originalSize is number && data.originalSize >= 1 && data.originalSize <= 20000000
+      && data.chunkSize is number && data.chunkSize >= 1 && data.chunkSize <= 409600
+      && data.chunkCount is number && data.chunkCount >= 1 && data.chunkCount <= 64
+      && isValidSha256(data.sha256)
+      && data.uploadStatus in ['uploading', 'complete', 'failed']
+      && data.uploadedChunks is number && data.uploadedChunks >= 0 && data.uploadedChunks <= data.chunkCount
+      && isStr(data.createdAtIso, 64)
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidScreenshotChunk(data, userId, taskId, screenshotId, chunkId) {
+      return data.keys().hasAll([
+        'id',
+        'screenshotId',
+        'taskId',
+        'ownerId',
+        'chunkIndex',
+        'chunkCount',
+        'byteLength',
+        'sha256',
+        'data',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'id',
+        'screenshotId',
+        'taskId',
+        'ownerId',
+        'chunkIndex',
+        'chunkCount',
+        'byteLength',
+        'sha256',
+        'data',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.id == chunkId
+      && isValidId(data.id)
+      && data.screenshotId == screenshotId
+      && isValidId(data.screenshotId)
+      && data.taskId == taskId
+      && isValidId(data.taskId)
+      && data.ownerId == userId
+      && isValidId(data.ownerId)
+      && data.chunkCount is number && data.chunkCount >= 1 && data.chunkCount <= 64
+      && data.chunkIndex is number && data.chunkIndex >= 0 && data.chunkIndex < data.chunkCount
+      && data.byteLength is number && data.byteLength >= 1 && data.byteLength <= 409600
+      && isValidSha256(data.sha256)
+      && data.data is bytes && data.data.size() > 0 && data.data.size() <= 409600 && data.data.size() == data.byteLength
+      && data.createdAt is timestamp
       && data.updatedAt is timestamp;
     }
 
@@ -537,9 +646,9 @@ service cloud.firestore {
             && isValidId(taskId)
             && isValidId(stepId)
             && isVerifiedOwner(userId)
-            && exists(/databases/$(database)/documents/users/$(userId)/tasks/$(taskId))
             && isValidTaskStep(incoming(), userId, taskId)
-            && incoming().updatedAt == request.time;
+            && incoming().updatedAt == request.time
+            && exists(/databases/$(database)/documents/users/$(userId)/tasks/$(taskId));
 
           allow update: if isValidId(userId)
             && isValidId(taskId)
@@ -552,6 +661,100 @@ service cloud.firestore {
             && incoming().updatedAt == request.time;
 
           allow delete: if isValidId(userId) && isValidId(taskId) && isValidId(stepId) && isVerifiedOwner(userId);
+        }
+
+        match /screenshots/{screenshotId} {
+          allow get: if isValidId(userId) && isValidId(taskId) && isValidId(screenshotId) && isVerifiedOwner(userId);
+          allow list: if isVerifiedOwner(userId)
+            && resource.data.ownerId == request.auth.uid
+            && resource.data.taskId == taskId;
+
+          allow create: if isValidId(userId)
+            && isValidId(taskId)
+            && isValidId(screenshotId)
+            && isVerifiedOwner(userId)
+            && isValidScreenshot(incoming(), userId, taskId, screenshotId)
+            && incoming().uploadStatus == 'uploading'
+            && incoming().uploadedChunks == 0
+            && incoming().createdAt == request.time
+            && incoming().updatedAt == request.time
+            && exists(/databases/$(database)/documents/users/$(userId)/tasks/$(taskId));
+
+          allow update: if isValidId(userId)
+            && isValidId(taskId)
+            && isValidId(screenshotId)
+            && isVerifiedOwner(userId)
+            && isValidScreenshot(incoming(), userId, taskId, screenshotId)
+            && incoming().id == existing().id
+            && incoming().taskId == existing().taskId
+            && incoming().ownerId == existing().ownerId
+            && incoming().filename == existing().filename
+            && incoming().createdAtIso == existing().createdAtIso
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && (
+              (incoming().uploadStatus == 'complete'
+                && incoming().uploadedChunks == incoming().chunkCount
+                && incoming().diff(existing()).affectedKeys().hasOnly(['uploadStatus', 'uploadedChunks', 'updatedAt']))
+              || (incoming().uploadStatus == 'failed'
+                && incoming().diff(existing()).affectedKeys().hasOnly(['uploadStatus', 'uploadedChunks', 'updatedAt']))
+              || (incoming().uploadStatus == 'uploading'
+                && incoming().uploadedChunks == 0
+                && incoming().diff(existing()).affectedKeys().hasOnly([
+                  'stepIndex',
+                  'mimeType',
+                  'originalSize',
+                  'chunkSize',
+                  'chunkCount',
+                  'sha256',
+                  'uploadStatus',
+                  'uploadedChunks',
+                  'updatedAt'
+                ]))
+            );
+
+          allow delete: if isValidId(userId) && isValidId(taskId) && isValidId(screenshotId) && isVerifiedOwner(userId);
+
+          match /chunks/{chunkId} {
+            allow get: if isValidId(userId) && isValidId(taskId) && isValidId(screenshotId) && isValidId(chunkId) && isVerifiedOwner(userId);
+            allow list: if isVerifiedOwner(userId)
+              && resource.data.ownerId == request.auth.uid
+              && resource.data.taskId == taskId
+              && resource.data.screenshotId == screenshotId;
+
+            allow create: if isValidId(userId)
+              && isValidId(taskId)
+              && isValidId(screenshotId)
+              && isValidId(chunkId)
+              && isVerifiedOwner(userId)
+              && isValidScreenshotChunk(incoming(), userId, taskId, screenshotId, chunkId)
+              && incoming().createdAt == request.time
+              && incoming().updatedAt == request.time
+              && exists(/databases/$(database)/documents/users/$(userId)/tasks/$(taskId)/screenshots/$(screenshotId));
+
+            allow update: if isValidId(userId)
+              && isValidId(taskId)
+              && isValidId(screenshotId)
+              && isValidId(chunkId)
+              && isVerifiedOwner(userId)
+              && isValidScreenshotChunk(incoming(), userId, taskId, screenshotId, chunkId)
+              && incoming().id == existing().id
+              && incoming().screenshotId == existing().screenshotId
+              && incoming().taskId == existing().taskId
+              && incoming().ownerId == existing().ownerId
+              && incoming().createdAt == existing().createdAt
+              && incoming().updatedAt == request.time
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'chunkIndex',
+                'chunkCount',
+                'byteLength',
+                'sha256',
+                'data',
+                'updatedAt'
+              ]);
+
+            allow delete: if isValidId(userId) && isValidId(taskId) && isValidId(screenshotId) && isValidId(chunkId) && isVerifiedOwner(userId);
+          }
         }
       }
 

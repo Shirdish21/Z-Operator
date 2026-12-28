@@ -16,12 +16,17 @@ import {
   MessageSquarePlus,
   ShieldCheck,
   ExternalLink,
+  Cloud,
+  CloudOff,
+  RefreshCw,
 } from "lucide-react";
+import { apiFetch } from "../api.js";
 import TaskInput from "../components/TaskInput.jsx";
 import Timeline from "../components/Timeline.jsx";
 import ReportPanel from "../components/ReportPanel.jsx";
 import StatusBadge from "../components/StatusBadge.jsx";
 import GlowCard from "../components/GlowCard.jsx";
+import VoiceMicButton from "../components/VoiceMicButton.jsx";
 
 const DEFAULT_TASK_TIMEOUT_MS = 600_000;
 
@@ -48,6 +53,7 @@ export default function WorkspaceView({
   reports,
   isSubmitting,
   decisionSubmitting = false,
+  interventionSubmitting = false,
   errorMessage,
   onRunTask,
   onPause,
@@ -56,24 +62,28 @@ export default function WorkspaceView({
   onTakeover,
   onReturnControl,
   onDecision,
+  onInterventionAction,
   onRerun,
   onOpenSessions,
   onReportsGenerated,
   onSendAdditionalInstruction,
   accessNotice = null,
+  cloudSyncStatus = "local_only",
   onStartGoogleHandoff,
 }) {
   const isTerminal = Boolean(
-    task && ["completed", "partial", "failed", "cancelled"].includes(task.status)
+    task && ["completed", "partial", "blocked", "failed", "cancelled"].includes(task.status)
   );
   const isRunning = Boolean(
     task && ["planning", "running", "resuming"].includes(task.status)
   );
   const isWaitingApproval = task?.status === "waiting_for_approval";
   const isAwaitingDecision = task?.status === "awaiting_decision";
+  const isNeedsUserAction = task?.status === "needs_user_action";
   const isPaused = task?.status === "paused";
   const isInFlight = Boolean(
-    !isTerminal && (isRunning || isWaitingApproval || isAwaitingDecision || isPaused)
+    !isTerminal &&
+      (isRunning || isWaitingApproval || isAwaitingDecision || isNeedsUserAction || isPaused)
   );
   const hasLiveSession = Boolean(task?.session_id) && !isTerminal;
   const isManual = Boolean(task?.manual_takeover) && !isTerminal;
@@ -85,6 +95,15 @@ export default function WorkspaceView({
   const [extraError, setExtraError] = useState("");
   const [handoffBusy, setHandoffBusy] = useState(false);
   const [handoffStatus, setHandoffStatus] = useState("");
+  const [taskShotsMeta, setTaskShotsMeta] = useState(null);
+  const [shotSyncBusy, setShotSyncBusy] = useState(false);
+  const [shotSyncMessage, setShotSyncMessage] = useState("");
+  const [shotSyncError, setShotSyncError] = useState("");
+  const [interventionNote, setInterventionNote] = useState("");
+
+  useEffect(() => {
+    setInterventionNote("");
+  }, [task?.pending_intervention?.id]);
 
   const effectiveAccessMethod =
     accessNotice?.method ||
@@ -148,6 +167,54 @@ export default function WorkspaceView({
     return () => clearInterval(id);
   }, [isInFlight, task?.id]);
 
+  useEffect(() => {
+    if (!task?.id) {
+      setTaskShotsMeta(null);
+      return;
+    }
+    let cancelled = false;
+    apiFetch(`/api/tasks/${encodeURIComponent(task.id)}/screenshots`)
+      .then((res) => {
+        if (!cancelled) setTaskShotsMeta(res);
+      })
+      .catch(() => {
+        if (!cancelled) setTaskShotsMeta(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [task?.id, task?.status, steps.length, cloudSyncStatus]);
+
+  const handleSyncTaskScreenshots = async () => {
+    if (!task?.id || shotSyncBusy) return;
+    setShotSyncBusy(true);
+    setShotSyncError("");
+    setShotSyncMessage("");
+    try {
+      const res = await apiFetch("/api/screenshots/migrate", {
+        method: "POST",
+        body: { force: false },
+      });
+      const refreshed = await apiFetch(`/api/tasks/${encodeURIComponent(task.id)}/screenshots`);
+      setTaskShotsMeta(refreshed);
+      if (res?.halted_reason || (res?.failed || 0) > 0) {
+        setShotSyncError(
+          res?.halted_reason || `${res.failed} screenshot(s) failed to sync to Cloud Firestore.`
+        );
+      } else {
+        setShotSyncMessage(
+          res?.migrated > 0
+            ? `Synced ${res.migrated} screenshot(s) to Cloud Firestore.`
+            : "All cached screenshots are already synced to Cloud Firestore."
+        );
+      }
+    } catch (err) {
+      setShotSyncError(err?.message || "Failed syncing screenshots to Cloud Firestore.");
+    } finally {
+      setShotSyncBusy(false);
+    }
+  };
+
   const startedAtMs = task?.started_at
     ? Date.parse(task.started_at)
     : task?.created_at
@@ -162,6 +229,7 @@ export default function WorkspaceView({
   const remainingMs =
     liveElapsedMs !== null ? Math.max(0, configuredTimeoutMs - liveElapsedMs) : null;
   const pendingDecision = isAwaitingDecision ? task?.pending_decision : null;
+  const pendingIntervention = !isTerminal && !isManual ? task?.pending_intervention : null;
 
   return (
     <div className="space-y-5">
@@ -234,6 +302,16 @@ export default function WorkspaceView({
                 {isRunning && typeof remainingMs === "number" && (
                   <span className="font-mono tabular-nums text-white">
                     Remaining: {formatDuration(remainingMs)}
+                  </span>
+                )}
+                {task.status === "resuming" && (
+                  <span className="font-mono text-[#93C5FD]">
+                    Resuming execution &amp; re-verifying obstacles...
+                  </span>
+                )}
+                {isNeedsUserAction && !isManual && (
+                  <span className="font-mono text-[#FDE68A]">
+                    Paused awaiting your action (browser session preserved)
                   </span>
                 )}
                 {isAwaitingDecision && (
@@ -314,7 +392,7 @@ export default function WorkspaceView({
                   Cancel
                 </button>
               )}
-              {!isRunning && !isWaitingApproval && !isAwaitingDecision && (
+              {!isRunning && !isWaitingApproval && !isAwaitingDecision && !isNeedsUserAction && (
                 <button
                   type="button"
                   onClick={() => onRerun(task.id)}
@@ -418,6 +496,152 @@ export default function WorkspaceView({
               </div>
             </div>
           )}
+
+          {(pendingIntervention || (isNeedsUserAction && !isManual)) && (() => {
+            const pi = pendingIntervention || {
+              obstacle_kind: "navigation_interrupted",
+              title: "Human Intervention Required",
+              explanation:
+                "Autonomous execution paused because this task needs your guidance before continuing.",
+              unfinished_action: "Resume interrupted step",
+              completed_summary: [],
+              remaining_summary: [],
+              available_actions: ["retry", "stop_task"],
+              recommended_action: "retry",
+            };
+            const available = Array.isArray(pi.available_actions) && pi.available_actions.length > 0
+              ? pi.available_actions
+              : ["retry", "stop_task"];
+            const ACTION_META = {
+              take_over_browser: {
+                label: "Take Over Browser",
+                cls: "btn-primary",
+              },
+              continue_automatically: {
+                label: "Continue Automatically",
+                cls: "btn-success",
+              },
+              retry: {
+                label: "Retry Step",
+                cls: "btn-secondary",
+              },
+              finish_partial: {
+                label: "Finish with Partial Results",
+                cls: "btn-warning",
+              },
+              stop_task: {
+                label: "Stop Task",
+                cls: "btn-destructive",
+              },
+            };
+            return (
+              <div
+                data-testid="human-intervention-panel"
+                className="mt-4 rounded-xl border border-[#F59E0B]/50 bg-[#000000]/65 p-4 space-y-3.5 shadow-[0_0_24px_rgba(245,158,11,0.12)]"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="inline-flex items-center gap-1 rounded-md border border-[#F59E0B]/50 bg-[#F59E0B]/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[#FDE68A]">
+                        <AlertTriangle className="h-3 w-3" />
+                        {String(pi.obstacle_kind || "obstacle").replace(/_/g, " ")}
+                      </span>
+                      <span className="text-[10px] font-mono text-[#A3A3A3]">
+                        Waiting for your action
+                      </span>
+                    </div>
+                    <h3 className="text-sm font-semibold text-white">{pi.title}</h3>
+                  </div>
+                  {pi.target_url && (
+                    <span className="max-w-xs truncate rounded-md border border-[#525252]/50 bg-[#000000]/60 px-2 py-0.5 font-mono text-[10px] text-[#93C5FD]">
+                      {pi.target_url}
+                    </span>
+                  )}
+                </div>
+
+                <p className="text-xs leading-relaxed text-[#E5E5E5]">{pi.explanation}</p>
+
+                {pi.unfinished_action && (
+                  <div className="rounded-lg border border-[#525252]/50 bg-[#000000]/50 px-3 py-2 text-xs">
+                    <span className="font-semibold text-[#FCD34D]">Unfinished step: </span>
+                    <span className="text-white">{pi.unfinished_action}</span>
+                  </div>
+                )}
+
+                {((Array.isArray(pi.completed_summary) && pi.completed_summary.length > 0) ||
+                  (Array.isArray(pi.remaining_summary) && pi.remaining_summary.length > 0)) && (
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-3">
+                      <p className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
+                        Completed So Far
+                      </p>
+                      {Array.isArray(pi.completed_summary) && pi.completed_summary.length > 0 ? (
+                        <ul className="space-y-1 text-[11px] text-white">
+                          {pi.completed_summary.map((line, i) => (
+                            <li key={i}>• {line}</li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <p className="text-[11px] text-[#A3A3A3]">
+                          Browser navigated cleanly before obstacle.
+                        </p>
+                      )}
+                    </div>
+                    <div className="rounded-lg border border-amber-500/30 bg-amber-500/5 p-3">
+                      <p className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-amber-300">
+                        Remaining Work
+                      </p>
+                      {Array.isArray(pi.remaining_summary) && pi.remaining_summary.length > 0 ? (
+                        <ul className="space-y-1 text-[11px] text-white">
+                          {pi.remaining_summary.map((line, i) => (
+                            <li key={i}>• {line}</li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <p className="text-[11px] text-[#A3A3A3]">
+                          Resume remaining plan after obstacle clears.
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                <div className="space-y-2.5 pt-1">
+                  <input
+                    type="text"
+                    value={interventionNote}
+                    onChange={(e) => setInterventionNote(e.target.value)}
+                    disabled={interventionSubmitting}
+                    maxLength={1000}
+                    placeholder="Optional note for the agent when resuming (e.g., solved captcha, use next field)..."
+                    className="w-full rounded-xl border border-[#525252]/60 bg-[#000000]/70 px-3 py-2 text-xs text-white placeholder-[#A3A3A3]/60 outline-none focus:border-[#3B82F6]"
+                  />
+                  <div className="flex flex-wrap items-center gap-2">
+                    {available.map((act) => {
+                      const meta = ACTION_META[act] || { label: act.replace(/_/g, " "), cls: "btn-secondary" };
+                      const isRecommended = pi.recommended_action === act;
+                      return (
+                        <button
+                          key={act}
+                          type="button"
+                          disabled={interventionSubmitting}
+                          onClick={() =>
+                            onInterventionAction && onInterventionAction(act, interventionNote.trim())
+                          }
+                          className={`${meta.cls} px-3.5 py-2 text-xs font-semibold whitespace-nowrap disabled:opacity-50 ${
+                            isRecommended ? "ring-1 ring-white/40" : ""
+                          }`}
+                        >
+                          {meta.label}
+                          {isRecommended ? " (Recommended)" : ""}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
 
           {pendingDecision && (
             <div
@@ -525,6 +749,75 @@ export default function WorkspaceView({
         </GlowCard>
       )}
 
+      {task && (taskShotsMeta?.screenshots?.length > 0 || steps.some((s) => s.screenshot_path)) && (() => {
+        const items = taskShotsMeta?.screenshots || [];
+        const totalShots = items.length || steps.filter((s) => s.screenshot_path).length;
+        const syncedShots = items.filter((i) => i.cloud_status === "synced").length;
+        const failedShots = items.filter(
+          (i) => i.cloud_status === "failed" || i.cloud_status === "quota_exceeded"
+        );
+        const pendingShots = items.filter(
+          (i) => i.cloud_status === "pending" || i.cloud_status === "local_only" || i.cloud_status === "uploading"
+        ).length;
+        const totalChunks = items.reduce((acc, i) => acc + (i.cloud_chunk_count || 0), 0);
+        const allSynced = totalShots > 0 && syncedShots === totalShots && failedShots.length === 0;
+
+        return (
+          <GlowCard className="px-4 py-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                {failedShots.length > 0 ? (
+                  <CloudOff className="h-4 w-4 text-rose-400" />
+                ) : (
+                  <Cloud className={`h-4 w-4 ${allSynced ? "text-emerald-400" : "text-[#93C5FD]"}`} />
+                )}
+                <span className="font-semibold text-white">Cloud Screenshot Storage</span>
+                <span className="font-mono text-[11px] text-[#A3A3A3]">
+                  {syncedShots}/{totalShots} synced to Firestore
+                  {totalChunks > 0 ? ` (${totalChunks} chunk${totalChunks === 1 ? "" : "s"})` : ""}
+                </span>
+                {failedShots.length > 0 && (
+                  <span className="font-mono text-[11px] text-rose-300">
+                    • {failedShots.length} failed
+                  </span>
+                )}
+                {pendingShots > 0 && (
+                  <span className="font-mono text-[11px] text-amber-300">
+                    • {pendingShots} pending/local
+                  </span>
+                )}
+              </div>
+              {(!allSynced || !taskShotsMeta?.firebase_session_active) && (
+                <button
+                  type="button"
+                  disabled={shotSyncBusy}
+                  onClick={handleSyncTaskScreenshots}
+                  className="btn-secondary px-3 py-1 text-[11px] font-medium disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3 w-3 ${shotSyncBusy ? "animate-spin" : ""}`} />
+                  {shotSyncBusy
+                    ? "Syncing..."
+                    : failedShots.length > 0
+                      ? "Retry Failed Sync"
+                      : "Sync to Firestore"}
+                </button>
+              )}
+            </div>
+            {shotSyncError && (
+              <p className="mt-1.5 text-[11px] text-rose-300">{shotSyncError}</p>
+            )}
+            {!shotSyncError && failedShots.length > 0 && failedShots[0]?.cloud_error && (
+              <p className="mt-1.5 text-[11px] text-rose-300">
+                Last error: {failedShots[0].cloud_error}
+              </p>
+            )}
+            {shotSyncMessage && (
+              <p className="mt-1.5 text-[11px] text-emerald-300">{shotSyncMessage}</p>
+            )}
+          </GlowCard>
+        );
+      })()}
+
       <Timeline steps={steps} />
 
       {task && (
@@ -533,6 +826,8 @@ export default function WorkspaceView({
           reportJson={task.report_json}
           reports={reports}
           extractedRecords={task.extracted_records}
+          verification={task.verification}
+          interventionHistory={task.intervention_history}
           onReportsGenerated={onReportsGenerated}
         />
       )}
@@ -599,8 +894,26 @@ export default function WorkspaceView({
                 onChange={(e) => setExtraInstruction(e.target.value)}
                 disabled={extraSending}
                 maxLength={2000}
-                placeholder="Send extra guidance while the task is running (e.g., prefer black color, check size 9)..."
+                placeholder="Type or speak extra guidance while the task is running (Tamil / English / Tanglish)..."
                 className="min-w-0 flex-1 rounded-xl border border-[#525252]/60 bg-[#000000]/70 px-3.5 py-2 text-xs text-white placeholder-[#A3A3A3]/60 outline-none transition focus:border-[#3B82F6]"
+              />
+              <VoiceMicButton
+                taskId={task.id}
+                disabled={extraSending}
+                onError={(msg) => {
+                  setExtraFeedback("");
+                  setExtraError(msg);
+                }}
+                onTranscript={(text, meta) => {
+                  setExtraError("");
+                  setExtraInstruction((prev) => (prev.trim() ? `${prev.trim()} ${text}` : text));
+                  const flagged = Boolean(meta?.intent?.needs_clarification);
+                  setExtraFeedback(
+                    flagged
+                      ? "Voice transcribed — please review the flagged words before clicking Send."
+                      : `Voice ready (${meta?.detected_language || "detected"}). Review and click Send.`
+                  );
+                }}
               />
               <button
                 type="submit"

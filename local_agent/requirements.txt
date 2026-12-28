@@ -1,0 +1,16 @@
+# Z-Operator Windows Local Computer Agent (Local-Only Python Dependencies)
+# Cloud deployment does NOT install or depend on this file.
+
+fastapi>=0.115.0,<1.0.0
+uvicorn[standard]>=0.32.0,<1.0.0
+pydantic>=2.9.0,<3.0.0
+python-dotenv>=1.0.1,<2.0.0
+
+# Optional Windows desktop automation dependencies.
+# Install these locally only when implementing the corresponding provider in providers/:
+# mss>=9.0.1                # Fast multi-monitor desktop screenshots
+# Pillow>=11.0.0            # PNG/JPEG encoding and resizing
+# pyautogui>=0.9.54         # Mouse & keyboard input automation
+# psutil>=6.1.0             # Process/application inspection
+# pygetwindow>=0.0.9        # Window focus/title lookup on Windows
+# pycaw>=20240210           # Windows Core Audio volume/mute controls

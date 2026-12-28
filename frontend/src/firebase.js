@@ -9,6 +9,7 @@ import {
 } from "firebase/auth";
 import { getFirestore, doc, getDocFromServer } from "firebase/firestore";
 import firebaseConfig from "../../firebase-applet-config.json";
+import { registerFirebaseTokenProvider } from "./api.js";
 
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 
@@ -59,5 +60,7 @@ export async function getCurrentFirebaseIdToken(forceRefresh = false) {
     return null;
   }
 }
+
+registerFirebaseTokenProvider(getCurrentFirebaseIdToken);
 
 export { firebaseConfig };

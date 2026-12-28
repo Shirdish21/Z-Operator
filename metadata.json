@@ -1,7 +1,7 @@
 {
   "name": "Z-Operator",
   "description": "Autonomous browser agent console powered by Gemini with human-in-the-loop approval gates, live step timeline, screenshot previews, and structured JSON reports.",
-  "requestFramePermissions": [],
+  "requestFramePermissions": ["microphone"],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
   ]

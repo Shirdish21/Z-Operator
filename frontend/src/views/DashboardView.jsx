@@ -42,9 +42,19 @@ export default function DashboardView({ onNavigate, onOpenTask, cloudSyncStatus 
   const stats = [
     { label: "Total Tasks", value: counts.total_tasks ?? 0, icon: Activity, color: "text-blue-400" },
     { label: "Active / Running", value: counts.running_tasks ?? 0, icon: RefreshCw, color: "text-violet-400" },
+    {
+      label: "Needs Action",
+      value: counts.needs_user_action_tasks ?? 0,
+      icon: ShieldAlert,
+      color: "text-amber-300",
+    },
     { label: "Completed", value: counts.completed_tasks ?? 0, icon: CheckCircle2, color: "text-emerald-400" },
-    { label: "Failed", value: counts.failed_tasks ?? 0, icon: XCircle, color: "text-rose-400" },
-    { label: "Pending Approvals", value: counts.pending_approvals ?? 0, icon: ShieldAlert, color: "text-amber-400" },
+    {
+      label: "Blocked / Failed",
+      value: (counts.blocked_tasks ?? 0) + (counts.failed_tasks ?? 0),
+      icon: XCircle,
+      color: "text-rose-400",
+    },
     { label: "Live Sessions", value: counts.active_sessions ?? 0, icon: Monitor, color: "text-blue-400" },
   ];
 

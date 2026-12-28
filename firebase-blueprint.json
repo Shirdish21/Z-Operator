@@ -142,10 +142,12 @@
             "running",
             "waiting_for_approval",
             "awaiting_decision",
+            "needs_user_action",
             "paused",
             "resuming",
             "completed",
             "partial",
+            "blocked",
             "failed",
             "cancelled"
           ]
@@ -223,6 +225,12 @@
         },
         "verification": {
           "type": "object"
+        },
+        "pendingIntervention": {
+          "type": "object"
+        },
+        "interventionHistory": {
+          "type": "array"
         },
         "createdAt": {
           "type": "string",
@@ -613,6 +621,165 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "Screenshot": {
+      "title": "Screenshot",
+      "description": "Cloud screenshot metadata linking to ordered 400 KB binary chunks in Firestore.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "taskId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "stepIndex": {
+          "type": "number"
+        },
+        "filename": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "mimeType": {
+          "type": "string",
+          "enum": ["image/png", "image/jpeg", "image/webp"]
+        },
+        "originalSize": {
+          "type": "number"
+        },
+        "chunkSize": {
+          "type": "number"
+        },
+        "chunkCount": {
+          "type": "number"
+        },
+        "sha256": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "uploadStatus": {
+          "type": "string",
+          "enum": ["uploading", "complete", "failed"]
+        },
+        "uploadedChunks": {
+          "type": "number"
+        },
+        "createdAtIso": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "taskId",
+        "ownerId",
+        "stepIndex",
+        "filename",
+        "mimeType",
+        "originalSize",
+        "chunkSize",
+        "chunkCount",
+        "sha256",
+        "uploadStatus",
+        "uploadedChunks",
+        "createdAtIso",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ScreenshotChunk": {
+      "title": "ScreenshotChunk",
+      "description": "Ordered binary chunk (~400 KB max) belonging to a user task screenshot.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "screenshotId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "taskId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "chunkIndex": {
+          "type": "number"
+        },
+        "chunkCount": {
+          "type": "number"
+        },
+        "byteLength": {
+          "type": "number"
+        },
+        "sha256": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "data": {
+          "type": "string",
+          "format": "byte"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "screenshotId",
+        "taskId",
+        "ownerId",
+        "chunkIndex",
+        "chunkCount",
+        "byteLength",
+        "sha256",
+        "data",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -631,6 +798,14 @@
     "/users/{userId}/tasks/{taskId}/steps/{stepId}": {
       "schema": { "$ref": "#/entities/TaskStep" },
       "description": "Execution timeline steps for a specific task owned by userId."
+    },
+    "/users/{userId}/tasks/{taskId}/screenshots/{screenshotId}": {
+      "schema": { "$ref": "#/entities/Screenshot" },
+      "description": "Chunked screenshot metadata documents for a task owned by userId."
+    },
+    "/users/{userId}/tasks/{taskId}/screenshots/{screenshotId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/ScreenshotChunk" },
+      "description": "Ordered 400 KB binary chunks for a task screenshot owned by userId."
     },
     "/users/{userId}/reports/{reportId}": {
       "schema": { "$ref": "#/entities/Report" },

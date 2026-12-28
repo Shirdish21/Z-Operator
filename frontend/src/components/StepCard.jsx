@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { X, AlertTriangle, Globe, Wrench } from "lucide-react";
+import { X, AlertTriangle, Globe, Wrench, Cloud, CloudOff, Loader2 } from "lucide-react";
 import GlowCard from "./GlowCard.jsx";
 import AuthImage from "./AuthImage.jsx";
 
@@ -22,8 +22,78 @@ const STATUS_DOTS = {
   cancelled: "bg-[#525252]",
 };
 
+function getScreenshotSyncBadge(step, shotStatus, shotMeta) {
+  const effectiveStatus = shotMeta?.cloudStatus || step.screenshot_cloud_status || null;
+  const chunks = shotMeta?.chunkCount || step.screenshot_chunk_count || null;
+  const retrievedFromCloud = shotMeta?.source === "firestore";
+
+  if (retrievedFromCloud) {
+    return {
+      label: chunks ? `Cloud Restored (${chunks}c)` : "Cloud Restored",
+      cls: "border-blue-500/40 bg-blue-500/15 text-blue-200",
+      icon: Cloud,
+      title: `Reconstructed & SHA-256 verified from Cloud Firestore${chunks ? ` (${chunks} chunk${chunks > 1 ? "s" : ""})` : ""}`,
+    };
+  }
+  if (effectiveStatus === "synced") {
+    return {
+      label: chunks ? `Firestore (${chunks}c)` : "Firestore Synced",
+      cls: "border-emerald-500/40 bg-emerald-500/10 text-emerald-300",
+      icon: Cloud,
+      title: `Permanently backed up in Cloud Firestore${chunks ? ` (${chunks} chunk${chunks > 1 ? "s" : ""})` : ""}`,
+    };
+  }
+  if (effectiveStatus === "uploading") {
+    return {
+      label: "Uploading...",
+      cls: "border-blue-500/40 bg-blue-500/10 text-blue-300",
+      icon: Loader2,
+      spin: true,
+      title: "Uploading chunked image to Cloud Firestore",
+    };
+  }
+  if (effectiveStatus === "quota_exceeded") {
+    return {
+      label: "Quota Limited",
+      cls: "border-amber-500/40 bg-amber-500/10 text-amber-300",
+      icon: CloudOff,
+      title: step.screenshot_cloud_error || "Firestore quota reached; saved in local cache",
+    };
+  }
+  if (effectiveStatus === "failed") {
+    return {
+      label: "Sync Failed",
+      cls: "border-rose-500/40 bg-rose-500/10 text-rose-300",
+      icon: CloudOff,
+      title: step.screenshot_cloud_error || "Cloud Firestore upload failed; cached locally",
+    };
+  }
+  if (effectiveStatus === "pending") {
+    return {
+      label: "Sync Pending",
+      cls: "border-amber-500/35 bg-amber-500/10 text-amber-200",
+      icon: Cloud,
+      title: "Queued for Cloud Firestore upload",
+    };
+  }
+  if (effectiveStatus === "local_only") {
+    return {
+      label: "Local Cache",
+      cls: "border-[#525252]/50 bg-[#000000]/50 text-[#A3A3A3]",
+      icon: CloudOff,
+      title: "Stored in local cache only (sign in with Google for Cloud Firestore sync)",
+    };
+  }
+  if (shotStatus === "missing" || shotStatus === "error") {
+    return null;
+  }
+  return null;
+}
+
 export default function StepCard({ step }) {
   const [showFullShot, setShowFullShot] = useState(false);
+  const [shotStatus, setShotStatus] = useState("loading");
+  const [shotMeta, setShotMeta] = useState(null);
 
   const badgeClass =
     ACTION_BADGES[step.action_type] ||
@@ -31,6 +101,7 @@ export default function StepCard({ step }) {
   const dotClass = STATUS_DOTS[step.status] || "bg-[#525252]";
   const isPaused = step.status === "paused";
   const hasShot = Boolean(step.screenshot_base64 || step.screenshot_path);
+  const syncBadge = hasShot ? getScreenshotSyncBadge(step, shotStatus, shotMeta) : null;
 
   return (
     <>
@@ -68,6 +139,17 @@ export default function StepCard({ step }) {
                 <span className="text-[11px] capitalize text-[#A3A3A3]">
                   {step.status}
                 </span>
+                {syncBadge && (
+                  <span
+                    title={syncBadge.title}
+                    className={`inline-flex items-center gap-1 rounded-lg border px-1.5 py-0.5 font-mono text-[10px] ${syncBadge.cls}`}
+                  >
+                    <syncBadge.icon
+                      className={`h-2.5 w-2.5 ${syncBadge.spin ? "animate-spin" : ""}`}
+                    />
+                    {syncBadge.label}
+                  </span>
+                )}
                 {typeof step.duration_ms === "number" && (
                   <span className="ml-auto font-mono text-[11px] text-[#A3A3A3]">
                     {step.duration_ms < 1000
@@ -113,19 +195,41 @@ export default function StepCard({ step }) {
               <div className="shrink-0">
                 <button
                   type="button"
-                  onClick={() => setShowFullShot(true)}
-                  className="group relative block overflow-hidden rounded-xl border border-[#525252]/50 bg-[#000000]/60 transition hover:border-[#3B82F6]/60 hover:shadow-[0_0_15px_rgba(59,130,246,0.2)]"
-                  title="Click to inspect full screenshot"
+                  disabled={shotStatus !== "loaded"}
+                  onClick={() => {
+                    if (shotStatus === "loaded") setShowFullShot(true);
+                  }}
+                  className={`group relative block overflow-hidden rounded-xl border border-[#525252]/50 bg-[#000000]/60 transition ${
+                    shotStatus === "loaded"
+                      ? "hover:border-[#3B82F6]/60 hover:shadow-[0_0_15px_rgba(59,130,246,0.2)] cursor-pointer"
+                      : "cursor-default"
+                  }`}
+                  title={
+                    shotStatus === "loaded"
+                      ? "Click to inspect full screenshot"
+                      : shotMeta?.errorMessage || "Screenshot unavailable"
+                  }
                 >
                   <AuthImage
                     src={step.screenshot_path}
                     base64={step.screenshot_base64}
                     alt={`Step ${step.step_index} browser capture`}
-                    className="h-20 w-36 object-cover object-top transition duration-200 group-hover:scale-105"
+                    compact
+                    onStatusChange={(st, meta) => {
+                      setShotStatus(st);
+                      if (meta) setShotMeta(meta);
+                    }}
+                    className={
+                      shotStatus === "loaded"
+                        ? "h-20 w-36 object-cover object-top transition duration-200 group-hover:scale-105"
+                        : "h-20 w-36"
+                    }
                   />
-                  <span className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 to-transparent px-2 py-0.5 text-[9px] font-medium text-white opacity-0 transition group-hover:opacity-100">
-                    Inspect PNG
-                  </span>
+                  {shotStatus === "loaded" && (
+                    <span className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 to-transparent px-2 py-0.5 text-[9px] font-medium text-white opacity-0 transition group-hover:opacity-100">
+                      Inspect Image
+                    </span>
+                  )}
                 </button>
               </div>
             )}
@@ -146,10 +250,18 @@ export default function StepCard({ step }) {
               className="relative max-h-[90vh] max-w-5xl overflow-hidden rounded-2xl border border-[#525252]/50 bg-[#262626] p-3 shadow-2xl"
               onClick={(e) => e.stopPropagation()}
             >
-              <div className="mb-2 flex items-center justify-between px-2 py-1">
-                <span className="font-mono text-xs text-white">
-                  Step #{step.step_index} — {step.url || "Browser Capture"}
-                </span>
+              <div className="mb-2 flex items-center justify-between gap-3 px-2 py-1">
+                <div className="min-w-0 flex-1">
+                  <span className="font-mono text-xs text-white">
+                    Step #{step.step_index} — {step.url || "Browser Capture"}
+                  </span>
+                  {(shotMeta?.sha256 || syncBadge) && (
+                    <p className="mt-0.5 font-mono text-[10px] text-[#A3A3A3]">
+                      {syncBadge ? `${syncBadge.label}` : ""}
+                      {shotMeta?.sha256 ? ` • SHA-256: ${shotMeta.sha256.slice(0, 16)}…` : ""}
+                    </p>
+                  )}
+                </div>
                 <button
                   type="button"
                   onClick={() => setShowFullShot(false)}
@@ -171,4 +283,3 @@ export default function StepCard({ step }) {
     </>
   );
 }
-

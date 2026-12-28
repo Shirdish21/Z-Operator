@@ -3,19 +3,100 @@ export type TaskStatus =
   | "running"
   | "waiting_for_approval"
   | "awaiting_decision"
+  | "needs_user_action"
   | "paused"
   | "resuming"
   | "completed"
   | "partial"
+  | "blocked"
   | "failed"
   | "cancelled";
 
 export const TERMINAL_TASK_STATUSES: ReadonlySet<TaskStatus> = new Set([
   "completed",
   "partial",
+  "blocked",
   "failed",
   "cancelled",
 ]);
+
+export type ObstacleKind =
+  | "captcha"
+  | "login_required"
+  | "google_oauth_handoff"
+  | "mfa_otp"
+  | "popup_overlay"
+  | "dialog_prompt"
+  | "payment_confirmation"
+  | "permission_request"
+  | "website_error"
+  | "bot_protection"
+  | "missing_element"
+  | "download_failed"
+  | "navigation_interrupted"
+  | "unexpected_page_state";
+
+export type InterventionAction =
+  | "take_over_browser"
+  | "continue_automatically"
+  | "retry"
+  | "finish_partial"
+  | "stop_task";
+
+export type GoalCategory =
+  | "download"
+  | "extraction"
+  | "form_submission"
+  | "report_generation"
+  | "website_operation"
+  | "navigation_research";
+
+export interface PendingIntervention {
+  id: string;
+  obstacle_kind: ObstacleKind;
+  title: string;
+  explanation: string;
+  unfinished_action: string;
+  completed_summary: string[];
+  remaining_summary: string[];
+  target_url: string | null;
+  screenshot_path: string | null;
+  available_actions: InterventionAction[];
+  recommended_action: InterventionAction;
+  can_finish_partial: boolean;
+  created_at: string;
+}
+
+export interface InterventionEvent {
+  id: string;
+  obstacle_kind: ObstacleKind;
+  title: string;
+  explanation: string;
+  unfinished_action: string;
+  decision: InterventionAction | "return_control" | "cancelled" | "system_recovery" | null;
+  decision_note?: string | null;
+  resolved: boolean;
+  resumed_cleanly?: boolean;
+  created_at: string;
+  resolved_at: string | null;
+}
+
+export interface VerificationRecord {
+  passed: boolean;
+  gate_verified?: boolean;
+  original_objective?: string;
+  goal_category?: GoalCategory;
+  required_outcomes?: string[];
+  completed_requirements?: string[];
+  incomplete_requirements?: string[];
+  verification_method?: string;
+  browser_evidence?: string[];
+  final_decision?: TaskStatus;
+  checks?: Record<string, boolean>;
+  details?: Record<string, unknown>;
+  summary?: string;
+  evidence?: string[];
+}
 
 export type DiscoveryDecisionAction =
   | "continue_searching"
@@ -73,6 +154,9 @@ export interface StepRecord {
   error?: string | null;
   observation_summary?: string | null;
   screenshot_base64?: string | null;
+  screenshot_cloud_status?: ScreenshotCloudStatus | null;
+  screenshot_chunk_count?: number | null;
+  screenshot_cloud_error?: string | null;
 }
 
 export interface ApprovalRecord {
@@ -226,13 +310,9 @@ export interface TaskRecord {
   research_stats?: ResearchStats;
   research_candidates?: ResearchCandidate[];
   pending_decision?: PendingUserDecision | null;
-  verification: {
-    passed: boolean;
-    checks?: Record<string, boolean>;
-    details?: Record<string, unknown>;
-    summary?: string;
-    evidence?: string[];
-  } | null;
+  pending_intervention?: PendingIntervention | null;
+  intervention_history?: InterventionEvent[];
+  verification: VerificationRecord | null;
 }
 
 export interface TaskDetail extends TaskRecord {
@@ -294,6 +374,31 @@ export interface UserSettings {
   updated_at: string;
 }
 
+export type ScreenshotCloudStatus =
+  | "pending"
+  | "uploading"
+  | "synced"
+  | "failed"
+  | "quota_exceeded"
+  | "local_only";
+
+export interface TaskScreenshotMeta {
+  task_id: string;
+  filename: string;
+  step_index: number | null;
+  mime_type: string;
+  size_bytes: number;
+  sha256: string | null;
+  cloud_status: ScreenshotCloudStatus;
+  cloud_provider: string | null;
+  cloud_screenshot_id: string | null;
+  cloud_chunk_count: number | null;
+  cloud_uploaded_at: string | null;
+  cloud_error: string | null;
+  created_at: string;
+  has_local_cache: boolean;
+}
+
 export interface UserRecord {
   id: string;
   email: string;
@@ -301,6 +406,7 @@ export interface UserRecord {
   password_hash: string;
   password_salt: string;
   email_verified: boolean;
+  firebase_uid?: string | null;
   created_at: string;
   updated_at?: string;
 }
@@ -310,6 +416,7 @@ export interface PublicUser {
   email: string;
   display_name: string;
   email_verified: boolean;
+  firebase_uid?: string | null;
   created_at: string;
 }
 
@@ -401,13 +508,7 @@ export interface TaskReport {
   steps: StepRecord[];
   screenshots: string[];
   errors: string[];
-  verification: {
-    passed: boolean;
-    checks?: Record<string, boolean>;
-    details?: Record<string, unknown>;
-    summary?: string;
-    evidence?: string[];
-  };
+  verification: VerificationRecord;
   timings: TaskTimings;
   research_summary?: {
     mode: ResearchMode;

@@ -56,7 +56,7 @@ const NAV_ITEMS = [
   { id: "settings", label: "Settings", icon: Settings },
 ];
 
-const TERMINAL_STATUSES = new Set(["completed", "partial", "failed", "cancelled"]);
+const TERMINAL_STATUSES = new Set(["completed", "partial", "blocked", "failed", "cancelled"]);
 
 export default function App() {
   const [user, setUser] = useState(null);
@@ -74,6 +74,7 @@ export default function App() {
   const [pendingApprovalStep, setPendingApprovalStep] = useState(null);
   const [approvalSubmitting, setApprovalSubmitting] = useState(false);
   const [decisionSubmitting, setDecisionSubmitting] = useState(false);
+  const [interventionSubmitting, setInterventionSubmitting] = useState(false);
   const [isSubmittingTask, setIsSubmittingTask] = useState(false);
   const [workspaceError, setWorkspaceError] = useState("");
   const [accessNotice, setAccessNotice] = useState(null);
@@ -179,6 +180,51 @@ export default function App() {
                         msg.pending_decision !== undefined
                           ? msg.pending_decision
                           : prev.pending_decision,
+                      pending_intervention:
+                        msg.pending_intervention !== undefined
+                          ? msg.pending_intervention
+                          : prev.pending_intervention,
+                      intervention_history:
+                        msg.intervention_history !== undefined
+                          ? msg.intervention_history
+                          : prev.intervention_history,
+                      verification:
+                        msg.verification !== undefined ? msg.verification : prev.verification,
+                    }
+                  : prev
+              );
+            }
+          } else if (msg.type === "intervention_required") {
+            setPendingApproval(null);
+            setPendingApprovalStep(null);
+            if (msg.task) {
+              setActiveTask(msg.task);
+            } else {
+              setActiveTask((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      status: "needs_user_action",
+                      pending_intervention: msg.intervention ?? prev.pending_intervention,
+                      intervention_history:
+                        msg.intervention_history ?? prev.intervention_history,
+                    }
+                  : prev
+              );
+            }
+            void pushTaskSnapshotToCloud(taskId);
+          } else if (msg.type === "intervention_resolved") {
+            if (msg.task) {
+              setActiveTask(msg.task);
+            } else {
+              setActiveTask((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      status: msg.status ?? "resuming",
+                      pending_intervention: null,
+                      intervention_history:
+                        msg.intervention_history ?? prev.intervention_history,
                     }
                   : prev
               );
@@ -234,8 +280,10 @@ export default function App() {
                       ...prev,
                       status: msg.status || "completed",
                       report_json: msg.report ?? prev.report_json,
+                      verification: msg.verification ?? prev.verification,
                       session_id: null,
                       pending_decision: null,
+                      pending_intervention: null,
                     }
                   : prev
               );
@@ -532,6 +580,9 @@ export default function App() {
       setActiveTask(task);
       setActiveView("workspace");
       connectWebSocket(task.id);
+      if (firebaseUidRef.current) {
+        void syncTaskToCloud(firebaseUidRef.current, task);
+      }
     } catch (err) {
       setWorkspaceError(err.message || "Failed to start task.");
     } finally {
@@ -553,6 +604,9 @@ export default function App() {
       setActiveTask(task);
       setActiveView("workspace");
       connectWebSocket(task.id);
+      if (firebaseUidRef.current) {
+        void syncTaskToCloud(firebaseUidRef.current, task);
+      }
     } catch (err) {
       setWorkspaceError(err.message || "Failed to rerun task.");
     }
@@ -589,6 +643,46 @@ export default function App() {
       setWorkspaceError(err.message || "Failed to submit discovery decision.");
     } finally {
       setDecisionSubmitting(false);
+    }
+  };
+
+  const handleInterventionAction = async (action, note = "") => {
+    if (!activeTask) return;
+    setWorkspaceError("");
+    setInterventionSubmitting(true);
+    try {
+      const res = await apiFetch(`/api/tasks/${encodeURIComponent(activeTask.id)}/intervention`, {
+        method: "POST",
+        body: { action, note },
+      });
+      if (res?.rerun_task) {
+        const rerun = res.rerun_task;
+        setPendingApproval(null);
+        setPendingApprovalStep(null);
+        setTaskReports([]);
+        setSteps([]);
+        setAccessNotice(null);
+        setActiveTask(rerun);
+        connectWebSocket(rerun.id);
+        if (firebaseUidRef.current) {
+          void syncTaskToCloud(firebaseUidRef.current, rerun);
+        }
+        return;
+      }
+      if (res?.task) setActiveTask(res.task);
+      if (action === "take_over_browser") {
+        setPendingApproval(null);
+        setPendingApprovalStep(null);
+        setPreferredSessionId(res?.task?.session_id || activeTask.session_id || null);
+        setActiveView("sessions");
+      }
+      if (firebaseUidRef.current && res?.task) {
+        void syncTaskToCloud(firebaseUidRef.current, res.task);
+      }
+    } catch (err) {
+      setWorkspaceError(err.message || `Intervention action ${action} failed.`);
+    } finally {
+      setInterventionSubmitting(false);
     }
   };
 
@@ -835,6 +929,7 @@ export default function App() {
               reports={taskReports}
               isSubmitting={isSubmittingTask}
               decisionSubmitting={decisionSubmitting}
+              interventionSubmitting={interventionSubmitting}
               errorMessage={workspaceError}
               onRunTask={handleRunTask}
               onPause={() => handleTaskAction("pause")}
@@ -843,6 +938,7 @@ export default function App() {
               onTakeover={() => handleTaskAction("takeover")}
               onReturnControl={() => handleTaskAction("return-control")}
               onDecision={handleDiscoveryDecision}
+              onInterventionAction={handleInterventionAction}
               onRerun={handleRerunTask}
               onOpenSessions={() => {
                 setPreferredSessionId(activeTask?.session_id || null);
@@ -859,6 +955,7 @@ export default function App() {
               }}
               onSendAdditionalInstruction={handleSendAdditionalInstruction}
               accessNotice={accessNotice}
+              cloudSyncStatus={cloudSyncStatus}
               onStartGoogleHandoff={async () => {
                 await signInWithGoogle();
               }}
@@ -879,7 +976,7 @@ export default function App() {
             />
           )}
           {activeView === "history" && (
-            <HistoryView onRerunTask={handleRerunTask} />
+            <HistoryView onRerunTask={handleRerunTask} cloudSyncStatus={cloudSyncStatus} />
           )}
           {activeView === "approvals" && (
             <ApprovalCenterView onOpenTask={openTaskInWorkspace} />

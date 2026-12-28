@@ -1,6 +1,24 @@
 const AUTH_STORAGE_KEY = "zop_auth_token";
 
 let authToken = typeof window !== "undefined" ? localStorage.getItem(AUTH_STORAGE_KEY) : null;
+let firebaseTokenProvider = null;
+
+export function registerFirebaseTokenProvider(providerFn) {
+  firebaseTokenProvider = typeof providerFn === "function" ? providerFn : null;
+}
+
+export async function getOptionalFirebaseTokenHeader(existingHeaders = {}) {
+  const hasExisting = Object.keys(existingHeaders).some(
+    (k) => k.toLowerCase() === "x-firebase-id-token"
+  );
+  if (hasExisting || !firebaseTokenProvider) return {};
+  try {
+    const fbToken = await firebaseTokenProvider(false);
+    return fbToken ? { "X-Firebase-Id-Token": fbToken } : {};
+  } catch {
+    return {};
+  }
+}
 
 export function setAuthToken(token) {
   authToken = token || null;
@@ -78,7 +96,8 @@ export function formatReadableHttpError(status, text, contentType = "", endpoint
 }
 
 export async function apiFetch(path, options = {}) {
-  const headers = getAuthHeaders(options.headers || {});
+  const fbExtra = await getOptionalFirebaseTokenHeader(options.headers || {});
+  const headers = getAuthHeaders({ ...fbExtra, ...(options.headers || {}) });
   if (options.body && typeof options.body === "object" && !(options.body instanceof FormData)) {
     headers["Content-Type"] = "application/json";
   }
@@ -186,16 +205,56 @@ export async function downloadProtectedFile(path, fallbackFilename = "report") {
   setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
 }
 
-export async function fetchProtectedBlobUrl(path) {
+export async function fetchProtectedBlobWithMeta(path) {
+  const fbExtra = await getOptionalFirebaseTokenHeader();
   const resp = await fetch(path, {
-    headers: getAuthHeaders(),
+    headers: getAuthHeaders(fbExtra),
     cache: "no-store",
   });
   if (!resp.ok) {
-    throw new Error(`Image fetch failed (${resp.status})`);
+    let detail = "";
+    let errorKind = "";
+    const contentType = resp.headers.get("content-type") || "";
+    if (contentType.toLowerCase().includes("application/json")) {
+      const json = await resp.json().catch(() => null);
+      if (json?.detail) detail = String(json.detail);
+      if (json?.errorKind) errorKind = String(json.errorKind);
+    }
+    const err = new Error(detail || `Image fetch failed (${resp.status})`);
+    err.status = resp.status;
+    err.errorKind = errorKind;
+    throw err;
+  }
+  const contentType = (resp.headers.get("content-type") || "").toLowerCase();
+  if (contentType && !contentType.startsWith("image/")) {
+    const err = new Error("Server returned a non-image response for screenshot.");
+    err.status = resp.status;
+    throw err;
   }
   const blob = await resp.blob();
-  return URL.createObjectURL(blob);
+  if (!blob || blob.size === 0) {
+    const err = new Error("Screenshot response was empty.");
+    err.status = resp.status;
+    throw err;
+  }
+  const chunksRaw = resp.headers.get("x-screenshot-chunks");
+  const parsedChunks = chunksRaw ? Number(chunksRaw) : null;
+  return {
+    url: URL.createObjectURL(blob),
+    meta: {
+      source: resp.headers.get("x-screenshot-source") || "local_cache",
+      cloudStatus: resp.headers.get("x-screenshot-cloud-status") || null,
+      sha256: resp.headers.get("x-screenshot-sha256") || null,
+      chunkCount: Number.isFinite(parsedChunks) && parsedChunks > 0 ? parsedChunks : null,
+      mimeType: contentType || "image/png",
+      sizeBytes: blob.size,
+    },
+  };
+}
+
+export async function fetchProtectedBlobUrl(path) {
+  const { url } = await fetchProtectedBlobWithMeta(path);
+  return url;
 }
 
 export function buildTaskWsUrl(taskId) {

@@ -27,6 +27,7 @@ export function toPublicUser(user: UserRecord): PublicUser {
     email: user.email,
     display_name: user.display_name,
     email_verified: Boolean(user.email_verified),
+    firebase_uid: user.firebase_uid ?? null,
     created_at: user.created_at,
   };
 }
@@ -187,8 +188,15 @@ export function authenticateVerifiedFirebaseUser(input: {
     user = existing;
     if (!existing.email_verified) {
       store.markEmailVerified(existing.id);
-      user = store.getUserById(existing.id) || { ...existing, email_verified: true };
     }
+    if (existing.firebase_uid !== input.uid) {
+      store.setUserFirebaseUid(existing.id, input.uid);
+    }
+    user = store.getUserById(existing.id) || {
+      ...existing,
+      email_verified: true,
+      firebase_uid: input.uid,
+    };
   } else {
     const salt = crypto.randomBytes(16).toString("hex");
     const randomPassword = crypto.randomBytes(32).toString("hex");
@@ -202,6 +210,7 @@ export function authenticateVerifiedFirebaseUser(input: {
       password_salt: salt,
       password_hash: hashPassword(randomPassword, salt),
       email_verified: true,
+      firebase_uid: input.uid,
       created_at: nowIso,
       updated_at: nowIso,
     };

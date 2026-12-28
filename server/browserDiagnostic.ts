@@ -1,15 +1,17 @@
 import {
-  describeChromiumError,
-  launchChromiumBrowser,
-  prepareChromiumRuntime,
-  type LibraryDiagnostics,
-} from "./chromiumRuntime.ts";
+  launchConfiguredBrowser,
+  prepareConfiguredBrowserRuntime,
+} from "./browserRuntimes/index.ts";
+import type { LibraryDiagnostics } from "./chromiumRuntime.ts";
+import type { LocalBrowserDiagnostics } from "./browserRuntimes/localBrowserRuntime.ts";
+import { describeBrowserError, type BrowserRuntimeMode } from "./runtimeConfig.ts";
 import type { Browser, Page } from "playwright-core";
 
-export type { LibraryDiagnostics };
+export type { LibraryDiagnostics, LocalBrowserDiagnostics };
 
 export interface BrowserDiagnosticResult {
   success: boolean;
+  browserRuntime?: BrowserRuntimeMode;
   browserLaunched: boolean;
   browserVersion: string | null;
   navigationSuccessful: boolean;
@@ -22,6 +24,7 @@ export interface BrowserDiagnosticResult {
   errorStage: string | null;
   errorMessage: string | null;
   libraryDiagnostics?: LibraryDiagnostics;
+  localDiagnostics?: LocalBrowserDiagnostics;
 }
 
 const TOTAL_TIMEOUT_MS = 45_000;
@@ -78,13 +81,23 @@ export async function runBrowserDiagnostic(): Promise<BrowserDiagnosticResult> {
 
   const execution = (async () => {
     stage = "prepare_shared_libraries";
-    const runtime = await prepareChromiumRuntime();
-    result.libraryDiagnostics = runtime.diagnostics;
+    const runtime = await prepareConfiguredBrowserRuntime();
+    result.browserRuntime = runtime.mode;
+    if (runtime.mode === "cloud_chromium") {
+      result.libraryDiagnostics = runtime.diagnostics as LibraryDiagnostics;
+    } else {
+      result.localDiagnostics = runtime.diagnostics as LocalBrowserDiagnostics;
+    }
 
     stage = "launch_browser";
-    const launched = await launchChromiumBrowser(LAUNCH_TIMEOUT_MS);
+    const launched = await launchConfiguredBrowser(LAUNCH_TIMEOUT_MS);
     browser = launched.browser;
-    result.libraryDiagnostics = launched.diagnostics;
+    result.browserRuntime = launched.mode;
+    if (launched.mode === "cloud_chromium") {
+      result.libraryDiagnostics = launched.diagnostics as LibraryDiagnostics;
+    } else {
+      result.localDiagnostics = launched.diagnostics as LocalBrowserDiagnostics;
+    }
     result.browserLaunched = true;
     result.browserVersion = browser.version();
 
@@ -221,7 +234,7 @@ export async function runBrowserDiagnostic(): Promise<BrowserDiagnosticResult> {
   } catch (err) {
     result.success = false;
     result.errorStage = stage;
-    result.errorMessage = describeChromiumError(err, result.libraryDiagnostics);
+    result.errorMessage = describeBrowserError(err, result.libraryDiagnostics);
   } finally {
     if (timeoutId) clearTimeout(timeoutId);
     if (page) {

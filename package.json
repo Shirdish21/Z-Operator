@@ -5,10 +5,14 @@
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
+    "dev:cloud": "tsx server.ts",
+    "dev:local": "tsx server.ts",
     "build": "vite build",
     "start": "node server.ts",
+    "start:local": "tsx server.ts",
     "preview": "vite preview --host 0.0.0.0 --port 3000",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "check:python-agent": "python3 -m py_compile local_agent/config.py local_agent/security.py local_agent/interfaces.py local_agent/agent_server.py"
   },
   "dependencies": {
     "@firebase/eslint-plugin-security-rules": "^0.0.2",

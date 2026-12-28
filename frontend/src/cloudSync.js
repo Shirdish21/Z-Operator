@@ -22,10 +22,12 @@ const VALID_TASK_STATUSES = new Set([
   "running",
   "waiting_for_approval",
   "awaiting_decision",
+  "needs_user_action",
   "paused",
   "resuming",
   "completed",
   "partial",
+  "blocked",
   "failed",
   "cancelled",
 ]);
@@ -234,8 +236,24 @@ export function buildTaskPayload(uid, t, isCreate) {
   const researchStats = sanitizeMap(t.research_stats, 30);
   if (researchStats) payload.researchStats = researchStats;
 
-  const verification = sanitizeMap(t.verification, 20);
+  const verification = sanitizeMap(t.verification, 25);
   if (verification) payload.verification = verification;
+
+  const pendingIntervention = sanitizeMap(t.pending_intervention, 25);
+  if (pendingIntervention) {
+    payload.pendingIntervention = pendingIntervention;
+  } else if (!isCreate) {
+    payload.pendingIntervention = null;
+  }
+
+  if (Array.isArray(t.intervention_history) && t.intervention_history.length > 0) {
+    payload.interventionHistory = t.intervention_history
+      .slice(-50)
+      .filter((item) => item && typeof item === "object" && !Array.isArray(item))
+      .map((item) => sanitizeValue(item, 0));
+  } else if (!isCreate) {
+    payload.interventionHistory = [];
+  }
 
   if (t.report_json && typeof t.report_json === "string") {
     try {
@@ -403,6 +421,7 @@ export async function syncTaskToCloud(uid, task) {
       const existingTerminal =
         existingData?.status === "completed" ||
         existingData?.status === "partial" ||
+        existingData?.status === "blocked" ||
         existingData?.status === "failed" ||
         existingData?.status === "cancelled";
       const payload = buildTaskPayload(uid, task, false);
@@ -491,7 +510,7 @@ export async function deleteTaskFromCloud(uid, taskId) {
   if (!uid || !isSafeDocId(taskId)) return;
   const path = `users/${uid}/tasks/${taskId}`;
   try {
-    // Clean up bounded step subdocs first so nothing is orphaned
+    // Clean up bounded step subdocs first
     const stepsSnap = await getDocs(
       query(
         collection(db, "users", uid, "tasks", taskId, "steps"),
@@ -503,10 +522,44 @@ export async function deleteTaskFromCloud(uid, taskId) {
     for (const d of stepsSnap.docs) {
       await deleteDoc(d.ref);
     }
+
+    // Clean up chunked screenshot metadata + ordered binary chunks
+    const shotsSnap = await getDocs(
+      query(
+        collection(db, "users", uid, "tasks", taskId, "screenshots"),
+        where("ownerId", "==", uid),
+        where("taskId", "==", taskId),
+        limit(200)
+      )
+    );
+    for (const shotDoc of shotsSnap.docs) {
+      const shotId = shotDoc.id;
+      const chunksSnap = await getDocs(
+        query(
+          collection(db, "users", uid, "tasks", taskId, "screenshots", shotId, "chunks"),
+          where("ownerId", "==", uid),
+          where("taskId", "==", taskId),
+          where("screenshotId", "==", shotId),
+          limit(64)
+        )
+      );
+      for (const chunkDoc of chunksSnap.docs) {
+        await deleteDoc(chunkDoc.ref);
+      }
+      await deleteDoc(shotDoc.ref);
+    }
+
     await deleteDoc(doc(db, "users", uid, "tasks", taskId));
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, path);
   }
+}
+
+export async function migrateScreenshotsToCloud(force = false) {
+  return apiFetch("/api/screenshots/migrate", {
+    method: "POST",
+    body: { force: Boolean(force) },
+  });
 }
 
 export async function deleteIntegrationFromCloud(uid, integrationId) {
@@ -599,6 +652,8 @@ export async function hydrateAndSyncUserData(firebaseUser, backendUserId = "") {
         requested_fields: Array.isArray(t.requestedFields) ? t.requestedFields : [],
         research_stats: t.researchStats || undefined,
         verification: t.verification || null,
+        pending_intervention: t.pendingIntervention || null,
+        intervention_history: Array.isArray(t.interventionHistory) ? t.interventionHistory : [],
       });
 
       try {
@@ -769,6 +824,9 @@ export async function hydrateAndSyncUserData(firebaseUser, backendUserId = "") {
         const needsTaskPush =
           !cloudTaskIds.has(t.id) ||
           (cloudTask && cloudTask.status !== t.status) ||
+          (cloudTask && Boolean(t.pending_intervention) !== Boolean(cloudTask.pending_intervention)) ||
+          (cloudTask &&
+            (t.intervention_history || []).length > (cloudTask.intervention_history || []).length) ||
           (cloudTask && (t.report_ids || []).length > (cloudTask.report_ids || []).length) ||
           localAdditionalCount > cloudAdditionalCount ||
           steps.length > cloudStepCount;
@@ -815,5 +873,22 @@ export async function hydrateAndSyncUserData(firebaseUser, backendUserId = "") {
     console.error("Failed exporting local data to cloud:", err);
   }
 
-  return { status: "synced", imported: importedTotal, pushed: pushedTotal };
+  // 4. Automatically migrate un-synced SQLite screenshots into Cloud Firestore chunks
+  let screenshotsMigration = null;
+  try {
+    screenshotsMigration = await migrateScreenshotsToCloud(false);
+  } catch (err) {
+    console.warn("Automatic screenshot cloud migration warning:", err);
+    screenshotsMigration = {
+      ok: false,
+      error: err instanceof Error ? err.message : "Screenshot migration failed.",
+    };
+  }
+
+  return {
+    status: "synced",
+    imported: importedTotal,
+    pushed: pushedTotal,
+    screenshotsMigration,
+  };
 }

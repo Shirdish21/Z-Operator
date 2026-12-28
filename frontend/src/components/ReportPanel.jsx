@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from "react";
-import { Download, CheckCircle2, AlertCircle, FileSpreadsheet, RefreshCw } from "lucide-react";
+import { Download, CheckCircle2, AlertCircle, FileSpreadsheet, RefreshCw, ShieldAlert, XCircle } from "lucide-react";
 import GlowCard from "./GlowCard.jsx";
 import { apiFetch } from "../api.js";
 import { saveReportWithBridgeOrFallback } from "../localBridge.js";
@@ -28,6 +28,8 @@ export default function ReportPanel({
   reportJson,
   reports = [],
   extractedRecords = [],
+  verification = null,
+  interventionHistory = [],
   onReportsGenerated,
 }) {
   const [downloadingId, setDownloadingId] = useState(null);
@@ -142,9 +144,33 @@ export default function ReportPanel({
     return val;
   };
 
-  if (!parsed && reports.length === 0 && records.length === 0) return null;
+  const effectiveVerification = parsed?.verification || verification || null;
+  const effectiveEvidence =
+    (Array.isArray(effectiveVerification?.browser_evidence) && effectiveVerification.browser_evidence.length > 0
+      ? effectiveVerification.browser_evidence
+      : Array.isArray(effectiveVerification?.evidence)
+        ? effectiveVerification.evidence
+        : []);
+  const completedRequirements = Array.isArray(effectiveVerification?.completed_requirements)
+    ? effectiveVerification.completed_requirements
+    : [];
+  const incompleteRequirements = Array.isArray(effectiveVerification?.incomplete_requirements)
+    ? effectiveVerification.incomplete_requirements
+    : [];
+  const historyList = Array.isArray(interventionHistory) ? interventionHistory : [];
 
-  const verificationPassed = parsed?.verification?.passed;
+  if (
+    !parsed &&
+    reports.length === 0 &&
+    records.length === 0 &&
+    !effectiveVerification &&
+    historyList.length === 0
+  ) {
+    return null;
+  }
+
+  const verificationPassed = Boolean(effectiveVerification?.passed);
+  const verificationDecision = effectiveVerification?.final_decision || parsed?.status || null;
   const csvReport = reports.find((r) => r.format === "csv");
   const xlsxReport = reports.find((r) => r.format === "xlsx");
   const jsonReport = reports.find((r) => r.format === "json");
@@ -156,23 +182,37 @@ export default function ReportPanel({
         <div className="flex items-center gap-2">
           <FileSpreadsheet className="h-4 w-4 text-[#8B5CF6]" />
           <h3 className="text-xs font-semibold uppercase tracking-[0.14em] text-white">
-            Structured Output &amp; Reports
+            Structured Output, Verification &amp; Reports
           </h3>
         </div>
-        {parsed?.verification && (
+        {effectiveVerification && (
           <span
             className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider ${
               verificationPassed
                 ? "border-[#10B981]/50 bg-[#10B981]/15 text-[#6EE7B7]"
-                : "border-[#F59E0B]/50 bg-[#F59E0B]/15 text-[#FCD34D]"
+                : verificationDecision === "blocked"
+                  ? "border-[#F97316]/60 bg-[#F97316]/20 text-[#FDBA74]"
+                  : verificationDecision === "failed"
+                    ? "border-[#F43F5E]/50 bg-[#F43F5E]/15 text-[#FDA4AF]"
+                    : "border-[#F59E0B]/50 bg-[#F59E0B]/15 text-[#FCD34D]"
             }`}
           >
             {verificationPassed ? (
               <CheckCircle2 className="h-3 w-3" />
+            ) : verificationDecision === "blocked" ? (
+              <ShieldAlert className="h-3 w-3" />
+            ) : verificationDecision === "failed" ? (
+              <XCircle className="h-3 w-3" />
             ) : (
               <AlertCircle className="h-3 w-3" />
             )}
-            {verificationPassed ? "Verified" : "Partial / Unverified"}
+            {verificationPassed
+              ? "Verified Complete"
+              : verificationDecision === "blocked"
+                ? "Blocked"
+                : verificationDecision === "failed"
+                  ? "Verification Failed"
+                  : "Partial / Unverified"}
           </span>
         )}
       </div>
@@ -202,18 +242,126 @@ export default function ReportPanel({
         </div>
       )}
 
-      {Array.isArray(parsed?.verification?.evidence) && parsed.verification.evidence.length > 0 && (
+      {effectiveVerification && (
+        <div className="mb-4 space-y-3 rounded-xl border border-[#525252]/40 bg-[#000000]/45 p-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-[10px] font-semibold uppercase tracking-wider text-[#A3A3A3]">
+              Goal Verification Gate
+            </p>
+            <div className="flex flex-wrap items-center gap-2 font-mono text-[10px] text-[#A3A3A3]">
+              {effectiveVerification.goal_category && (
+                <span className="rounded-md border border-[#525252]/50 bg-[#000000]/60 px-2 py-0.5 text-white">
+                  Goal: {String(effectiveVerification.goal_category).replace(/_/g, " ")}
+                </span>
+              )}
+              {effectiveVerification.verification_method && (
+                <span className="rounded-md border border-[#525252]/50 bg-[#000000]/60 px-2 py-0.5 text-[#93C5FD]">
+                  {effectiveVerification.verification_method}
+                </span>
+              )}
+            </div>
+          </div>
+
+          {effectiveVerification.summary && !parsed?.summary && (
+            <p className="text-xs leading-relaxed text-white">{effectiveVerification.summary}</p>
+          )}
+
+          {(completedRequirements.length > 0 || incompleteRequirements.length > 0) && (
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-2.5">
+                <p className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
+                  Completed Requirements ({completedRequirements.length})
+                </p>
+                {completedRequirements.length === 0 ? (
+                  <p className="text-[11px] text-[#A3A3A3]">None verified yet.</p>
+                ) : (
+                  <ul className="space-y-1 text-[11px] text-white">
+                    {completedRequirements.map((req, i) => (
+                      <li key={i} className="flex items-start gap-1.5">
+                        <CheckCircle2 className="mt-0.5 h-3 w-3 shrink-0 text-emerald-400" />
+                        <span>{req}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+
+              <div className="rounded-lg border border-amber-500/30 bg-amber-500/5 p-2.5">
+                <p className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-amber-300">
+                  Unmet / Remaining ({incompleteRequirements.length})
+                </p>
+                {incompleteRequirements.length === 0 ? (
+                  <p className="text-[11px] text-[#A3A3A3]">All required outcomes met.</p>
+                ) : (
+                  <ul className="space-y-1 text-[11px] text-white">
+                    {incompleteRequirements.map((req, i) => (
+                      <li key={i} className="flex items-start gap-1.5">
+                        <AlertCircle className="mt-0.5 h-3 w-3 shrink-0 text-amber-400" />
+                        <span>{req}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </div>
+          )}
+
+          {effectiveEvidence.length > 0 && (
+            <div>
+              <p className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-[#A3A3A3]">
+                Browser Verification Evidence
+              </p>
+              <ul className="space-y-1 text-xs text-[#A3A3A3]">
+                {effectiveEvidence.map((line, i) => (
+                  <li key={i} className="font-mono text-[11px] text-white">
+                    • {line}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+      )}
+
+      {historyList.length > 0 && (
         <div className="mb-4 rounded-xl border border-[#525252]/40 bg-[#000000]/40 p-3.5">
-          <p className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-[#A3A3A3]">
-            Browser Verification Evidence
+          <p className="mb-2 text-[10px] font-semibold uppercase tracking-wider text-[#FCD34D]">
+            Human Intervention Log ({historyList.length})
           </p>
-          <ul className="space-y-1 text-xs text-[#A3A3A3]">
-            {parsed.verification.evidence.map((line, i) => (
-              <li key={i} className="font-mono text-[11px] text-white">
-                • {line}
-              </li>
+          <div className="space-y-2">
+            {historyList.map((ev, i) => (
+              <div
+                key={ev.id || i}
+                className="flex flex-wrap items-start justify-between gap-2 rounded-lg border border-[#525252]/40 bg-[#000000]/50 px-3 py-2 text-xs"
+              >
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <p className="font-semibold text-white">
+                    {ev.title || String(ev.obstacle_kind || "obstacle").replace(/_/g, " ")}
+                  </p>
+                  {ev.unfinished_action && (
+                    <p className="text-[11px] text-[#A3A3A3]">Step: {ev.unfinished_action}</p>
+                  )}
+                  {ev.decision_note && (
+                    <p className="text-[11px] text-[#93C5FD]">Note: {ev.decision_note}</p>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+                  <span className="rounded-md border border-[#525252]/50 bg-[#000000]/60 px-2 py-0.5 text-white">
+                    {ev.decision ? String(ev.decision).replace(/_/g, " ") : "awaiting user"}
+                  </span>
+                  <span
+                    className={`rounded-md border px-2 py-0.5 ${
+                      ev.resolved
+                        ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                        : "border-amber-500/40 bg-amber-500/15 text-amber-300"
+                    }`}
+                  >
+                    {ev.resolved ? "resolved" : "pending"}
+                  </span>
+                </div>
+              </div>
             ))}
-          </ul>
+          </div>
         </div>
       )}
 
