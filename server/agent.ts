@@ -992,16 +992,24 @@ export async function runAutonomousAgentTask(params: {
     const visitedList = session ? Array.from(session.visitedUrls) : [];
     const browserVersionSnapshot = session?.browserVersion ?? null;
 
-    // Safely close any active Playwright browser session BEFORE emitting terminal completion
+    // Release task execution lock. In CLOUD mode this closes Chromium; in LOCAL persistent Edge
+    // mode with keepBrowserOpen=true, Edge and all tabs/cookies/sessions stay open for manual use.
     if (!session && browserLaunchPromise) {
       session = await browserLaunchPromise.catch(() => null);
     }
     if (session) {
       try {
-        await browserCtrl.closeBrowserSession(session.id, "closed");
+        const rel = await browserCtrl.releaseBrowserSession(session.id, taskId);
+        if (rel.keptOpen) {
+          log(
+            session.ownership === "external_cdp"
+              ? "Task finished; kept external Edge browser open (execution lock released)."
+              : "Task finished; kept persistent Edge browser open for manual browsing (execution lock released)."
+          );
+        }
       } catch (closeErr) {
         log(
-          `Browser session cleanup warning: ${closeErr instanceof Error ? closeErr.message : closeErr}`
+          `Browser session release warning: ${closeErr instanceof Error ? closeErr.message : closeErr}`
         );
       }
       session = null;
@@ -4181,7 +4189,7 @@ export async function runAutonomousAgentTask(params: {
       session = await browserLaunchPromise.catch(() => null);
     }
     if (session) {
-      await browserCtrl.closeBrowserSession(session.id, "closed");
+      await browserCtrl.releaseBrowserSession(session.id, taskId).catch(() => {});
     }
   }
 }

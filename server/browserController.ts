@@ -2,8 +2,16 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { Browser, BrowserContext, Page, Route } from "playwright-core";
-import { launchConfiguredBrowser } from "./browserRuntimes/index.ts";
-import { getBrowserUserAgent } from "./runtimeConfig.ts";
+import {
+  connectExternalConfiguredBrowser,
+  launchConfiguredBrowser,
+  launchPersistentConfiguredContext,
+} from "./browserRuntimes/index.ts";
+import {
+  getBrowserUserAgent,
+  getRuntimeConfig,
+  resolveBrowserCdpUrl,
+} from "./runtimeConfig.ts";
 import {
   classifyPageType,
   detectAccessBlockedPage,
@@ -94,15 +102,43 @@ export interface PageObservation {
   networkErrors: string[];
 }
 
+export type BrowserOwnershipMode =
+  | "ephemeral_cloud"
+  | "ephemeral_local"
+  | "managed_persistent"
+  | "external_cdp";
+
+export class BrowserLockError extends Error {
+  public readonly activeTaskId: string | null;
+  public readonly sessionId: string;
+
+  constructor(message: string, sessionId: string, activeTaskId: string | null) {
+    super(message);
+    this.name = "BrowserLockError";
+    this.sessionId = sessionId;
+    this.activeTaskId = activeTaskId;
+  }
+}
+
 export interface ManagedBrowserSession {
   id: string;
   taskId: string | null;
   ownerId: string;
-  browser: Browser;
+  browser: Browser | null;
   context: BrowserContext;
   pages: Page[];
   activePageIndex: number;
   status: BrowserSessionInfo["status"];
+  ownership: BrowserOwnershipMode;
+  persistent: boolean;
+  keepBrowserOpen: boolean;
+  profileDir: string | null;
+  cdpUrl: string | null;
+  activeTaskId: string | null;
+  lockAcquiredAt: string | null;
+  lastError: string | null;
+  disconnectedByUser: boolean;
+  routeHandler?: (route: Route) => Promise<void>;
   browserVersion: string | null;
   createdAt: string;
   lastActivityAt: string;
@@ -131,6 +167,61 @@ const HUMAN_PAUSE_GRACE_MS = 5 * 60 * 1000; // extra grace during manual takeove
 const MAX_CONSOLE_ERRORS = 20;
 const MAX_REF_DEBUG_LOGS = 100;
 const sessions = new Map<string, ManagedBrowserSession>();
+const persistentSessionByOwner = new Map<string, string>();
+const ownerLifecycleLocks = new Map<string, Promise<unknown>>();
+const attachedPages = new WeakSet<Page>();
+const attachedContexts = new WeakSet<BrowserContext>();
+
+async function withOwnerLock<T>(ownerId: string, fn: () => Promise<T>): Promise<T> {
+  const prev = ownerLifecycleLocks.get(ownerId) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.then(() => gate, () => gate);
+  ownerLifecycleLocks.set(ownerId, chained);
+  await prev.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (ownerLifecycleLocks.get(ownerId) === chained) {
+      ownerLifecycleLocks.delete(ownerId);
+    }
+  }
+}
+
+function isSessionAlive(session: ManagedBrowserSession): boolean {
+  if (session.disconnectedByUser) return false;
+  if (session.status === "closed" || session.status === "expired") return false;
+  if (session.browser && !session.browser.isConnected()) return false;
+  try {
+    void session.context.pages();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function syncSessionPages(session: ManagedBrowserSession): Page[] {
+  try {
+    const live = session.context.pages().filter((p) => !p.isClosed());
+    for (const p of live) {
+      if (!session.pages.includes(p)) {
+        session.pages.push(p);
+      }
+      attachPageListeners(session, p);
+    }
+    session.pages = session.pages.filter((p) => !p.isClosed());
+    if (session.activePageIndex >= session.pages.length) {
+      session.activePageIndex = Math.max(0, session.pages.length - 1);
+    }
+    return session.pages;
+  } catch {
+    session.pages = [];
+    return [];
+  }
+}
 
 function recordDomRefDebug(
   session: ManagedBrowserSession,
@@ -184,22 +275,29 @@ export function getDomRefDebugLogs(session: ManagedBrowserSession): DomRefDebugE
 }
 
 function touchSession(session: ManagedBrowserSession, ttlMs?: number): void {
+  session.lastActivityAt = new Date().toISOString();
+  if (session.ttlTimer) {
+    clearTimeout(session.ttlTimer);
+    session.ttlTimer = undefined;
+  }
+  // Persistent Edge instances stay open for manual browsing until explicitly closed or app shutdown.
+  if (session.persistent && session.keepBrowserOpen) {
+    session.expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+    return;
+  }
   const baseTtl = ttlMs ?? session.idleTtlMs ?? DEFAULT_SESSION_TTL_MS;
   const effectiveTtl =
     session.status === "manual_takeover" || session.status === "paused"
       ? baseTtl + HUMAN_PAUSE_GRACE_MS
       : baseTtl;
-  session.lastActivityAt = new Date().toISOString();
   session.expiresAt = new Date(Date.now() + effectiveTtl).toISOString();
-  if (session.ttlTimer) clearTimeout(session.ttlTimer);
   session.ttlTimer = setTimeout(() => {
     void closeBrowserSession(session.id, "expired");
   }, effectiveTtl);
 }
 
 function getActivePage(session: ManagedBrowserSession): Page {
-  const validPages = session.pages.filter((p) => !p.isClosed());
-  session.pages = validPages;
+  const validPages = syncSessionPages(session);
   if (validPages.length === 0) {
     throw new Error("No open browser tabs remain in this session.");
   }
@@ -234,6 +332,8 @@ export async function waitForPageSettle(
 }
 
 function attachPageListeners(session: ManagedBrowserSession, page: Page): void {
+  if (attachedPages.has(page)) return;
+  attachedPages.add(page);
   page.on("console", (msg) => {
     if (msg.type() === "error") {
       session.consoleErrors.push(msg.text().slice(0, 240));
@@ -324,8 +424,8 @@ async function installSsrfRouteGuard(
   context: BrowserContext,
   blockPrivateNetworks: boolean,
   appPort: number
-): Promise<void> {
-  await context.route("**/*", async (route: Route) => {
+): Promise<(route: Route) => Promise<void>> {
+  const handler = async (route: Route) => {
     try {
       const reqUrl = route.request().url();
       if (
@@ -370,17 +470,102 @@ async function installSsrfRouteGuard(
     } catch {
       // Ignore route errors caused by a tab/context closing mid-request
     }
-  });
+  };
+  await context.route("**/*", handler);
+  return handler;
+}
+
+function removeSessionFromRegistries(session: ManagedBrowserSession): void {
+  if (session.ttlTimer) {
+    clearTimeout(session.ttlTimer);
+    session.ttlTimer = undefined;
+  }
+  sessions.delete(session.id);
+  if (persistentSessionByOwner.get(session.ownerId) === session.id) {
+    persistentSessionByOwner.delete(session.ownerId);
+  }
 }
 
 function pruneDisconnectedSessions(): void {
-  for (const [id, session] of sessions.entries()) {
-    const alive = session.browser.isConnected() && session.pages.some((p) => !p.isClosed());
-    if (!alive || session.status === "closed" || session.status === "expired") {
-      if (session.ttlTimer) clearTimeout(session.ttlTimer);
-      sessions.delete(id);
+  for (const [, session] of Array.from(sessions.entries())) {
+    const alive = isSessionAlive(session);
+    const hasOpenTabs = alive ? syncSessionPages(session).length > 0 : false;
+    // Keep persistent session registered even briefly if alive with 0 tabs? Only remove when dead/closed.
+    if (!alive || (!session.persistent && !hasOpenTabs)) {
+      if (session.status !== "expired" && session.status !== "closed") {
+        session.status = "closed";
+      }
+      removeSessionFromRegistries(session);
     }
   }
+}
+
+function wireSessionLifecycleEvents(session: ManagedBrowserSession): void {
+  if (!attachedContexts.has(session.context)) {
+    attachedContexts.add(session.context);
+    session.context.on("page", (newPage) => {
+      if (session.suppressAutoTrackCount > 0) return;
+      if (!session.pages.includes(newPage)) {
+        session.pages.push(newPage);
+        attachPageListeners(session, newPage);
+        session.activePageIndex = session.pages.length - 1;
+      }
+    });
+    session.context.on("close", () => {
+      if (!session.disconnectedByUser && session.status !== "expired") {
+        session.lastError = "Browser context was closed or crashed.";
+        session.status = "closed";
+      }
+      session.activeTaskId = null;
+      session.lockAcquiredAt = null;
+      session.taskId = null;
+      removeSessionFromRegistries(session);
+    });
+  }
+
+  if (session.browser) {
+    session.browser.on("disconnected", () => {
+      if (!session.disconnectedByUser && session.status !== "expired") {
+        session.lastError =
+          session.ownership === "external_cdp"
+            ? "Disconnected from external Edge CDP endpoint."
+            : "Browser process closed or crashed unexpectedly.";
+        session.status = "closed";
+      }
+      session.activeTaskId = null;
+      session.lockAcquiredAt = null;
+      session.taskId = null;
+      removeSessionFromRegistries(session);
+    });
+  }
+}
+
+function resetPerTaskBuffers(session: ManagedBrowserSession, nextTaskId: string | null): void {
+  session.taskId = nextTaskId;
+  session.activeTaskId = nextTaskId;
+  session.lockAcquiredAt = nextTaskId ? new Date().toISOString() : null;
+  session.status = nextTaskId ? "active" : "idle";
+  session.visitedUrls.clear();
+  session.consoleErrors = [];
+  session.networkErrors = [];
+  session.lastHttpStatus = null;
+  session.activeDialogs = [];
+  session.trackedDownloads = [];
+  session.lastObservation = null;
+  session.lastError = null;
+  session.lastPreviewAt = 0;
+}
+
+export function getPersistentSessionForOwner(ownerId: string): ManagedBrowserSession | null {
+  pruneDisconnectedSessions();
+  const id = persistentSessionByOwner.get(ownerId);
+  if (!id) return null;
+  const session = sessions.get(id);
+  if (!session || !isSessionAlive(session)) {
+    persistentSessionByOwner.delete(ownerId);
+    return null;
+  }
+  return session;
 }
 
 export async function createBrowserSession(options: {
@@ -391,7 +576,153 @@ export async function createBrowserSession(options: {
   maxConcurrentSessions?: number;
   launchTimeoutMs?: number;
   sessionTtlMs?: number;
+  forceEphemeral?: boolean;
+  keepBrowserOpen?: boolean;
 }): Promise<ManagedBrowserSession> {
+  const cfg = getRuntimeConfig();
+  const usePersistent =
+    cfg.executionMode === "local" && cfg.persistentBrowser && !options.forceEphemeral;
+
+  if (usePersistent) {
+    return withOwnerLock(options.ownerId, async () => {
+      pruneDisconnectedSessions();
+      const blockPrivateNetworks = options.blockPrivateNetworks ?? true;
+      const appPort = options.appPort ?? Number(process.env.PORT || 3000);
+      const idleTtlMs = Math.max(options.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS, DEFAULT_SESSION_TTL_MS);
+
+      const existing = getPersistentSessionForOwner(options.ownerId);
+      if (existing) {
+        if (existing.activeTaskId && existing.activeTaskId !== options.taskId) {
+          throw new BrowserLockError(
+            `The persistent Edge browser is currently in use by task ${existing.activeTaskId.slice(0, 8)}. Wait for it to finish or cancel it before starting another task.`,
+            existing.id,
+            existing.activeTaskId
+          );
+        }
+        // Reuse the same persistent browser context, cookies, logins, and existing tabs!
+        const livePages = syncSessionPages(existing);
+        if (livePages.length === 0) {
+          const freshPage = await existing.context.newPage();
+          existing.pages = [freshPage];
+          existing.activePageIndex = 0;
+          attachPageListeners(existing, freshPage);
+        }
+        existing.blockPrivateNetworks = blockPrivateNetworks;
+        existing.appPort = appPort;
+        existing.idleTtlMs = idleTtlMs;
+        if (typeof options.keepBrowserOpen === "boolean") {
+          existing.keepBrowserOpen = options.keepBrowserOpen;
+        }
+        resetPerTaskBuffers(existing, options.taskId);
+        touchSession(existing);
+        return existing;
+      }
+
+      // No live persistent session exists — launch dedicated Edge profile (or attach via loopback CDP if explicitly enabled)
+      let browser: Browser | null = null;
+      let context: BrowserContext;
+      let page: Page;
+      let ownership: BrowserOwnershipMode;
+      let profileDir: string | null = null;
+      let cdpUrl: string | null = null;
+      let routeHandler: ((route: Route) => Promise<void>) | undefined;
+
+      if (cfg.browserCdpEnabled) {
+        const connected = await connectExternalConfiguredBrowser({
+          cdpUrl: cfg.browserCdpUrl,
+          timeoutMs: options.launchTimeoutMs ?? 15_000,
+        });
+        browser = connected.browser;
+        context = connected.context;
+        page = connected.page;
+        ownership = "external_cdp";
+        cdpUrl = connected.cdpUrl;
+      } else {
+        const launched = await launchPersistentConfiguredContext({
+          profileDir: cfg.browserProfileDir,
+          timeoutMs: options.launchTimeoutMs ?? 30_000,
+        });
+        browser = launched.browser;
+        context = launched.context;
+        page = launched.page;
+        ownership = "managed_persistent";
+        profileDir = launched.profileDir;
+      }
+
+      try {
+        await context.addInitScript(() => {
+          try {
+            Object.defineProperty(navigator, "webdriver", { get: () => undefined });
+          } catch {
+            // Ignore non-configurable environments
+          }
+        });
+        routeHandler = await installSsrfRouteGuard(context, blockPrivateNetworks, appPort);
+      } catch (setupErr) {
+        if (ownership === "managed_persistent") {
+          await context.close().catch(() => {});
+        } else if (browser) {
+          await browser.close().catch(() => {});
+        }
+        throw setupErr;
+      }
+
+      const id = crypto.randomUUID();
+      const now = new Date().toISOString();
+      const existingPages = context.pages().filter((p) => !p.isClosed());
+      const trackedPages = existingPages.length > 0 ? existingPages : [page];
+
+      const session: ManagedBrowserSession = {
+        id,
+        taskId: options.taskId,
+        ownerId: options.ownerId,
+        browser,
+        context,
+        pages: trackedPages,
+        activePageIndex: Math.max(0, trackedPages.indexOf(page)),
+        status: options.taskId ? "active" : "idle",
+        ownership,
+        persistent: true,
+        keepBrowserOpen: options.keepBrowserOpen ?? true,
+        profileDir,
+        cdpUrl,
+        activeTaskId: options.taskId,
+        lockAcquiredAt: options.taskId ? now : null,
+        lastError: null,
+        disconnectedByUser: false,
+        routeHandler,
+        browserVersion: browser ? browser.version() : "Microsoft Edge (persistent)",
+        createdAt: now,
+        lastActivityAt: now,
+        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+        idleTtlMs,
+        blockPrivateNetworks,
+        appPort,
+        visitedUrls: new Set<string>(),
+        suppressAutoTrackCount: 0,
+        consoleErrors: [],
+        networkErrors: [],
+        lastHttpStatus: null,
+        activeDialogs: [],
+        trackedDownloads: [],
+        observationSeq: 0,
+        lastObservation: null,
+        refDebugLogs: [],
+        previewInFlight: null,
+      };
+
+      for (const p of trackedPages) {
+        attachPageListeners(session, p);
+      }
+      wireSessionLifecycleEvents(session);
+      touchSession(session);
+      sessions.set(id, session);
+      persistentSessionByOwner.set(options.ownerId, id);
+      return session;
+    });
+  }
+
+  // ---- Standard Ephemeral Cloud Chromium / Non-Persistent Local Path (UNCHANGED) ----
   pruneDisconnectedSessions();
   const maxConcurrent = options.maxConcurrentSessions ?? 2;
   const activeOwnerCount = Array.from(sessions.values()).filter(
@@ -412,6 +743,7 @@ export async function createBrowserSession(options: {
 
   let context: BrowserContext | null = null;
   let page: Page | null = null;
+  let routeHandler: ((route: Route) => Promise<void>) | undefined;
   try {
     const userAgent = getBrowserUserAgent();
     context = await browser.newContext({
@@ -427,7 +759,7 @@ export async function createBrowserSession(options: {
         // Ignore non-configurable environments
       }
     });
-    await installSsrfRouteGuard(context, blockPrivateNetworks, appPort);
+    routeHandler = await installSsrfRouteGuard(context, blockPrivateNetworks, appPort);
 
     page = await context.newPage();
   } catch (setupErr) {
@@ -450,6 +782,16 @@ export async function createBrowserSession(options: {
     pages: [page],
     activePageIndex: 0,
     status: "active",
+    ownership: cfg.executionMode === "cloud" ? "ephemeral_cloud" : "ephemeral_local",
+    persistent: false,
+    keepBrowserOpen: false,
+    profileDir: null,
+    cdpUrl: null,
+    activeTaskId: options.taskId,
+    lockAcquiredAt: options.taskId ? now : null,
+    lastError: null,
+    disconnectedByUser: false,
+    routeHandler,
     browserVersion: browser.version(),
     createdAt: now,
     lastActivityAt: now,
@@ -471,21 +813,7 @@ export async function createBrowserSession(options: {
   };
 
   attachPageListeners(session, page);
-  context.on("page", (newPage) => {
-    if (session.suppressAutoTrackCount > 0) return;
-    if (!session.pages.includes(newPage)) {
-      session.pages.push(newPage);
-      attachPageListeners(session, newPage);
-      session.activePageIndex = session.pages.length - 1;
-    }
-  });
-  browser.on("disconnected", () => {
-    if (session.ttlTimer) clearTimeout(session.ttlTimer);
-    if (session.status !== "expired") {
-      session.status = "closed";
-    }
-    sessions.delete(session.id);
-  });
+  wireSessionLifecycleEvents(session);
 
   touchSession(session);
   sessions.set(id, session);
@@ -495,9 +823,12 @@ export async function createBrowserSession(options: {
 export function getBrowserSession(sessionId: string): ManagedBrowserSession | null {
   const session = sessions.get(sessionId);
   if (!session) return null;
-  if (!session.browser.isConnected() || !session.pages.some((p) => !p.isClosed())) {
-    if (session.ttlTimer) clearTimeout(session.ttlTimer);
-    sessions.delete(sessionId);
+  if (!isSessionAlive(session)) {
+    removeSessionFromRegistries(session);
+    return null;
+  }
+  if (!session.persistent && syncSessionPages(session).length === 0) {
+    removeSessionFromRegistries(session);
     return null;
   }
   return session;
@@ -517,11 +848,12 @@ export async function listBrowserSessionsForOwner(
   const result: BrowserSessionInfo[] = [];
   for (const session of sessions.values()) {
     if (session.ownerId !== ownerId) continue;
+    const livePages = syncSessionPages(session);
     const tabs: BrowserTabInfo[] = [];
     let currentUrl: string | null = null;
     let pageTitle: string | null = null;
-    for (let i = 0; i < session.pages.length; i++) {
-      const p = session.pages[i];
+    for (let i = 0; i < livePages.length; i++) {
+      const p = livePages[i];
       if (p.isClosed()) continue;
       const title = await readTitleWithTimeout(p, 1500);
       const url = p.url();
@@ -537,6 +869,14 @@ export async function listBrowserSessionsForOwner(
       task_id: session.taskId,
       owner_id: session.ownerId,
       status: session.status,
+      ownership: session.ownership,
+      persistent: session.persistent,
+      keep_browser_open: session.keepBrowserOpen,
+      locked: Boolean(session.activeTaskId),
+      locked_by_task_id: session.activeTaskId,
+      profile_dir: session.profileDir,
+      cdp_url: session.cdpUrl,
+      last_error: session.lastError,
       browser_version: session.browserVersion,
       current_url: currentUrl,
       page_title: pageTitle,
@@ -549,26 +889,349 @@ export async function listBrowserSessionsForOwner(
   return result;
 }
 
+/**
+ * Releases a task's execution lock when a task finishes, fails, cancels, or pauses.
+ * In LOCAL persistent mode with keepBrowserOpen=true, Edge and all tabs/sessions remain open.
+ * In CLOUD mode (or non-persistent local), behaves identically to closeBrowserSession.
+ */
+export async function releaseBrowserSession(
+  sessionId: string,
+  taskId?: string | null,
+  options?: { forceClose?: boolean }
+): Promise<{ released: boolean; keptOpen: boolean; status: BrowserSessionInfo["status"]; disconnectedOnly?: boolean }> {
+  const session = sessions.get(sessionId);
+  if (!session) {
+    return { released: false, keptOpen: false, status: "closed" };
+  }
+
+  if (!session.persistent) {
+    await closeBrowserSession(sessionId, "closed");
+    return { released: true, keptOpen: false, status: "closed" };
+  }
+
+  return withOwnerLock(session.ownerId, async () => {
+    const live = sessions.get(sessionId);
+    if (!live) {
+      return { released: false, keptOpen: false, status: "closed" };
+    }
+    if (live.activeTaskId && taskId && live.activeTaskId !== taskId) {
+      // Do not disturb or unlock a persistent browser held by a different active task.
+      return { released: false, keptOpen: true, status: live.status };
+    }
+
+    if (live.keepBrowserOpen && !options?.forceClose) {
+      if (!isSessionAlive(live)) {
+        removeSessionFromRegistries(live);
+        return { released: true, keptOpen: false, status: "closed" };
+      }
+      live.activeTaskId = null;
+      live.lockAcquiredAt = null;
+      live.taskId = null;
+      live.status = "idle";
+      live.lastPreviewAt = 0;
+      touchSession(live);
+      return { released: true, keptOpen: true, status: "idle" };
+    }
+
+    const wasCdp = live.ownership === "external_cdp";
+    await closeBrowserSession(sessionId, "closed");
+    return { released: true, keptOpen: wasCdp, status: "closed", disconnectedOnly: wasCdp };
+  });
+}
+
+export function setKeepBrowserOpen(sessionId: string, keepOpen: boolean): ManagedBrowserSession | null {
+  const session = sessions.get(sessionId);
+  if (!session) return null;
+  session.keepBrowserOpen = Boolean(keepOpen);
+  touchSession(session);
+  return session;
+}
+
+/**
+ * Explicitly closes a browser session (or ONLY disconnects if ownership is external_cdp so an
+ * externally launched Edge instance is never terminated by Z-Operator).
+ */
 export async function closeBrowserSession(
   sessionId: string,
   reason: "closed" | "expired" = "closed"
-): Promise<boolean> {
+): Promise<{ closed: boolean; disconnectedOnly: boolean }> {
   const session = sessions.get(sessionId);
-  if (!session) return false;
-  if (session.ttlTimer) clearTimeout(session.ttlTimer);
+  if (!session) return { closed: false, disconnectedOnly: false };
+
+  session.disconnectedByUser = true;
   session.status = reason;
-  sessions.delete(sessionId);
+  session.activeTaskId = null;
+  session.lockAcquiredAt = null;
+  session.taskId = null;
+  removeSessionFromRegistries(session);
+
+  if (session.ownership === "external_cdp") {
+    try {
+      if (session.routeHandler) {
+        await session.context.unroute("**/*", session.routeHandler).catch(() => {});
+      }
+    } catch {
+      // Ignore unroute errors on closed transport
+    }
+    // Disconnect CDP client transport ONLY — never call context.close() on external Edge!
+    if (session.browser && session.browser.isConnected()) {
+      await session.browser.close().catch(() => {});
+    }
+    return { closed: true, disconnectedOnly: true };
+  }
+
   try {
     await session.context.close();
   } catch {
     // Ignore teardown errors
   }
-  try {
-    await session.browser.close();
-  } catch {
-    // Ignore teardown errors
+  if (session.browser) {
+    try {
+      await session.browser.close();
+    } catch {
+      // Ignore teardown errors
+    }
   }
-  return true;
+  return { closed: true, disconnectedOnly: false };
+}
+
+export async function reconnectPersistentBrowser(options: {
+  ownerId: string;
+  blockPrivateNetworks?: boolean;
+  appPort?: number;
+  useCdp?: boolean;
+  cdpUrl?: string;
+  userConsent?: boolean;
+  force?: boolean;
+}): Promise<ManagedBrowserSession> {
+  const cfg = getRuntimeConfig();
+  if (cfg.executionMode !== "local") {
+    throw new Error("Persistent browser reconnection is only available in LOCAL execution mode.");
+  }
+  if (options.useCdp) {
+    if (!options.userConsent) {
+      throw new Error("Explicit user consent is required before connecting to an external Edge browser over CDP.");
+    }
+    return connectExternalEdgeCdp({
+      ownerId: options.ownerId,
+      cdpUrl: options.cdpUrl || cfg.browserCdpUrl,
+      userConsent: true,
+      blockPrivateNetworks: options.blockPrivateNetworks,
+      appPort: options.appPort,
+      force: options.force,
+    });
+  }
+
+  return withOwnerLock(options.ownerId, async () => {
+    const existing = getPersistentSessionForOwner(options.ownerId);
+    if (existing) {
+      if (existing.activeTaskId && !options.force) {
+        throw new BrowserLockError(
+          `Cannot reconnect while task ${existing.activeTaskId.slice(0, 8)} holds the browser lock.`,
+          existing.id,
+          existing.activeTaskId
+        );
+      }
+      // Verify responsiveness of existing persistent browser
+      const pages = syncSessionPages(existing);
+      if (pages.length > 0 && isSessionAlive(existing)) {
+        const responsive = await pages[0]
+          .evaluate(() => true)
+          .then(() => true)
+          .catch(() => false);
+        if (responsive) {
+          existing.lastError = null;
+          touchSession(existing);
+          return existing;
+        }
+      }
+      // Stale/unresponsive -> tear down cleanly before relaunching with same dedicated profile
+      await closeBrowserSession(existing.id, "closed");
+    }
+
+    // Launch fresh persistent Edge context using the SAME dedicated Z-Operator profile (cookies/logins persist)
+    const blockPrivateNetworks = options.blockPrivateNetworks ?? true;
+    const appPort = options.appPort ?? Number(process.env.PORT || 3000);
+    const launched = await launchPersistentConfiguredContext({
+      profileDir: cfg.browserProfileDir,
+      timeoutMs: 30_000,
+    });
+    await launched.context.addInitScript(() => {
+      try {
+        Object.defineProperty(navigator, "webdriver", { get: () => undefined });
+      } catch {
+        // Ignore non-configurable environments
+      }
+    });
+    const routeHandler = await installSsrfRouteGuard(launched.context, blockPrivateNetworks, appPort);
+
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    const existingPages = launched.context.pages().filter((p) => !p.isClosed());
+    const trackedPages = existingPages.length > 0 ? existingPages : [launched.page];
+
+    const session: ManagedBrowserSession = {
+      id,
+      taskId: null,
+      ownerId: options.ownerId,
+      browser: launched.browser,
+      context: launched.context,
+      pages: trackedPages,
+      activePageIndex: Math.max(0, trackedPages.indexOf(launched.page)),
+      status: "idle",
+      ownership: "managed_persistent",
+      persistent: true,
+      keepBrowserOpen: true,
+      profileDir: launched.profileDir,
+      cdpUrl: null,
+      activeTaskId: null,
+      lockAcquiredAt: null,
+      lastError: null,
+      disconnectedByUser: false,
+      routeHandler,
+      browserVersion: launched.browser ? launched.browser.version() : "Microsoft Edge (persistent)",
+      createdAt: now,
+      lastActivityAt: now,
+      expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+      idleTtlMs: DEFAULT_SESSION_TTL_MS,
+      blockPrivateNetworks,
+      appPort,
+      visitedUrls: new Set<string>(),
+      suppressAutoTrackCount: 0,
+      consoleErrors: [],
+      networkErrors: [],
+      lastHttpStatus: null,
+      activeDialogs: [],
+      trackedDownloads: [],
+      observationSeq: 0,
+      lastObservation: null,
+      refDebugLogs: [],
+      previewInFlight: null,
+    };
+
+    for (const p of trackedPages) {
+      attachPageListeners(session, p);
+    }
+    wireSessionLifecycleEvents(session);
+    touchSession(session);
+    sessions.set(id, session);
+    persistentSessionByOwner.set(options.ownerId, id);
+    return session;
+  });
+}
+
+export async function connectExternalEdgeCdp(options: {
+  ownerId: string;
+  cdpUrl?: string;
+  userConsent: boolean;
+  blockPrivateNetworks?: boolean;
+  appPort?: number;
+  force?: boolean;
+}): Promise<ManagedBrowserSession> {
+  const cfg = getRuntimeConfig();
+  if (cfg.executionMode !== "local") {
+    throw new Error("Connecting to an external Edge instance over CDP is only available in LOCAL execution mode.");
+  }
+  if (!options.userConsent) {
+    throw new Error("Explicit user consent is required to connect to an external Edge browser.");
+  }
+  const cdpUrl = resolveBrowserCdpUrl(options.cdpUrl || cfg.browserCdpUrl);
+
+  return withOwnerLock(options.ownerId, async () => {
+    const existing = getPersistentSessionForOwner(options.ownerId);
+    if (existing) {
+      if (existing.activeTaskId && !options.force) {
+        throw new BrowserLockError(
+          `Cannot switch browser connection while task ${existing.activeTaskId.slice(0, 8)} holds the browser lock.`,
+          existing.id,
+          existing.activeTaskId
+        );
+      }
+      await closeBrowserSession(existing.id, "closed");
+    }
+
+    const blockPrivateNetworks = options.blockPrivateNetworks ?? true;
+    const appPort = options.appPort ?? Number(process.env.PORT || 3000);
+    const connected = await connectExternalConfiguredBrowser({ cdpUrl, timeoutMs: 15_000 });
+    const routeHandler = await installSsrfRouteGuard(connected.context, blockPrivateNetworks, appPort);
+
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    const existingPages = connected.context.pages().filter((p) => !p.isClosed());
+    const trackedPages = existingPages.length > 0 ? existingPages : [connected.page];
+
+    const session: ManagedBrowserSession = {
+      id,
+      taskId: null,
+      ownerId: options.ownerId,
+      browser: connected.browser,
+      context: connected.context,
+      pages: trackedPages,
+      activePageIndex: Math.max(0, trackedPages.indexOf(connected.page)),
+      status: "idle",
+      ownership: "external_cdp",
+      persistent: true,
+      keepBrowserOpen: true,
+      profileDir: null,
+      cdpUrl: connected.cdpUrl,
+      activeTaskId: null,
+      lockAcquiredAt: null,
+      lastError: null,
+      disconnectedByUser: false,
+      routeHandler,
+      browserVersion: connected.browser.version(),
+      createdAt: now,
+      lastActivityAt: now,
+      expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+      idleTtlMs: DEFAULT_SESSION_TTL_MS,
+      blockPrivateNetworks,
+      appPort,
+      visitedUrls: new Set<string>(),
+      suppressAutoTrackCount: 0,
+      consoleErrors: [],
+      networkErrors: [],
+      lastHttpStatus: null,
+      activeDialogs: [],
+      trackedDownloads: [],
+      observationSeq: 0,
+      lastObservation: null,
+      refDebugLogs: [],
+      previewInFlight: null,
+    };
+
+    for (const p of trackedPages) {
+      attachPageListeners(session, p);
+    }
+    wireSessionLifecycleEvents(session);
+    touchSession(session);
+    sessions.set(id, session);
+    persistentSessionByOwner.set(options.ownerId, id);
+    return session;
+  });
+}
+
+/**
+ * Called ONLY on application shutdown (SIGINT / SIGTERM).
+ * - External CDP browsers are safely disconnected (never killed).
+ * - Managed persistent browsers are closed cleanly only when ZOP_CLOSE_BROWSER_ON_SHUTDOWN=true.
+ * - Ephemeral sessions are always closed cleanly.
+ */
+export async function closeAllManagedBrowsersOnShutdown(): Promise<void> {
+  const cfg = getRuntimeConfig();
+  const activeSessions = Array.from(sessions.values());
+  await Promise.all(
+    activeSessions.map(async (session) => {
+      if (session.ownership === "external_cdp") {
+        await closeBrowserSession(session.id, "closed");
+        return;
+      }
+      if (session.ownership === "managed_persistent" && !cfg.closeBrowserOnShutdown) {
+        removeSessionFromRegistries(session);
+        return;
+      }
+      await closeBrowserSession(session.id, "closed");
+    })
+  );
 }
 
 export function setSessionStatus(

@@ -49,12 +49,19 @@ import {
   resolveEffectiveTaskTimeoutMs,
 } from "./server/modelConfig.ts";
 import {
+  BrowserLockError,
   captureLivePreviewBuffer,
+  closeAllManagedBrowsersOnShutdown,
   closeBrowserSession,
+  connectExternalEdgeCdp,
   executeManualAction,
   getBrowserSession,
+  getPersistentSessionForOwner,
   listBrowserSessionsForOwner,
   observePage,
+  reconnectPersistentBrowser,
+  releaseBrowserSession,
+  setKeepBrowserOpen,
   setSessionStatus,
   waitForPageSettle,
 } from "./server/browserController.ts";
@@ -270,10 +277,18 @@ function getOwnedTask(
 async function findLiveSessionForTask(ownerId: string, task: { id: string; session_id: string | null }) {
   if (task.session_id) {
     const direct = getBrowserSession(task.session_id);
-    if (direct && direct.ownerId === ownerId) return direct;
+    if (
+      direct &&
+      direct.ownerId === ownerId &&
+      (!direct.persistent || direct.activeTaskId === task.id || direct.taskId === task.id)
+    ) {
+      return direct;
+    }
   }
   const ownerSessions = await listBrowserSessionsForOwner(ownerId);
-  const match = ownerSessions.find((s) => s.task_id === task.id);
+  const match = ownerSessions.find(
+    (s) => s.task_id === task.id || s.locked_by_task_id === task.id
+  );
   if (match) {
     const live = getBrowserSession(match.id);
     if (live) {
@@ -450,6 +465,8 @@ async function startServer() {
       browser_runtime: cfg.browserRuntime,
       browser_headless: cfg.browserHeadless,
       browser_executable_configured: Boolean(cfg.browserExecutablePath),
+      persistent_browser: cfg.persistentBrowser,
+      browser_cdp_enabled: cfg.browserCdpEnabled,
       download_bridge_port: cfg.downloadBridgePort,
       platform: cfg.platform,
       node_version: cfg.nodeVersion,
@@ -1177,7 +1194,7 @@ async function startServer() {
       });
     }
     if (task.session_id) {
-      await closeBrowserSession(task.session_id, "closed");
+      await releaseBrowserSession(task.session_id, task.id);
     }
     const fbAuth = await resolveFirebaseAuthForRequest(req).catch(() => null);
     if (fbAuth) {
@@ -1568,9 +1585,9 @@ async function startServer() {
     }
     const liveSession = await findLiveSessionForTask(req.user!.id, task);
     if (liveSession) {
-      await closeBrowserSession(liveSession.id, "closed");
+      await releaseBrowserSession(liveSession.id, task.id);
     } else if (task.session_id) {
-      await closeBrowserSession(task.session_id, "closed");
+      await releaseBrowserSession(task.session_id, task.id);
     }
     const cancelledHistory = (task.intervention_history || []).map((ev) =>
       ev.resolved
@@ -3069,8 +3086,165 @@ async function startServer() {
           );
         }
       }
-      await closeBrowserSession(session.id, "closed");
-      res.json({ ok: true });
+      const result = await closeBrowserSession(session.id, "closed");
+      res.json({ ok: true, disconnected_only: result.disconnectedOnly });
+    }
+  );
+
+  // ---- Persistent Local Browser Lifecycle Controls ----
+  app.get("/api/browser/status", requireAuth, async (req: AuthenticatedRequest, res) => {
+    const cfg = getRuntimeConfig();
+    const persistent = getPersistentSessionForOwner(req.user!.id);
+    const sessions = await listBrowserSessionsForOwner(req.user!.id);
+    const persistentInfo = persistent
+      ? sessions.find((s) => s.id === persistent.id) || null
+      : null;
+    res.json({
+      execution_mode: cfg.executionMode,
+      browser_runtime: cfg.browserRuntime,
+      persistent_enabled: cfg.persistentBrowser,
+      cdp_enabled: cfg.browserCdpEnabled,
+      cdp_url: cfg.executionMode === "local" ? cfg.browserCdpUrl : null,
+      profile_dir: cfg.executionMode === "local" && cfg.persistentBrowser ? cfg.browserProfileDir : null,
+      persistent_session: persistentInfo,
+    });
+  });
+
+  app.post(
+    "/api/sessions/:sessionId/keep-open",
+    requireAuth,
+    (req: AuthenticatedRequest, res) => {
+      const session = getBrowserSession(paramStr(req.params.sessionId));
+      if (!session) {
+        res.status(404).json({ detail: "Browser session not found." });
+        return;
+      }
+      if (session.ownerId !== req.user!.id) {
+        res.status(403).json({ detail: "Access denied." });
+        return;
+      }
+      if (!session.persistent) {
+        res.status(400).json({ detail: "Keep Browser Open applies only to persistent local sessions." });
+        return;
+      }
+      const nextValue = Boolean(req.body?.keep_browser_open);
+      const updated = setKeepBrowserOpen(session.id, nextValue);
+      res.json({
+        ok: true,
+        session_id: session.id,
+        keep_browser_open: updated?.keepBrowserOpen ?? nextValue,
+      });
+    }
+  );
+
+  app.post(
+    "/api/sessions/:sessionId/close",
+    requireAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const session = getBrowserSession(paramStr(req.params.sessionId));
+      if (!session) {
+        res.status(404).json({ detail: "Browser session not found." });
+        return;
+      }
+      if (session.ownerId !== req.user!.id) {
+        res.status(403).json({ detail: "Access denied." });
+        return;
+      }
+      if (session.activeTaskId && req.body?.force !== true) {
+        res.status(409).json({
+          detail: `Browser is currently locked by running task ${session.activeTaskId.slice(0, 8)}. Cancel the task first or pass force=true.`,
+        });
+        return;
+      }
+      if (session.activeTaskId) {
+        const rt = taskRuntimes.get(session.activeTaskId);
+        if (rt) {
+          rt.control.cancelled = true;
+          wakeResumeWaiters(rt.control);
+          resolvePendingApproval(session.activeTaskId, {
+            decision: "reject",
+            reason: "Browser closed explicitly by operator.",
+          });
+        }
+      }
+      const result = await closeBrowserSession(session.id, "closed");
+      res.json({
+        ok: true,
+        closed: result.closed,
+        disconnected_only: result.disconnectedOnly,
+        message: result.disconnectedOnly
+          ? "Disconnected from external Edge instance without closing your browser."
+          : "Browser closed cleanly.",
+      });
+    }
+  );
+
+  app.post(
+    "/api/sessions/reconnect",
+    requireAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const cfg = getRuntimeConfig();
+      if (cfg.executionMode !== "local") {
+        res.status(400).json({ detail: "Browser reconnection is only available in LOCAL execution mode." });
+        return;
+      }
+      try {
+        const useCdp = Boolean(req.body?.use_cdp);
+        const userConsent = req.body?.user_consent === true;
+        const cdpUrl = typeof req.body?.cdp_url === "string" ? req.body.cdp_url.trim() : undefined;
+        const session = await reconnectPersistentBrowser({
+          ownerId: req.user!.id,
+          useCdp,
+          cdpUrl,
+          userConsent,
+          force: req.body?.force === true,
+          appPort: PORT,
+        });
+        const sessions = await listBrowserSessionsForOwner(req.user!.id);
+        const info = sessions.find((s) => s.id === session.id) || null;
+        res.json({ ok: true, session: info });
+      } catch (err) {
+        const status = err instanceof BrowserLockError ? 409 : 400;
+        res.status(status).json({
+          detail: err instanceof Error ? err.message : "Failed to reconnect persistent browser.",
+        });
+      }
+    }
+  );
+
+  app.post(
+    "/api/sessions/connect-cdp",
+    requireAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const cfg = getRuntimeConfig();
+      if (cfg.executionMode !== "local") {
+        res.status(400).json({ detail: "External Edge CDP connection is only available in LOCAL execution mode." });
+        return;
+      }
+      if (req.body?.user_consent !== true) {
+        res.status(400).json({
+          detail: "Explicit user consent is required to connect to a running Edge instance over loopback CDP.",
+        });
+        return;
+      }
+      try {
+        const cdpUrl = typeof req.body?.cdp_url === "string" ? req.body.cdp_url.trim() : undefined;
+        const session = await connectExternalEdgeCdp({
+          ownerId: req.user!.id,
+          cdpUrl,
+          userConsent: true,
+          appPort: PORT,
+          force: req.body?.force === true,
+        });
+        const sessions = await listBrowserSessionsForOwner(req.user!.id);
+        const info = sessions.find((s) => s.id === session.id) || null;
+        res.json({ ok: true, session: info });
+      } catch (err) {
+        const status = err instanceof BrowserLockError ? 409 : 400;
+        res.status(status).json({
+          detail: err instanceof Error ? err.message : "Failed to connect to running Edge via CDP.",
+        });
+      }
     }
   );
 
@@ -3435,13 +3609,23 @@ async function startServer() {
     app.use(vite.middlewares);
   }
 
+  let shuttingDown = false;
   const gracefulShutdown = () => {
-    try {
-      store.flushStoreNow();
-    } catch {
-      // Ignore shutdown flush error
-    }
-    process.exit(0);
+    if (shuttingDown) return;
+    shuttingDown = true;
+    void (async () => {
+      try {
+        await closeAllManagedBrowsersOnShutdown();
+      } catch {
+        // Ignore shutdown browser cleanup errors
+      }
+      try {
+        store.flushStoreNow();
+      } catch {
+        // Ignore shutdown flush error
+      }
+      process.exit(0);
+    })();
   };
   process.on("SIGINT", gracefulShutdown);
   process.on("SIGTERM", gracefulShutdown);

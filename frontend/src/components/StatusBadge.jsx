@@ -17,6 +17,7 @@ const STATUS_STYLES = {
   approved: "border-[#10B981]/50 bg-[#10B981]/15 text-[#6EE7B7]",
   rejected: "border-[#F43F5E]/50 bg-[#F43F5E]/15 text-[#FDA4AF]",
   active: "border-[#3B82F6]/50 bg-[#3B82F6]/15 text-[#93C5FD]",
+  idle: "border-[#10B981]/40 bg-[#10B981]/10 text-[#6EE7B7]",
   manual_takeover: "border-[#8B5CF6]/50 bg-[#8B5CF6]/15 text-[#C4B5FD]",
   closed: "border-[#525252] bg-[#525252]/20 text-[#A3A3A3]",
   expired: "border-[#525252] bg-[#525252]/20 text-[#A3A3A3]",

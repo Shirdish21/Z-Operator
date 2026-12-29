@@ -1,4 +1,4 @@
-import type { Browser } from "playwright-core";
+import type { Browser, BrowserContext, Page } from "playwright-core";
 import { getRuntimeConfig, type BrowserRuntimeMode } from "../runtimeConfig.ts";
 import type { LibraryDiagnostics } from "../chromiumRuntime.ts";
 import type { LocalBrowserDiagnostics } from "./localBrowserRuntime.ts";
@@ -13,6 +13,24 @@ export interface LaunchedBrowserResult {
   mode: BrowserRuntimeMode;
   browser: Browser;
   diagnostics: LibraryDiagnostics | LocalBrowserDiagnostics;
+}
+
+export interface PersistentContextResult {
+  mode: BrowserRuntimeMode;
+  context: BrowserContext;
+  browser: Browser | null;
+  page: Page;
+  profileDir: string;
+  diagnostics: LocalBrowserDiagnostics;
+}
+
+export interface ExternalCdpBrowserResult {
+  mode: BrowserRuntimeMode;
+  browser: Browser;
+  context: BrowserContext;
+  page: Page;
+  cdpUrl: string;
+  diagnostics: LocalBrowserDiagnostics;
 }
 
 /**
@@ -59,5 +77,46 @@ export async function launchConfiguredBrowser(timeoutMs = 30_000): Promise<Launc
     mode: launched.diagnostics.runtime,
     browser: launched.browser,
     diagnostics: launched.diagnostics,
+  };
+}
+
+export async function launchPersistentConfiguredContext(options?: {
+  profileDir?: string;
+  timeoutMs?: number;
+  headless?: boolean;
+}): Promise<PersistentContextResult> {
+  const cfg = getRuntimeConfig();
+  if (cfg.executionMode === "cloud" || cfg.browserRuntime === "cloud_chromium") {
+    throw new Error("Persistent browser context is only available in LOCAL execution mode.");
+  }
+  const local = await import("./localBrowserRuntime.ts");
+  const launched = await local.launchPersistentLocalContext(options);
+  return {
+    mode: launched.diagnostics.runtime,
+    context: launched.context,
+    browser: launched.browser,
+    page: launched.page,
+    profileDir: launched.profileDir,
+    diagnostics: launched.diagnostics,
+  };
+}
+
+export async function connectExternalConfiguredBrowser(options?: {
+  cdpUrl?: string;
+  timeoutMs?: number;
+}): Promise<ExternalCdpBrowserResult> {
+  const cfg = getRuntimeConfig();
+  if (cfg.executionMode === "cloud" || cfg.browserRuntime === "cloud_chromium") {
+    throw new Error("External Edge CDP connection is only available in LOCAL execution mode.");
+  }
+  const local = await import("./localBrowserRuntime.ts");
+  const connected = await local.connectLocalBrowserOverCdp(options);
+  return {
+    mode: connected.diagnostics.runtime,
+    browser: connected.browser,
+    context: connected.context,
+    page: connected.page,
+    cdpUrl: connected.cdpUrl,
+    diagnostics: connected.diagnostics,
   };
 }

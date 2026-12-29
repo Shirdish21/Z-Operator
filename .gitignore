@@ -19,6 +19,7 @@ build/
 # Local runtime artifacts
 data/voice_tmp/
 data/voice_retained/
+data/browser-profile/
 local_agent/.env
 local_agent/.venv/
 

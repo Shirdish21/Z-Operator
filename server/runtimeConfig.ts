@@ -1,4 +1,5 @@
 import path from "node:path";
+import { PROJECT_ROOT } from "./paths.ts";
 
 export type ExecutionMode = "cloud" | "local";
 export type BrowserRuntimeMode =
@@ -13,6 +14,11 @@ export interface RuntimeConfig {
   browserExecutablePath: string | null;
   browserHeadless: boolean;
   browserUserDataDir: string | null;
+  persistentBrowser: boolean;
+  browserProfileDir: string;
+  browserCdpEnabled: boolean;
+  browserCdpUrl: string;
+  closeBrowserOnShutdown: boolean;
   localAgentEnabled: boolean;
   localAgentUrl: string;
   localAgentConfiguredToken: boolean;
@@ -84,12 +90,85 @@ export function resolveLocalAgentUrl(): string {
   return candidate;
 }
 
+export function resolveBrowserCdpUrl(rawOverride?: string): string {
+  const fallback = "http://127.0.0.1:9222";
+  const candidate = (rawOverride ?? process.env.ZOP_BROWSER_CDP_URL ?? "").trim().replace(/\/+$/, "");
+  if (!candidate) return fallback;
+  if (!isLoopbackUrl(candidate)) {
+    throw new Error(
+      "CDP remote debugging URL must point to a loopback address (127.0.0.1, localhost, or ::1) for local security."
+    );
+  }
+  return candidate;
+}
+
+export function getDefaultPersistentProfileDir(browserRuntime: BrowserRuntimeMode = resolveBrowserRuntimeMode()): string {
+  const folder =
+    browserRuntime === "local_chrome"
+      ? "z-operator-chrome"
+      : browserRuntime === "local_chromium"
+        ? "z-operator-chromium"
+        : "z-operator-edge";
+  return path.resolve(PROJECT_ROOT, "data", "browser-profile", folder);
+}
+
+/**
+ * Prevents accidentally pointing Playwright's launchPersistentContext at the
+ * user's personal default Microsoft Edge / Google Chrome profile directory.
+ */
+export function isSystemDefaultBrowserProfile(candidateDir: string): boolean {
+  const norm = path.resolve(candidateDir).replace(/[\\/]+$/, "").toLowerCase();
+  const forbiddenSuffixes = [
+    path.join("microsoft", "edge", "user data").toLowerCase(),
+    path.join("microsoft", "edge", "user data", "default").toLowerCase(),
+    path.join("google", "chrome", "user data").toLowerCase(),
+    path.join("google", "chrome", "user data", "default").toLowerCase(),
+    path.join(".config", "microsoft-edge").toLowerCase(),
+    path.join(".config", "google-chrome").toLowerCase(),
+    path.join("library", "application support", "microsoft edge").toLowerCase(),
+    path.join("library", "application support", "google", "chrome").toLowerCase(),
+  ];
+  for (const suffix of forbiddenSuffixes) {
+    if (norm === suffix || norm.endsWith(path.sep + suffix) || norm.includes(path.sep + suffix + path.sep)) {
+      return true;
+    }
+  }
+  const localAppData = process.env.LOCALAPPDATA;
+  if (localAppData) {
+    const edgeBase = path.resolve(localAppData, "Microsoft", "Edge", "User Data").toLowerCase();
+    const chromeBase = path.resolve(localAppData, "Google", "Chrome", "User Data").toLowerCase();
+    if (
+      norm === edgeBase ||
+      norm.startsWith(edgeBase + path.sep) ||
+      norm === chromeBase ||
+      norm.startsWith(chromeBase + path.sep)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function getRuntimeConfig(): RuntimeConfig {
   const executionMode = resolveExecutionMode();
   const browserRuntime = resolveBrowserRuntimeMode(executionMode);
   const rawExecPath = (process.env.ZOP_BROWSER_EXECUTABLE_PATH || "").trim();
   const rawUserDataDir = (process.env.ZOP_BROWSER_USER_DATA_DIR || "").trim();
-  const defaultHeadless = executionMode === "cloud" ? true : true;
+  const defaultHeadless = executionMode === "cloud";
+  const persistentBrowser =
+    executionMode === "local" && parseBooleanEnv(process.env.ZOP_PERSISTENT_BROWSER, true);
+  const browserProfileDir = rawUserDataDir
+    ? path.resolve(rawUserDataDir)
+    : getDefaultPersistentProfileDir(browserRuntime);
+  const browserCdpEnabled =
+    executionMode === "local" && parseBooleanEnv(process.env.ZOP_BROWSER_CDP_ENABLED, false);
+  let browserCdpUrl = "http://127.0.0.1:9222";
+  try {
+    browserCdpUrl = resolveBrowserCdpUrl();
+  } catch {
+    browserCdpUrl = "http://127.0.0.1:9222";
+  }
+  const closeBrowserOnShutdown = parseBooleanEnv(process.env.ZOP_CLOSE_BROWSER_ON_SHUTDOWN, true);
   const rawTimeout = Number(process.env.ZOP_LOCAL_AGENT_TIMEOUT_MS || 10_000);
   const localAgentTimeoutMs = Number.isFinite(rawTimeout)
     ? Math.min(Math.max(rawTimeout, 1_000), 120_000)
@@ -116,6 +195,11 @@ export function getRuntimeConfig(): RuntimeConfig {
     browserExecutablePath: rawExecPath ? path.resolve(rawExecPath) : null,
     browserHeadless: parseBooleanEnv(process.env.ZOP_BROWSER_HEADLESS, defaultHeadless),
     browserUserDataDir: rawUserDataDir ? path.resolve(rawUserDataDir) : null,
+    persistentBrowser,
+    browserProfileDir,
+    browserCdpEnabled,
+    browserCdpUrl,
+    closeBrowserOnShutdown,
     localAgentEnabled:
       executionMode === "local" && parseBooleanEnv(process.env.ZOP_LOCAL_AGENT_ENABLED, false),
     localAgentUrl,

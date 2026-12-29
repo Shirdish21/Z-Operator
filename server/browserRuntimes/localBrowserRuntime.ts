@@ -1,7 +1,18 @@
 import fs from "node:fs";
 import path from "node:path";
-import { chromium as playwrightChromium, type Browser, type LaunchOptions } from "playwright-core";
-import { getRuntimeConfig, type BrowserRuntimeMode } from "../runtimeConfig.ts";
+import {
+  chromium as playwrightChromium,
+  type Browser,
+  type BrowserContext,
+  type LaunchOptions,
+  type Page,
+} from "playwright-core";
+import {
+  getRuntimeConfig,
+  isSystemDefaultBrowserProfile,
+  resolveBrowserCdpUrl,
+  type BrowserRuntimeMode,
+} from "../runtimeConfig.ts";
 
 export interface LocalBrowserDiagnostics {
   runtime: BrowserRuntimeMode;
@@ -11,6 +22,8 @@ export interface LocalBrowserDiagnostics {
   headless: boolean;
   channelUsed: string | null;
   executablePath: string | null;
+  profileDir?: string | null;
+  cdpUrl?: string | null;
   detectedCandidates: Array<{ browser: "chrome" | "edge"; path: string }>;
 }
 
@@ -96,6 +109,8 @@ export async function prepareLocalBrowserRuntime(): Promise<{
       headless: cfg.browserHeadless,
       channelUsed: channel,
       executablePath,
+      profileDir: cfg.persistentBrowser ? cfg.browserProfileDir : null,
+      cdpUrl: cfg.browserCdpEnabled ? cfg.browserCdpUrl : null,
       detectedCandidates: candidates,
     },
   };
@@ -128,5 +143,112 @@ export async function launchLocalBrowser(timeoutMs = 30_000): Promise<{
   return {
     browser,
     diagnostics: prepared.diagnostics,
+  };
+}
+
+export async function launchPersistentLocalContext(options?: {
+  profileDir?: string;
+  timeoutMs?: number;
+  headless?: boolean;
+}): Promise<{
+  context: BrowserContext;
+  browser: Browser | null;
+  page: Page;
+  profileDir: string;
+  diagnostics: LocalBrowserDiagnostics;
+}> {
+  const cfg = getRuntimeConfig();
+  const prepared = await prepareLocalBrowserRuntime();
+  const profileDir = path.resolve(options?.profileDir || cfg.browserProfileDir);
+
+  if (isSystemDefaultBrowserProfile(profileDir)) {
+    throw new Error(
+      `Refusing to launch Z-Operator with your personal default browser profile (${profileDir}). Use a dedicated Z-Operator folder such as ${cfg.browserProfileDir}.`
+    );
+  }
+
+  fs.mkdirSync(profileDir, { recursive: true });
+  const headless = options?.headless ?? cfg.browserHeadless;
+  const timeoutMs = options?.timeoutMs ?? 30_000;
+
+  const launchArgs = [
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-dev-shm-usage",
+  ];
+
+  const contextOptions: Parameters<typeof playwrightChromium.launchPersistentContext>[1] = {
+    headless,
+    timeout: timeoutMs,
+    locale: "en-IN",
+    ignoreHTTPSErrors: false,
+    args: launchArgs,
+    ...(headless ? { viewport: { width: 1280, height: 800 } } : { viewport: null }),
+  };
+
+  if (prepared.executablePath) {
+    contextOptions.executablePath = prepared.executablePath;
+  } else if (prepared.channel) {
+    contextOptions.channel = prepared.channel;
+  }
+
+  let context: BrowserContext;
+  try {
+    context = await playwrightChromium.launchPersistentContext(profileDir, contextOptions);
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : String(err);
+    if (/ProcessSingleton|SingletonLock|user data directory is already in use|profile appears to be in use/i.test(raw)) {
+      throw new Error(
+        `The Z-Operator browser profile (${profileDir}) is already open in another Edge process. Close that Edge window or click Reconnect Browser / enable loopback CDP mode.`
+      );
+    }
+    throw err;
+  }
+
+  const existingPages = context.pages().filter((p) => !p.isClosed());
+  const page = existingPages[0] ?? (await context.newPage());
+
+  return {
+    context,
+    browser: context.browser(),
+    page,
+    profileDir,
+    diagnostics: {
+      ...prepared.diagnostics,
+      headless,
+      profileDir,
+    },
+  };
+}
+
+export async function connectLocalBrowserOverCdp(options?: {
+  cdpUrl?: string;
+  timeoutMs?: number;
+}): Promise<{
+  browser: Browser;
+  context: BrowserContext;
+  page: Page;
+  cdpUrl: string;
+  diagnostics: LocalBrowserDiagnostics;
+}> {
+  const cdpUrl = resolveBrowserCdpUrl(options?.cdpUrl);
+  const timeoutMs = options?.timeoutMs ?? 15_000;
+  const prepared = await prepareLocalBrowserRuntime();
+
+  const browser = await playwrightChromium.connectOverCDP(cdpUrl, { timeout: timeoutMs });
+  const existingContexts = browser.contexts();
+  const context = existingContexts[0] ?? (await browser.newContext({ locale: "en-IN", ignoreHTTPSErrors: false }));
+  const existingPages = context.pages().filter((p) => !p.isClosed());
+  const page = existingPages[0] ?? (await context.newPage());
+
+  return {
+    browser,
+    context,
+    page,
+    cdpUrl,
+    diagnostics: {
+      ...prepared.diagnostics,
+      cdpUrl,
+    },
   };
 }

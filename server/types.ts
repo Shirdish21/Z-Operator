@@ -337,7 +337,15 @@ export interface BrowserSessionInfo {
   id: string;
   task_id: string | null;
   owner_id: string;
-  status: "active" | "paused" | "manual_takeover" | "closed" | "expired";
+  status: "active" | "idle" | "paused" | "manual_takeover" | "closed" | "expired";
+  ownership?: "ephemeral_cloud" | "ephemeral_local" | "managed_persistent" | "external_cdp";
+  persistent?: boolean;
+  keep_browser_open?: boolean;
+  locked?: boolean;
+  locked_by_task_id?: string | null;
+  profile_dir?: string | null;
+  cdp_url?: string | null;
+  last_error?: string | null;
   browser_version: string | null;
   current_url: string | null;
   page_title: string | null;
