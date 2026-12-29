@@ -1,0 +1,494 @@
+{
+  "task_id": "72d9c8e0-b888-4356-8416-fdcedd88ab1e",
+  "instruction": "go to the offical youtube website, and play the song aeroplane, wait until the video ends fully",
+  "objective": "Go to the official YouTube website, search for the song aeroplane, play the video, and wait until it finishes completely.",
+  "target_url": "https://www.youtube.com/",
+  "status": "failed",
+  "model": "gemini-3.5-flash-lite",
+  "summary": "No open browser tabs remain in this session.",
+  "records": [],
+  "actions_performed": [
+    {
+      "step_index": 1,
+      "action_type": "readonly",
+      "tool_name": "plan",
+      "description": "Objective (general): Go to the official YouTube website, search for the song aeroplane, play the video, and wait until it finishes completely.",
+      "status": "done",
+      "duration_ms": 1980,
+      "url": "https://www.youtube.com/"
+    },
+    {
+      "step_index": 2,
+      "action_type": "readonly",
+      "tool_name": "launch_browser",
+      "description": "Launched real Chromium 159.0.4402.78",
+      "status": "done",
+      "duration_ms": 1335,
+      "url": "https://www.youtube.com/"
+    },
+    {
+      "step_index": 3,
+      "action_type": "readonly",
+      "tool_name": "navigate",
+      "description": "Opened https://www.youtube.com/ (YouTube)",
+      "status": "done",
+      "duration_ms": 2664,
+      "url": "https://www.youtube.com/"
+    },
+    {
+      "step_index": 4,
+      "action_type": "write",
+      "tool_name": "fill",
+      "description": "Filled ref=e2",
+      "status": "done",
+      "duration_ms": 146,
+      "url": "https://www.youtube.com/"
+    },
+    {
+      "step_index": 5,
+      "action_type": "readonly",
+      "tool_name": "click",
+      "description": "Clicked ref=e6 (button \"Search\") [verified: url_changed:https://www.youtube.com/results?search_query=aeroplane+song, title_changed:aeroplane song - YouTube]; now at https://www.youtube.com/results?search_query=aeroplane+song (\"aeroplane song - YouTube\")",
+      "status": "done",
+      "duration_ms": 367,
+      "url": "https://www.youtube.com/results?search_query=aeroplane+song"
+    },
+    {
+      "step_index": 6,
+      "action_type": "write",
+      "tool_name": "press_key",
+      "description": "Pressed key Enter (now at https://www.youtube.com/results?search_query=aeroplane+song)",
+      "status": "done",
+      "duration_ms": 489,
+      "url": "https://www.youtube.com/results?search_query=aeroplane+song"
+    },
+    {
+      "step_index": 7,
+      "action_type": "readonly",
+      "tool_name": "click",
+      "description": "Action failed (click): Operation timed out: locator.click: Timeout 10000ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('[data-zop-ref=\"e26\"]')\u001b[22m\n\u001b[2m    - locator resolved to <a id=\"video-title\" data-zop-ref=\"e26\" data-zop-obs=\"obs_4_86be69\" class=\"yt-simple-endpoint style-scope ytd-video-renderer\" title=\"Paal Dabba - Aeroplane (Music Video) | Ananya | Rahul Ashok Kumar | Think Indie\" href=\"/watch?v=LT9kzvUfvsk&list=RDLT9kzvUfvsk&start_radio=1&pp=ygUOYWVyb3BsYW5lIHNvbmegBwE%3D\" aria-label=\"Paal Dabba - Aeroplane (Music Video) | Ananya | Rahul Ashok Kumar | Think Indie 3 minutes, 51 seconds\">…</a>\u001b[22m\n\u001b[2m  - attempting click action\u001b[22m\n\u001b[2m    2 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m      - element is visible, enabled and stable\u001b[22m\n\u001b[2m      - scrolling into view if needed\u001b[22m\n\u001b[2m      - done scrolling\u001b[22m\n\u001b[2m      - <div id=\"scrim\" class=\"style-scope tp-yt-app-drawer visible\"></div> from <tp-yt-app-drawer opened=\"\" id=\"guide\" align=\"start\" swipe-open=\"\" position=\"left\" role=\"navigation\" class=\"style-scope ytd-app\" mini-guide-transition-enabled=\"\">…</tp-yt-app-drawer> subtree intercepts pointer events\u001b[22m\n\u001b[2m    - retrying click action\u001b[22m\n\u001b[2m    - waiting 20ms\u001b[22m\n\u001b[2m    2 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m      - element is visible, enabled and stable\u001b[22m\n\u001b[2m      - scrolling into view if needed\u001b[22m\n\u001b[2m      - done scrolling\u001b[22m\n\u001b[2m      - <div id=\"scrim\" class=\"style-scope tp-yt-app-drawer visible\"></div> from <tp-yt-app-drawer opened=\"\" id=\"guide\" align=\"start\" swipe-open=\"\" position=\"left\" role=\"navigation\" class=\"style-scope ytd-app\" mini-guide-transition-enabled=\"\">…</tp-yt-app-drawer> subtree intercepts pointer events\u001b[22m\n\u001b[2m    - retrying click action\u001b[22m\n\u001b[2m      - waiting 100ms\u001b[22m\n\u001b[2m    19 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m       - element is visible, enabled and stable\u001b[22m\n\u001b[2m       - scrolling into view if needed\u001b[22m\n\u001b[2m       - done scrolling\u001b[22m\n\u001b[2m       - <div id=\"scrim\" class=\"style-scope tp-yt-app-drawer visible\"></div> from <tp-yt-app-drawer opened=\"\" id=\"guide\" align=\"start\" swipe-open=\"\" position=\"left\" role=\"navigation\" class=\"style-scope ytd-app\" mini-guide-transition-enabled=\"\">…</tp-yt-app-drawer> subtree intercepts pointer events\u001b[22m\n\u001b[2m     - retrying click action\u001b[22m\n\u001b[2m       - waiting 500ms\u001b[22m\n",
+      "status": "recovered",
+      "duration_ms": 10081,
+      "url": "https://www.youtube.com/results?search_query=aeroplane+song"
+    },
+    {
+      "step_index": 8,
+      "action_type": "readonly",
+      "tool_name": "navigate",
+      "description": "Navigated to https://www.youtube.com/watch?v=LT9kzvUfvsk (HTTP 200, title=\"Paal Dabba - Aeroplane (Music Video) | Ananya | Rahul Ashok Kumar | Think Indie - YouTube\")",
+      "status": "done",
+      "duration_ms": 3041,
+      "url": "https://www.youtube.com/watch?v=LT9kzvUfvsk"
+    },
+    {
+      "step_index": 9,
+      "action_type": "readonly",
+      "tool_name": "click",
+      "description": "Clicked ref=e1->e16 (button \"Save to playlist\") (recovered stale ref via safe fallback) [verified: dom_content_changed]; now at https://www.youtube.com/watch?v=LT9kzvUfvsk (\"Paal Dabba - Aeroplane (Music Video) | Ananya | Rahul Ashok Kumar | Think Indie - YouTube\")",
+      "status": "done",
+      "duration_ms": 617,
+      "url": "https://www.youtube.com/watch?v=LT9kzvUfvsk"
+    },
+    {
+      "step_index": 10,
+      "action_type": "readonly",
+      "tool_name": "wait",
+      "description": "Waited 8000ms",
+      "status": "done",
+      "duration_ms": 8090,
+      "url": "https://www.youtube.com/watch?v=LT9kzvUfvsk"
+    },
+    {
+      "step_index": 11,
+      "action_type": "readonly",
+      "tool_name": "wait",
+      "description": "Waited 8000ms",
+      "status": "done",
+      "duration_ms": 8128,
+      "url": "https://www.youtube.com/watch?v=LT9kzvUfvsk"
+    },
+    {
+      "step_index": 12,
+      "action_type": "readonly",
+      "tool_name": "wait",
+      "description": "Waited 8000ms",
+      "status": "done",
+      "duration_ms": 8092,
+      "url": "https://www.youtube.com/watch?v=LT9kzvUfvsk"
+    },
+    {
+      "step_index": 13,
+      "action_type": "readonly",
+      "tool_name": "wait",
+      "description": "Action failed (wait): No open browser tabs remain in this session.",
+      "status": "recovered",
+      "duration_ms": 23,
+      "url": "https://www.youtube.com/watch?v=LT9kzvUfvsk"
+    },
+    {
+      "step_index": 14,
+      "action_type": "readonly",
+      "tool_name": "error",
+      "description": "No open browser tabs remain in this session.",
+      "status": "error",
+      "duration_ms": null,
+      "url": "https://www.youtube.com/watch?v=LT9kzvUfvsk"
+    }
+  ],
+  "approval_decisions": [],
+  "steps": [
+    {
+      "step_index": 1,
+      "action_type": "readonly",
+      "tool_name": "plan",
+      "description": "Objective (general): Go to the official YouTube website, search for the song aeroplane, play the video, and wait until it finishes completely.",
+      "reason": "Planned 4 milestone(s), required fields: [dynamic] using gemini-3.5-flash-lite.",
+      "status": "done",
+      "url": "https://www.youtube.com/",
+      "screenshot_path": null,
+      "timestamp": "2026-12-28T20:03:17.091Z",
+      "duration_ms": 1980,
+      "error": null,
+      "observation_summary": null
+    },
+    {
+      "step_index": 2,
+      "action_type": "readonly",
+      "tool_name": "launch_browser",
+      "description": "Launched real Chromium 159.0.4402.78",
+      "reason": null,
+      "status": "done",
+      "url": "https://www.youtube.com/",
+      "screenshot_path": null,
+      "timestamp": "2026-12-28T20:03:17.183Z",
+      "duration_ms": 1335,
+      "error": null,
+      "observation_summary": "Session 01630fbe active"
+    },
+    {
+      "step_index": 3,
+      "action_type": "readonly",
+      "tool_name": "navigate",
+      "description": "Opened https://www.youtube.com/ (YouTube)",
+      "reason": null,
+      "status": "done",
+      "url": "https://www.youtube.com/",
+      "screenshot_path": "/api/tasks/72d9c8e0-b888-4356-8416-fdcedd88ab1e/screenshots/3-1798488200611.png",
+      "timestamp": "2026-12-28T20:03:21.719Z",
+      "duration_ms": 2664,
+      "error": null,
+      "observation_summary": "Type=homepage | URL=https://www.youtube.com/ | Title=\"YouTube\" | 3 interactive | no tables | no repeated lists"
+    },
+    {
+      "step_index": 4,
+      "action_type": "write",
+      "tool_name": "fill",
+      "description": "Filled ref=e2",
+      "reason": "I am on the YouTube homepage. I will search for 'aeroplane song' using the search input element.",
+      "status": "done",
+      "url": "https://www.youtube.com/",
+      "screenshot_path": null,
+      "timestamp": "2026-12-28T20:03:25.402Z",
+      "duration_ms": 146,
+      "error": null,
+      "observation_summary": "Type=homepage | URL=https://www.youtube.com/ | Title=\"YouTube\" | 13 interactive | no tables | no repeated lists"
+    },
+    {
+      "step_index": 5,
+      "action_type": "readonly",
+      "tool_name": "click",
+      "description": "Clicked ref=e6 (button \"Search\") [verified: url_changed:https://www.youtube.com/results?search_query=aeroplane+song, title_changed:aeroplane song - YouTube]; now at https://www.youtube.com/results?search_query=aeroplane+song (\"aeroplane song - YouTube\")",
+      "reason": "I have filled the search box with 'aeroplane song' and will now click the search button to perform the search.",
+      "status": "done",
+      "url": "https://www.youtube.com/results?search_query=aeroplane+song",
+      "screenshot_path": "/api/tasks/72d9c8e0-b888-4356-8416-fdcedd88ab1e/screenshots/5-1798488207708.png",
+      "timestamp": "2026-12-28T20:03:28.469Z",
+      "duration_ms": 367,
+      "error": null,
+      "observation_summary": "Type=detail | URL=https://www.youtube.com/results?search_query=aeroplane+song | Title=\"aeroplane song - YouTube\" | 27 interactive | no tables | no repeated lists"
+    },
+    {
+      "step_index": 6,
+      "action_type": "write",
+      "tool_name": "press_key",
+      "description": "Pressed key Enter (now at https://www.youtube.com/results?search_query=aeroplane+song)",
+      "reason": "I am on the YouTube search results page for 'aeroplane song'. I will press Enter to ensure the search is fully submitted and results appear.",
+      "status": "done",
+      "url": "https://www.youtube.com/results?search_query=aeroplane+song",
+      "screenshot_path": "/api/tasks/72d9c8e0-b888-4356-8416-fdcedd88ab1e/screenshots/6-1798488211299.jpg",
+      "timestamp": "2026-12-28T20:03:32.098Z",
+      "duration_ms": 489,
+      "error": null,
+      "observation_summary": "Type=detail | URL=https://www.youtube.com/results?search_query=aeroplane+song | Title=\"aeroplane song - YouTube\" | 103 interactive | no tables | no repeated lists"
+    },
+    {
+      "step_index": 7,
+      "action_type": "readonly",
+      "tool_name": "click",
+      "description": "Action failed (click): Operation timed out: locator.click: Timeout 10000ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('[data-zop-ref=\"e26\"]')\u001b[22m\n\u001b[2m    - locator resolved to <a id=\"video-title\" data-zop-ref=\"e26\" data-zop-obs=\"obs_4_86be69\" class=\"yt-simple-endpoint style-scope ytd-video-renderer\" title=\"Paal Dabba - Aeroplane (Music Video) | Ananya | Rahul Ashok Kumar | Think Indie\" href=\"/watch?v=LT9kzvUfvsk&list=RDLT9kzvUfvsk&start_radio=1&pp=ygUOYWVyb3BsYW5lIHNvbmegBwE%3D\" aria-label=\"Paal Dabba - Aeroplane (Music Video) | Ananya | Rahul Ashok Kumar | Think Indie 3 minutes, 51 seconds\">…</a>\u001b[22m\n\u001b[2m  - attempting click action\u001b[22m\n\u001b[2m    2 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m      - element is visible, enabled and stable\u001b[22m\n\u001b[2m      - scrolling into view if needed\u001b[22m\n\u001b[2m      - done scrolling\u001b[22m\n\u001b[2m      - <div id=\"scrim\" class=\"style-scope tp-yt-app-drawer visible\"></div> from <tp-yt-app-drawer opened=\"\" id=\"guide\" align=\"start\" swipe-open=\"\" position=\"left\" role=\"navigation\" class=\"style-scope ytd-app\" mini-guide-transition-enabled=\"\">…</tp-yt-app-drawer> subtree intercepts pointer events\u001b[22m\n\u001b[2m    - retrying click action\u001b[22m\n\u001b[2m    - waiting 20ms\u001b[22m\n\u001b[2m    2 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m      - element is visible, enabled and stable\u001b[22m\n\u001b[2m      - scrolling into view if needed\u001b[22m\n\u001b[2m      - done scrolling\u001b[22m\n\u001b[2m      - <div id=\"scrim\" class=\"style-scope tp-yt-app-drawer visible\"></div> from <tp-yt-app-drawer opened=\"\" id=\"guide\" align=\"start\" swipe-open=\"\" position=\"left\" role=\"navigation\" class=\"style-scope ytd-app\" mini-guide-transition-enabled=\"\">…</tp-yt-app-drawer> subtree intercepts pointer events\u001b[22m\n\u001b[2m    - retrying click action\u001b[22m\n\u001b[2m      - waiting 100ms\u001b[22m\n\u001b[2m    19 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m       - element is visible, enabled and stable\u001b[22m\n\u001b[2m       - scrolling into view if needed\u001b[22m\n\u001b[2m       - done scrolling\u001b[22m\n\u001b[2m       - <div id=\"scrim\" class=\"style-scope tp-yt-app-drawer visible\"></div> from <tp-yt-app-drawer opened=\"\" id=\"guide\" align=\"start\" swipe-open=\"\" position=\"left\" role=\"navigation\" class=\"style-scope ytd-app\" mini-guide-transition-enabled=\"\">…</tp-yt-app-drawer> subtree intercepts pointer events\u001b[22m\n\u001b[2m     - retrying click action\u001b[22m\n\u001b[2m       - waiting 500ms\u001b[22m\n",
+      "reason": "I will click on the first search result for the Aeroplane song to open and play it.",
+      "status": "recovered",
+      "url": "https://www.youtube.com/results?search_query=aeroplane+song",
+      "screenshot_path": "/api/tasks/72d9c8e0-b888-4356-8416-fdcedd88ab1e/screenshots/7-1798488224945.jpg",
+      "timestamp": "2026-12-28T20:03:46.033Z",
+      "duration_ms": 10081,
+      "error": "Operation timed out: locator.click: Timeout 10000ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('[data-zop-ref=\"e26\"]')\u001b[22m\n\u001b[2m    - locator resolved to <a id=\"video-title\" data-zop-ref=\"e26\" data-zop-obs=\"obs_4_86be69\" class=\"yt-simple-endpoint style-scope ytd-video-renderer\" title=\"Paal Dabba - Aeroplane (Music Video) | Ananya | Rahul Ashok Kumar | Think Indie\" href=\"/watch?v=LT9kzvUfvsk&list=RDLT9kzvUfvsk&start_radio=1&pp=ygUOYWVyb3BsYW5lIHNvbmegBwE%3D\" aria-label=\"Paal Dabba - Aeroplane (Music Video) | Ananya | Rahul Ashok Kumar | Think Indie 3 minutes, 51 seconds\">…</a>\u001b[22m\n\u001b[2m  - attempting click action\u001b[22m\n\u001b[2m    2 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m      - element is visible, enabled and stable\u001b[22m\n\u001b[2m      - scrolling into view if needed\u001b[22m\n\u001b[2m      - done scrolling\u001b[22m\n\u001b[2m      - <div id=\"scrim\" class=\"style-scope tp-yt-app-drawer visible\"></div> from <tp-yt-app-drawer opened=\"\" id=\"guide\" align=\"start\" swipe-open=\"\" position=\"left\" role=\"navigation\" class=\"style-scope ytd-app\" mini-guide-transition-enabled=\"\">…</tp-yt-app-drawer> subtree intercepts pointer events\u001b[22m\n\u001b[2m    - retrying click action\u001b[22m\n\u001b[2m    - waiting 20ms\u001b[22m\n\u001b[2m    2 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m      - element is visible, enabled and stable\u001b[22m\n\u001b[2m      - scrolling into view if needed\u001b[22m\n\u001b[2m      - done scrolling\u001b[22m\n\u001b[2m      - <div id=\"scrim\" class=\"style-scope tp-yt-app-drawer visible\"></div> from <tp-yt-app-drawer opened=\"\" id=\"guide\" align=\"start\" swipe-open=\"\" position=\"left\" role=\"navigation\" class=\"style-scope ytd-app\" mini-guide-transition-enabled=\"\">…</tp-yt-app-drawer> subtree intercepts pointer events\u001b[22m\n\u001b[2m    - retrying click action\u001b[22m\n\u001b[2m      - waiting 100ms\u001b[22m\n\u001b[2m    19 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m       - element is visible, enabled and stable\u001b[22m\n\u001b[2m       - scrolling into view if needed\u001b[22m\n\u001b[2m       - done scrolling\u001b[22m\n\u001b[2m       - <div id=\"scrim\" class=\"style-scope tp-yt-app-drawer visible\"></div> from <tp-yt-app-drawer opened=\"\" id=\"guide\" align=\"start\" swipe-open=\"\" position=\"left\" role=\"navigation\" class=\"style-scope ytd-app\" mini-guide-transition-enabled=\"\">…</tp-yt-app-drawer> subtree intercepts pointer events\u001b[22m\n\u001b[2m     - retrying click action\u001b[22m\n\u001b[2m       - waiting 500ms\u001b[22m\n",
+      "observation_summary": null
+    },
+    {
+      "step_index": 8,
+      "action_type": "readonly",
+      "tool_name": "navigate",
+      "description": "Navigated to https://www.youtube.com/watch?v=LT9kzvUfvsk (HTTP 200, title=\"Paal Dabba - Aeroplane (Music Video) | Ananya | Rahul Ashok Kumar | Think Indie - YouTube\")",
+      "reason": "Direct navigation to the YouTube video URL will bypass the UI interception issue (scrim overlay) encountered when clicking element e26.",
+      "status": "done",
+      "url": "https://www.youtube.com/watch?v=LT9kzvUfvsk",
+      "screenshot_path": "/api/tasks/72d9c8e0-b888-4356-8416-fdcedd88ab1e/screenshots/8-1798488233795.jpg",
+      "timestamp": "2026-12-28T20:03:55.407Z",
+      "duration_ms": 3041,
+      "error": null,
+      "observation_summary": "Type=detail | URL=https://www.youtube.com/watch?v=LT9kzvUfvsk | Title=\"Paal Dabba - Aeroplane (Music Video) | Ananya | Rahul Ashok Kumar | Think Indie - YouTube\" | 12 interactive | no tables | no repeated lists"
+    },
+    {
+      "step_index": 9,
+      "action_type": "readonly",
+      "tool_name": "click",
+      "description": "Clicked ref=e1->e16 (button \"Save to playlist\") (recovered stale ref via safe fallback) [verified: dom_content_changed]; now at https://www.youtube.com/watch?v=LT9kzvUfvsk (\"Paal Dabba - Aeroplane (Music Video) | Ananya | Rahul Ashok Kumar | Think Indie - YouTube\")",
+      "reason": "The video page is loaded. I will click the play button to start playback of the song.",
+      "status": "done",
+      "url": "https://www.youtube.com/watch?v=LT9kzvUfvsk",
+      "screenshot_path": "/api/tasks/72d9c8e0-b888-4356-8416-fdcedd88ab1e/screenshots/9-1798488238777.jpg",
+      "timestamp": "2026-12-28T20:03:59.625Z",
+      "duration_ms": 617,
+      "error": null,
+      "observation_summary": "Type=detail | URL=https://www.youtube.com/watch?v=LT9kzvUfvsk | Title=\"Paal Dabba - Aeroplane (Music Video) | Ananya | Rahul Ashok Kumar | Think Indie - YouTube\" | 120 interactive | no tables | no repeated lists"
+    },
+    {
+      "step_index": 10,
+      "action_type": "readonly",
+      "tool_name": "wait",
+      "description": "Waited 8000ms",
+      "reason": "The video 'Paal Dabba - Aeroplane' is loaded and currently playing. I need to wait until the video finishes completely (duration is 3:50).",
+      "status": "done",
+      "url": "https://www.youtube.com/watch?v=LT9kzvUfvsk",
+      "screenshot_path": null,
+      "timestamp": "2026-12-28T20:04:12.784Z",
+      "duration_ms": 8090,
+      "error": null,
+      "observation_summary": "Type=detail | URL=https://www.youtube.com/watch?v=LT9kzvUfvsk | Title=\"Paal Dabba - Aeroplane (Music Video) | Ananya | Rahul Ashok Kumar | Think Indie - YouTube\" | 120 interactive | no tables | no repeated lists"
+    },
+    {
+      "step_index": 11,
+      "action_type": "readonly",
+      "tool_name": "wait",
+      "description": "Waited 8000ms",
+      "reason": "The video is currently playing at 0:03 out of 3:50. I need to wait for the remainder of the video to finish completely.",
+      "status": "done",
+      "url": "https://www.youtube.com/watch?v=LT9kzvUfvsk",
+      "screenshot_path": null,
+      "timestamp": "2026-12-28T20:04:22.850Z",
+      "duration_ms": 8128,
+      "error": null,
+      "observation_summary": "Type=detail | URL=https://www.youtube.com/watch?v=LT9kzvUfvsk | Title=\"Paal Dabba - Aeroplane (Music Video) | Ananya | Rahul Ashok Kumar | Think Indie - YouTube\" | 120 interactive | no tables | no repeated lists"
+    },
+    {
+      "step_index": 12,
+      "action_type": "readonly",
+      "tool_name": "wait",
+      "description": "Waited 8000ms",
+      "reason": "The video is playing and is currently at 0:30 of 3:50. Waiting for it to finish completely.",
+      "status": "done",
+      "url": "https://www.youtube.com/watch?v=LT9kzvUfvsk",
+      "screenshot_path": null,
+      "timestamp": "2026-12-28T20:04:37.547Z",
+      "duration_ms": 8092,
+      "error": null,
+      "observation_summary": "Type=detail | URL=https://www.youtube.com/watch?v=LT9kzvUfvsk | Title=\"Paal Dabba - Aeroplane (Music Video) | Ananya | Rahul Ashok Kumar | Think Indie - YouTube\" | 120 interactive | no tables | no repeated lists"
+    },
+    {
+      "step_index": 13,
+      "action_type": "readonly",
+      "tool_name": "wait",
+      "description": "Action failed (wait): No open browser tabs remain in this session.",
+      "reason": "The video is playing and currently at 0:45 of 3:50. I will wait longer to let the video progress towards the end.",
+      "status": "recovered",
+      "url": "https://www.youtube.com/watch?v=LT9kzvUfvsk",
+      "screenshot_path": null,
+      "timestamp": "2026-12-28T20:05:14.109Z",
+      "duration_ms": 23,
+      "error": "No open browser tabs remain in this session.",
+      "observation_summary": null
+    },
+    {
+      "step_index": 14,
+      "action_type": "readonly",
+      "tool_name": "error",
+      "description": "No open browser tabs remain in this session.",
+      "reason": null,
+      "status": "error",
+      "url": "https://www.youtube.com/watch?v=LT9kzvUfvsk",
+      "screenshot_path": null,
+      "timestamp": "2026-12-28T20:05:14.226Z",
+      "duration_ms": null,
+      "error": "No open browser tabs remain in this session.",
+      "observation_summary": null
+    }
+  ],
+  "screenshots": [
+    "/api/tasks/72d9c8e0-b888-4356-8416-fdcedd88ab1e/screenshots/3-1798488200611.png",
+    "/api/tasks/72d9c8e0-b888-4356-8416-fdcedd88ab1e/screenshots/5-1798488207708.png",
+    "/api/tasks/72d9c8e0-b888-4356-8416-fdcedd88ab1e/screenshots/6-1798488211299.jpg",
+    "/api/tasks/72d9c8e0-b888-4356-8416-fdcedd88ab1e/screenshots/7-1798488224945.jpg",
+    "/api/tasks/72d9c8e0-b888-4356-8416-fdcedd88ab1e/screenshots/8-1798488233795.jpg",
+    "/api/tasks/72d9c8e0-b888-4356-8416-fdcedd88ab1e/screenshots/9-1798488238777.jpg"
+  ],
+  "errors": [
+    "Step error (click): Operation timed out: locator.click: Timeout 10000ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('[data-zop-ref=\"e26\"]')\u001b[22m\n\u001b[2m    - locator resolved to <a id=\"video-title\" data-zop-ref=\"e26\" data-zop-obs=\"obs_4_86be69\" class=\"yt-simple-endpoint style-scope ytd-video-renderer\" title=\"Paal Dabba - Aeroplane (Music Video) | Ananya | Rahul Ashok Kumar | Think Indie\" href=\"/watch?v=LT9kzvUfvsk&list=RDLT9kzvUfvsk&start_radio=1&pp=ygUOYWVyb3BsYW5lIHNvbmegBwE%3D\" aria-label=\"Paal Dabba - Aeroplane (Music Video) | Ananya | Rahul Ashok Kumar | Think Indie 3 minutes, 51 seconds\">…</a>\u001b[22m\n\u001b[2m  - attempting click action\u001b[22m\n\u001b[2m    2 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m      - element is visible, enabled and stable\u001b[22m\n\u001b[2m      - scrolling into view if needed\u001b[22m\n\u001b[2m      - done scrolling\u001b[22m\n\u001b[2m      - <div id=\"scrim\" class=\"style-scope tp-yt-app-drawer visible\"></div> from <tp-yt-app-drawer opened=\"\" id=\"guide\" align=\"start\" swipe-open=\"\" position=\"left\" role=\"navigation\" class=\"style-scope ytd-app\" mini-guide-transition-enabled=\"\">…</tp-yt-app-drawer> subtree intercepts pointer events\u001b[22m\n\u001b[2m    - retrying click action\u001b[22m\n\u001b[2m    - waiting 20ms\u001b[22m\n\u001b[2m    2 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m      - element is visible, enabled and stable\u001b[22m\n\u001b[2m      - scrolling into view if needed\u001b[22m\n\u001b[2m      - done scrolling\u001b[22m\n\u001b[2m      - <div id=\"scrim\" class=\"style-scope tp-yt-app-drawer visible\"></div> from <tp-yt-app-drawer opened=\"\" id=\"guide\" align=\"start\" swipe-open=\"\" position=\"left\" role=\"navigation\" class=\"style-scope ytd-app\" mini-guide-transition-enabled=\"\">…</tp-yt-app-drawer> subtree intercepts pointer events\u001b[22m\n\u001b[2m    - retrying click action\u001b[22m\n\u001b[2m      - waiting 100ms\u001b[22m\n\u001b[2m    19 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m       - element is visible, enabled and stable\u001b[22m\n\u001b[2m       - scrolling into view if needed\u001b[22m\n\u001b[2m       - done scrolling\u001b[22m\n\u001b[2m       - <div id=\"scrim\" class=\"style-scope tp-yt-app-drawer visible\"></div> from <tp-yt-app-drawer opened=\"\" id=\"guide\" align=\"start\" swipe-open=\"\" position=\"left\" role=\"navigation\" class=\"style-scope ytd-app\" mini-guide-transition-enabled=\"\">…</tp-yt-app-drawer> subtree intercepts pointer events\u001b[22m\n\u001b[2m     - retrying click action\u001b[22m\n\u001b[2m       - waiting 500ms\u001b[22m\n",
+    "Step error (wait): No open browser tabs remain in this session.",
+    "No open browser tabs remain in this session."
+  ],
+  "verification": {
+    "passed": false,
+    "summary": "No open browser tabs remain in this session.",
+    "gate_verified": true,
+    "final_decision": "failed",
+    "browser_evidence": []
+  },
+  "timings": {
+    "agent_init_ms": 1980,
+    "browser_start_ms": 1335,
+    "agent_loop_ms": 0,
+    "approval_wait_ms": 0,
+    "verification_ms": 0,
+    "report_gen_ms": 0,
+    "total_ms": 119160,
+    "execution_ms": 119160,
+    "model_calls": 11,
+    "avg_api_call_ms": 6013,
+    "api_calls": [
+      {
+        "call": 1,
+        "duration_ms": 1915,
+        "model_version": "gemini-3.5-flash-lite",
+        "ok": true
+      },
+      {
+        "call": 2,
+        "duration_ms": 3480,
+        "model_version": "gemini-3.5-flash-lite",
+        "ok": true
+      },
+      {
+        "call": 3,
+        "duration_ms": 1681,
+        "model_version": "gemini-3.5-flash-lite",
+        "ok": true
+      },
+      {
+        "call": 4,
+        "duration_ms": 1949,
+        "model_version": "gemini-3.5-flash-lite",
+        "ok": true
+      },
+      {
+        "call": 5,
+        "duration_ms": 2465,
+        "model_version": "gemini-3.5-flash-lite",
+        "ok": true
+      },
+      {
+        "call": 6,
+        "duration_ms": 2469,
+        "model_version": "gemini-3.5-flash-lite",
+        "ok": true
+      },
+      {
+        "call": 7,
+        "duration_ms": 2233,
+        "model_version": "gemini-3.5-flash-lite",
+        "ok": true
+      },
+      {
+        "call": 8,
+        "duration_ms": 5014,
+        "model_version": "gemini-3.5-flash-lite",
+        "ok": true
+      },
+      {
+        "call": 9,
+        "duration_ms": 1898,
+        "model_version": "gemini-3.5-flash-lite",
+        "ok": true
+      },
+      {
+        "call": 10,
+        "duration_ms": 6559,
+        "model_version": "gemini-3.5-flash-lite",
+        "ok": true
+      },
+      {
+        "call": 11,
+        "duration_ms": 36476,
+        "model_version": "gemini-3.5-flash-lite",
+        "ok": true
+      }
+    ],
+    "retries": 2
+  },
+  "research_summary": {
+    "mode": "general",
+    "requested_fields": [],
+    "stats": {
+      "discovered": 0,
+      "inspected": 0,
+      "verified": 0,
+      "unavailable": 0,
+      "skipped": 0,
+      "total_saved": 0,
+      "pages_visited": 3
+    },
+    "pages_visited": [
+      "https://www.youtube.com/",
+      "https://www.youtube.com/results?search_query=aeroplane+song",
+      "https://www.youtube.com/watch?v=LT9kzvUfvsk"
+    ],
+    "candidates": [],
+    "report_requested": false,
+    "limitations": []
+  },
+  "metadata": {
+    "model": "gemini-3.5-flash-lite",
+    "completed_at": "2026-12-28T20:05:14.271Z",
+    "extracted_count": 0,
+    "real_chromium": true,
+    "browser_version": "159.0.4402.78",
+    "research_mode": "general",
+    "research_stats": {
+      "discovered": 0,
+      "inspected": 0,
+      "verified": 0,
+      "unavailable": 0,
+      "skipped": 0,
+      "total_saved": 0,
+      "pages_visited": 3
+    },
+    "access_method": "playwright",
+    "access_attempts": [
+      {
+        "url": "https://www.youtube.com/",
+        "method": "playwright",
+        "status": "ok",
+        "note": "HTTP 200 \"YouTube\"",
+        "timestamp": "2026-12-28T20:03:19.882Z"
+      },
+      {
+        "url": "https://www.youtube.com/watch?v=LT9kzvUfvsk",
+        "method": "playwright",
+        "status": "ok",
+        "note": "HTTP 200 \"Paal Dabba - Aeroplane (Music Video) | Ananya | Rahul Ashok Kumar | Think Indie - YouTube\"",
+        "timestamp": "2026-12-28T20:03:51.590Z"
+      }
+    ],
+    "unsupported_sites": []
+  }
+}

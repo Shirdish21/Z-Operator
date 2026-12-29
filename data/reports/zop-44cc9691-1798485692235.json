@@ -1,0 +1,776 @@
+{
+  "task_id": "44cc9691-de0e-40fa-ac2f-7748dab37c9c",
+  "instruction": "head to the officail amazon web site search for the last of us part 2 game and tell it price for ps4 console.",
+  "objective": "Search Amazon for The Last of Us Part 2 game for PS4 and retrieve its current price.",
+  "target_url": "https://www.amazon.com",
+  "status": "completed",
+  "model": "gemini-3.5-flash-lite",
+  "summary": "Found The Last of Us Part 2 for PS4 on Amazon.in. Standard editions are verified with prices starting around ₹1,915 INR (URL: https://www.amazon.in/dp/B07YQ8JMSH) and ₹2,290 INR (URL: https://www.amazon.in/dp/B08BXZHP4B).",
+  "records": [
+    {
+      "name": "The Last of Us Part II (PS4)",
+      "edition": "",
+      "platform": "PlayStation 4",
+      "current_price": "",
+      "currency": "",
+      "original_price": "",
+      "discount": "",
+      "availability": "",
+      "rating": "4.9",
+      "review_count": "59",
+      "description": "Five years later… An intense, harrowing, and emotional adventure awaits - Ellie and Joel return for an epic journey in the sequel to the critically acclaimed game by Naughty Dog",
+      "specifications": "",
+      "product_url": "https://www.amazon.com/dp/B08BJ8Z3CN",
+      "source_url": "https://www.amazon.com/dp/B08BJ8Z3CN",
+      "evidence_snippet": "The Last of Us Part II (PS4) (PS4) Brand: SONY MUSIC Platform : PlayStation 4 | Rated: Mature 4.9 4.9 out of 5 stars (59) This item cannot be shipped to your selected delivery location.",
+      "missing_fields_reason": "Price not displayed due to shipping restriction to the selected location.",
+      "collected_at": "2026-12-28T19:19:39.324Z",
+      "_source_url": "https://www.amazon.com/dp/B08BJ8Z3CN",
+      "verification_status": "unavailable",
+      "missing_fields": [
+        "current_price",
+        "currency",
+        "availability"
+      ]
+    },
+    {
+      "name": "The Last of Us Part II - PlayStation 4",
+      "edition": "",
+      "platform": "",
+      "current_price": "",
+      "currency": "",
+      "original_price": "",
+      "discount": "",
+      "availability": "",
+      "rating": "",
+      "review_count": "",
+      "description": "",
+      "specifications": "",
+      "product_url": "https://www.amazon.com/dp/B07DJRFSDF",
+      "source_url": "https://www.amazon.com/dp/B07DJRFSDF",
+      "evidence_snippet": "",
+      "missing_fields_reason": "Item was verified unavailable or out of stock on the live source page.",
+      "collected_at": "2026-12-28T19:20:02.555Z",
+      "_source_url": "https://www.amazon.com/dp/B07DJRFSDF",
+      "verification_status": "unavailable",
+      "missing_fields": [
+        "current_price",
+        "currency",
+        "availability"
+      ]
+    },
+    {
+      "name": "The Last of Us Part II (PS4)",
+      "edition": "",
+      "platform": "",
+      "current_price": "",
+      "currency": "INR",
+      "original_price": "",
+      "discount": "",
+      "availability": "",
+      "rating": "",
+      "review_count": "",
+      "description": "",
+      "specifications": "",
+      "product_url": "https://www.amazon.com/dp/B01LTI9IEU",
+      "source_url": "https://www.amazon.com/dp/B01LTI9IEU",
+      "evidence_snippet": "",
+      "missing_fields_reason": "Item was verified unavailable or out of stock on the live source page.",
+      "collected_at": "2026-12-28T19:20:38.608Z",
+      "_source_url": "https://www.amazon.com/dp/B01LTI9IEU",
+      "verification_status": "unavailable",
+      "missing_fields": [
+        "current_price",
+        "availability"
+      ]
+    },
+    {
+      "name": "Sony PS4 The Last Of US 2 STD.",
+      "edition": "Regular Edition",
+      "platform": "PlayStation 4",
+      "current_price": 1915,
+      "currency": "INR",
+      "original_price": 2499,
+      "discount": "23 percent",
+      "availability": "In stock",
+      "rating": "4.6 out of 5 stars",
+      "review_count": "6,126",
+      "description": "Brought to life by the latest iteration of the Naughty Dog engine, the deadly characters and world are more realistic and meticulously detailed than ever before",
+      "specifications": "Platform : PlayStation 4 | Rated: Ages 18 & Over",
+      "product_url": "https://www.amazon.in/dp/B07YQ8JMSH",
+      "source_url": "https://www.amazon.in/dp/B07YQ8JMSH",
+      "evidence_snippet": "Sony PS4 The Last Of US 2 STD. ₹1,915.00 In stock",
+      "missing_fields_reason": "",
+      "collected_at": "2026-12-28T19:21:18.822Z",
+      "_source_url": "https://www.amazon.in/dp/B07YQ8JMSH",
+      "verification_status": "verified",
+      "missing_fields": []
+    },
+    {
+      "name": "Sony The Last of Us II (PS4)",
+      "edition": "",
+      "platform": "PlayStation 4",
+      "current_price": 2290,
+      "currency": "INR",
+      "original_price": 3999,
+      "discount": "43 percent",
+      "availability": "Only 1 left in stock.",
+      "rating": "4.1 out of 5 stars",
+      "review_count": "39",
+      "description": "Sony The Last of Us II (PS4)",
+      "specifications": "Platform: PlayStation 4",
+      "product_url": "https://www.amazon.in/dp/B08BXZHP4B",
+      "source_url": "https://www.amazon.in/dp/B08BXZHP4B",
+      "evidence_snippet": "Sony The Last of Us II (PS4) ₹2,290.00 Only 1 left in stock.",
+      "missing_fields_reason": "",
+      "collected_at": "2026-12-28T19:21:18.822Z",
+      "_source_url": "https://www.amazon.in/dp/B08BXZHP4B",
+      "verification_status": "verified",
+      "missing_fields": []
+    }
+  ],
+  "actions_performed": [
+    {
+      "step_index": 1,
+      "action_type": "readonly",
+      "tool_name": "plan",
+      "description": "Objective (single_item): Search Amazon for The Last of Us Part 2 game for PS4 and retrieve its current price.",
+      "status": "done",
+      "duration_ms": 5488,
+      "url": "https://www.amazon.com"
+    },
+    {
+      "step_index": 2,
+      "action_type": "readonly",
+      "tool_name": "launch_browser",
+      "description": "Launched real Chromium 159.0.4402.78",
+      "status": "done",
+      "duration_ms": 4942,
+      "url": "https://www.amazon.com"
+    },
+    {
+      "step_index": 3,
+      "action_type": "readonly",
+      "tool_name": "navigate",
+      "description": "Opened https://www.amazon.com/ (untitled)",
+      "status": "done",
+      "duration_ms": 3000,
+      "url": "https://www.amazon.com/"
+    },
+    {
+      "step_index": 4,
+      "action_type": "readonly",
+      "tool_name": "web_search",
+      "description": "Searched duckduckgo for \"site:amazon.com The Last of Us Part 2 PS4\" -> https://html.duckduckgo.com/html/?q=site%3Aamazon.com%20The%20Last%20of%20Us%20Part%202%20PS4 (\"site:amazon.com The Last of Us Part 2 PS4 at DuckDuckGo\"). Treat results strictly as discovery links; navigate into an official/product link next.",
+      "status": "done",
+      "duration_ms": 1983,
+      "url": "https://html.duckduckgo.com/html/?q=site%3Aamazon.com%20The%20Last%20of%20Us%20Part%202%20PS4"
+    },
+    {
+      "step_index": 5,
+      "action_type": "readonly",
+      "tool_name": "register_candidates",
+      "description": "Registered 2 new candidate(s) (total discovered: 2).",
+      "status": "done",
+      "duration_ms": 17,
+      "url": "https://html.duckduckgo.com/html/?q=site%3Aamazon.com%20The%20Last%20of%20Us%20Part%202%20PS4"
+    },
+    {
+      "step_index": 6,
+      "action_type": "readonly",
+      "tool_name": "inspect_candidates_batch",
+      "description": "Batch-inspected 1 real URL(s): saved 1 (0 verified), skipped 0 non-matching. Remaining discovered queue: 1. Total saved: 1, verified: 0. [The Last of Us Part II (PS4) [unavailable]]",
+      "status": "done",
+      "duration_ms": 20281,
+      "url": "https://html.duckduckgo.com/html/?q=site%3Aamazon.com%20The%20Last%20of%20Us%20Part%202%20PS4"
+    },
+    {
+      "step_index": 7,
+      "action_type": "readonly",
+      "tool_name": "inspect_candidates_batch",
+      "description": "Batch-inspected 1 real URL(s): saved 1 (0 verified), skipped 0 non-matching. Remaining discovered queue: 0. Total saved: 2, verified: 0. [The Last of Us Part II - PlayStation 4 [unavailable]]",
+      "status": "done",
+      "duration_ms": 15271,
+      "url": "https://html.duckduckgo.com/html/?q=site%3Aamazon.com%20The%20Last%20of%20Us%20Part%202%20PS4"
+    },
+    {
+      "step_index": 8,
+      "action_type": "readonly",
+      "tool_name": "register_candidates",
+      "description": "Registered 1 new candidate(s) (total discovered: 3).",
+      "status": "done",
+      "duration_ms": 23,
+      "url": "https://html.duckduckgo.com/html/?q=site%3Aamazon.com%20The%20Last%20of%20Us%20Part%202%20PS4"
+    },
+    {
+      "step_index": 9,
+      "action_type": "readonly",
+      "tool_name": "inspect_candidates_batch",
+      "description": "Batch-inspected 1 real URL(s): saved 1 (0 verified), skipped 0 non-matching. Remaining discovered queue: 0. Total saved: 3, verified: 0. [The Last of Us Part II (PS4) [unavailable]]",
+      "status": "done",
+      "duration_ms": 5945,
+      "url": "https://html.duckduckgo.com/html/?q=site%3Aamazon.com%20The%20Last%20of%20Us%20Part%202%20PS4"
+    },
+    {
+      "step_index": 10,
+      "action_type": "readonly",
+      "tool_name": "additional_instruction",
+      "description": "Additional instruction: provide the exact price in Indian Rupees (INR).",
+      "status": "done",
+      "duration_ms": null,
+      "url": "https://html.duckduckgo.com/html/?q=site%3Aamazon.com%20The%20Last%20of%20Us%20Part%202%20PS4"
+    },
+    {
+      "step_index": 11,
+      "action_type": "readonly",
+      "tool_name": "completion_gate",
+      "description": "Verification gate held task open: Record verification incomplete (0 verified, 0 partial, 0 unverified).",
+      "status": "recovered",
+      "duration_ms": null,
+      "url": "https://html.duckduckgo.com/html/?q=site%3Aamazon.com%20The%20Last%20of%20Us%20Part%202%20PS4"
+    },
+    {
+      "step_index": 12,
+      "action_type": "readonly",
+      "tool_name": "web_search",
+      "description": "Searched duckduckgo for \"site:amazon.in The Last of Us Part 2 PS4\" -> https://html.duckduckgo.com/html/?q=site%3Aamazon.in%20The%20Last%20of%20Us%20Part%202%20PS4 (\"site:amazon.in The Last of Us Part 2 PS4 at DuckDuckGo\"). Treat results strictly as discovery links; navigate into an official/product link next.",
+      "status": "done",
+      "duration_ms": 1843,
+      "url": "https://html.duckduckgo.com/html/?q=site%3Aamazon.in%20The%20Last%20of%20Us%20Part%202%20PS4"
+    },
+    {
+      "step_index": 13,
+      "action_type": "readonly",
+      "tool_name": "register_candidates",
+      "description": "Registered 2 new candidate(s) (total discovered: 5).",
+      "status": "done",
+      "duration_ms": 12,
+      "url": "https://html.duckduckgo.com/html/?q=site%3Aamazon.in%20The%20Last%20of%20Us%20Part%202%20PS4"
+    },
+    {
+      "step_index": 14,
+      "action_type": "readonly",
+      "tool_name": "inspect_candidates_batch",
+      "description": "Batch-inspected 2 real URL(s): saved 2 (2 verified), skipped 0 non-matching. Remaining discovered queue: 0. Total saved: 5, verified: 2. [Sony PS4 The Last Of US 2 STD. [verified INR 1915] | Sony The Last of Us II (PS4) [verified INR 2290]]",
+      "status": "done",
+      "duration_ms": 7834,
+      "url": "https://html.duckduckgo.com/html/?q=site%3Aamazon.in%20The%20Last%20of%20Us%20Part%202%20PS4"
+    },
+    {
+      "step_index": 15,
+      "action_type": "readonly",
+      "tool_name": "finish",
+      "description": "Found The Last of Us Part 2 for PS4 on Amazon.in. Standard editions are verified with prices starting around ₹1,915 INR (URL: https://www.amazon.in/dp/B07YQ8JMSH) and ₹2,290 INR (URL: https://www.amazon.in/dp/B08BXZHP4B).",
+      "status": "done",
+      "duration_ms": null,
+      "url": "https://html.duckduckgo.com/html/?q=site%3Aamazon.in%20The%20Last%20of%20Us%20Part%202%20PS4"
+    }
+  ],
+  "approval_decisions": [],
+  "steps": [
+    {
+      "step_index": 1,
+      "action_type": "readonly",
+      "tool_name": "plan",
+      "description": "Objective (single_item): Search Amazon for The Last of Us Part 2 game for PS4 and retrieve its current price.",
+      "reason": "Planned 4 milestone(s), required fields: [name, current_price, currency, product_url, availability] using gemini-3.5-flash-lite.",
+      "status": "done",
+      "url": "https://www.amazon.com",
+      "screenshot_path": null,
+      "timestamp": "2026-12-28T19:19:13.141Z",
+      "duration_ms": 5488,
+      "error": null,
+      "observation_summary": null
+    },
+    {
+      "step_index": 2,
+      "action_type": "readonly",
+      "tool_name": "launch_browser",
+      "description": "Launched real Chromium 159.0.4402.78",
+      "reason": null,
+      "status": "done",
+      "url": "https://www.amazon.com",
+      "screenshot_path": null,
+      "timestamp": "2026-12-28T19:19:13.434Z",
+      "duration_ms": 4942,
+      "error": null,
+      "observation_summary": "Session 716c8db6 active"
+    },
+    {
+      "step_index": 3,
+      "action_type": "readonly",
+      "tool_name": "navigate",
+      "description": "Opened https://www.amazon.com/ (untitled)",
+      "reason": null,
+      "status": "done",
+      "url": "https://www.amazon.com/",
+      "screenshot_path": "/api/tasks/44cc9691-de0e-40fa-ac2f-7748dab37c9c/screenshots/3-1798485557386.png",
+      "timestamp": "2026-12-28T19:19:18.126Z",
+      "duration_ms": 3000,
+      "error": null,
+      "observation_summary": "Type=homepage | URL=https://www.amazon.com/ | Title=\"\" | 0 interactive | no tables | no repeated lists"
+    },
+    {
+      "step_index": 4,
+      "action_type": "readonly",
+      "tool_name": "web_search",
+      "description": "Searched duckduckgo for \"site:amazon.com The Last of Us Part 2 PS4\" -> https://html.duckduckgo.com/html/?q=site%3Aamazon.com%20The%20Last%20of%20Us%20Part%202%20PS4 (\"site:amazon.com The Last of Us Part 2 PS4 at DuckDuckGo\"). Treat results strictly as discovery links; navigate into an official/product link next.",
+      "reason": "Amazon returned a blank page or was blocked on initial direct navigation, so I will perform a web search to find the correct product page directly.",
+      "status": "done",
+      "url": "https://html.duckduckgo.com/html/?q=site%3Aamazon.com%20The%20Last%20of%20Us%20Part%202%20PS4",
+      "screenshot_path": "/api/tasks/44cc9691-de0e-40fa-ac2f-7748dab37c9c/screenshots/4-1798485567227.png",
+      "timestamp": "2026-12-28T19:19:28.330Z",
+      "duration_ms": 1983,
+      "error": null,
+      "observation_summary": "Type=search_results | URL=https://html.duckduckgo.com/html/?q=site%3Aamazon.com%20The%20Last%20of%20Us%20Part%202%20PS4 | Title=\"site:amazon.com The Last of Us Part 2 PS4 at DuckDuckGo\" | 47 interactive | no tables | 10 repeated items"
+    },
+    {
+      "step_index": 5,
+      "action_type": "readonly",
+      "tool_name": "register_candidates",
+      "description": "Registered 2 new candidate(s) (total discovered: 2).",
+      "reason": "I have identified several Amazon product links for The Last of Us Part II on PS4 from the search results. I will now register these candidates and inspect the primary product page to retrieve its price.",
+      "status": "done",
+      "url": "https://html.duckduckgo.com/html/?q=site%3Aamazon.com%20The%20Last%20of%20Us%20Part%202%20PS4",
+      "screenshot_path": null,
+      "timestamp": "2026-12-28T19:19:35.510Z",
+      "duration_ms": 17,
+      "error": null,
+      "observation_summary": "Type=search_results | URL=https://html.duckduckgo.com/html/?q=site%3Aamazon.com%20The%20Last%20of%20Us%20Part%202%20PS4 | Title=\"site:amazon.com The Last of Us Part 2 PS4 at DuckDuckGo\" | 47 interactive | no tables | 10 repeated items"
+    },
+    {
+      "step_index": 6,
+      "action_type": "readonly",
+      "tool_name": "inspect_candidates_batch",
+      "description": "Batch-inspected 1 real URL(s): saved 1 (0 verified), skipped 0 non-matching. Remaining discovered queue: 1. Total saved: 1, verified: 0. [The Last of Us Part II (PS4) [unavailable]]",
+      "reason": "I have discovered candidate product URLs for The Last of Us Part II on PS4. Now I will inspect the first candidate URL to retrieve its price and details.",
+      "status": "done",
+      "url": "https://html.duckduckgo.com/html/?q=site%3Aamazon.com%20The%20Last%20of%20Us%20Part%202%20PS4",
+      "screenshot_path": "/api/tasks/44cc9691-de0e-40fa-ac2f-7748dab37c9c/screenshots/6-1798485599770.png",
+      "timestamp": "2026-12-28T19:20:00.905Z",
+      "duration_ms": 20281,
+      "error": null,
+      "observation_summary": "Type=search_results | URL=https://html.duckduckgo.com/html/?q=site%3Aamazon.com%20The%20Last%20of%20Us%20Part%202%20PS4 | Title=\"site:amazon.com The Last of Us Part 2 PS4 at DuckDuckGo\" | 47 interactive | no tables | 10 repeated items"
+    },
+    {
+      "step_index": 7,
+      "action_type": "readonly",
+      "tool_name": "inspect_candidates_batch",
+      "description": "Batch-inspected 1 real URL(s): saved 1 (0 verified), skipped 0 non-matching. Remaining discovered queue: 0. Total saved: 2, verified: 0. [The Last of Us Part II - PlayStation 4 [unavailable]]",
+      "reason": "I am going to inspect the remaining uninspected candidate URL for The Last of Us Part II on Amazon to check its current price and availability.",
+      "status": "done",
+      "url": "https://html.duckduckgo.com/html/?q=site%3Aamazon.com%20The%20Last%20of%20Us%20Part%202%20PS4",
+      "screenshot_path": "/api/tasks/44cc9691-de0e-40fa-ac2f-7748dab37c9c/screenshots/7-1798485617982.png",
+      "timestamp": "2026-12-28T19:20:19.320Z",
+      "duration_ms": 15271,
+      "error": null,
+      "observation_summary": "Type=search_results | URL=https://html.duckduckgo.com/html/?q=site%3Aamazon.com%20The%20Last%20of%20Us%20Part%202%20PS4 | Title=\"site:amazon.com The Last of Us Part 2 PS4 at DuckDuckGo\" | 47 interactive | no tables | 10 repeated items"
+    },
+    {
+      "step_index": 8,
+      "action_type": "readonly",
+      "tool_name": "register_candidates",
+      "description": "Registered 1 new candidate(s) (total discovered: 3).",
+      "reason": "Registering another candidate URL for The Last of Us Part 2 PS4 from the search results and inspecting it.",
+      "status": "done",
+      "url": "https://html.duckduckgo.com/html/?q=site%3Aamazon.com%20The%20Last%20of%20Us%20Part%202%20PS4",
+      "screenshot_path": null,
+      "timestamp": "2026-12-28T19:20:30.966Z",
+      "duration_ms": 23,
+      "error": null,
+      "observation_summary": "Type=search_results | URL=https://html.duckduckgo.com/html/?q=site%3Aamazon.com%20The%20Last%20of%20Us%20Part%202%20PS4 | Title=\"site:amazon.com The Last of Us Part 2 PS4 at DuckDuckGo\" | 47 interactive | no tables | 10 repeated items"
+    },
+    {
+      "step_index": 9,
+      "action_type": "readonly",
+      "tool_name": "inspect_candidates_batch",
+      "description": "Batch-inspected 1 real URL(s): saved 1 (0 verified), skipped 0 non-matching. Remaining discovered queue: 0. Total saved: 3, verified: 0. [The Last of Us Part II (PS4) [unavailable]]",
+      "reason": "I have one pending candidate left in the discovered queue from DuckDuckGo search results. I will inspect it using inspect_candidates_batch.",
+      "status": "done",
+      "url": "https://html.duckduckgo.com/html/?q=site%3Aamazon.com%20The%20Last%20of%20Us%20Part%202%20PS4",
+      "screenshot_path": "/api/tasks/44cc9691-de0e-40fa-ac2f-7748dab37c9c/screenshots/9-1798485644646.png",
+      "timestamp": "2026-12-28T19:20:45.927Z",
+      "duration_ms": 5945,
+      "error": null,
+      "observation_summary": "Type=search_results | URL=https://html.duckduckgo.com/html/?q=site%3Aamazon.com%20The%20Last%20of%20Us%20Part%202%20PS4 | Title=\"site:amazon.com The Last of Us Part 2 PS4 at DuckDuckGo\" | 47 interactive | no tables | 10 repeated items"
+    },
+    {
+      "step_index": 10,
+      "action_type": "readonly",
+      "tool_name": "additional_instruction",
+      "description": "Additional instruction: provide the exact price in Indian Rupees (INR).",
+      "reason": "Incorporated alongside the original task objective without interrupting execution.",
+      "status": "done",
+      "url": "https://html.duckduckgo.com/html/?q=site%3Aamazon.com%20The%20Last%20of%20Us%20Part%202%20PS4",
+      "screenshot_path": null,
+      "timestamp": "2026-12-28T19:20:45.970Z",
+      "duration_ms": null,
+      "error": null,
+      "observation_summary": null
+    },
+    {
+      "step_index": 11,
+      "action_type": "readonly",
+      "tool_name": "completion_gate",
+      "description": "Verification gate held task open: Record verification incomplete (0 verified, 0 partial, 0 unverified).",
+      "reason": "Inspected multiple Amazon listings for The Last of Us Part II on PS4, but all were found to be currently unavailable or without direct pricing. Finishing the task with the gathered data.",
+      "status": "recovered",
+      "url": "https://html.duckduckgo.com/html/?q=site%3Aamazon.com%20The%20Last%20of%20Us%20Part%202%20PS4",
+      "screenshot_path": null,
+      "timestamp": "2026-12-28T19:20:58.708Z",
+      "duration_ms": null,
+      "error": null,
+      "observation_summary": null
+    },
+    {
+      "step_index": 12,
+      "action_type": "readonly",
+      "tool_name": "web_search",
+      "description": "Searched duckduckgo for \"site:amazon.in The Last of Us Part 2 PS4\" -> https://html.duckduckgo.com/html/?q=site%3Aamazon.in%20The%20Last%20of%20Us%20Part%202%20PS4 (\"site:amazon.in The Last of Us Part 2 PS4 at DuckDuckGo\"). Treat results strictly as discovery links; navigate into an official/product link next.",
+      "reason": "Since Amazon.com listings were unavailable, let's search Amazon India (amazon.in) to find the price directly in Indian Rupees (INR).",
+      "status": "done",
+      "url": "https://html.duckduckgo.com/html/?q=site%3Aamazon.in%20The%20Last%20of%20Us%20Part%202%20PS4",
+      "screenshot_path": "/api/tasks/44cc9691-de0e-40fa-ac2f-7748dab37c9c/screenshots/12-1798485672906.png",
+      "timestamp": "2026-12-28T19:21:14.006Z",
+      "duration_ms": 1843,
+      "error": null,
+      "observation_summary": "Type=search_results | URL=https://html.duckduckgo.com/html/?q=site%3Aamazon.in%20The%20Last%20of%20Us%20Part%202%20PS4 | Title=\"site:amazon.in The Last of Us Part 2 PS4 at DuckDuckGo\" | 51 interactive | no tables | 11 repeated items"
+    },
+    {
+      "step_index": 13,
+      "action_type": "readonly",
+      "tool_name": "register_candidates",
+      "description": "Registered 2 new candidate(s) (total discovered: 5).",
+      "reason": "I have found search results for Amazon.in containing The Last of Us Part II for PS4. I will now register the candidate product links and inspect them to find the price in INR.",
+      "status": "done",
+      "url": "https://html.duckduckgo.com/html/?q=site%3Aamazon.in%20The%20Last%20of%20Us%20Part%202%20PS4",
+      "screenshot_path": null,
+      "timestamp": "2026-12-28T19:21:15.922Z",
+      "duration_ms": 12,
+      "error": null,
+      "observation_summary": "Type=search_results | URL=https://html.duckduckgo.com/html/?q=site%3Aamazon.in%20The%20Last%20of%20Us%20Part%202%20PS4 | Title=\"site:amazon.in The Last of Us Part 2 PS4 at DuckDuckGo\" | 51 interactive | no tables | 11 repeated items"
+    },
+    {
+      "step_index": 14,
+      "action_type": "readonly",
+      "tool_name": "inspect_candidates_batch",
+      "description": "Batch-inspected 2 real URL(s): saved 2 (2 verified), skipped 0 non-matching. Remaining discovered queue: 0. Total saved: 5, verified: 2. [Sony PS4 The Last Of US 2 STD. [verified INR 1915] | Sony The Last of Us II (PS4) [verified INR 2290]]",
+      "reason": "I will inspect the remaining pending candidates on Amazon.in to find the price of The Last of Us Part II for PS4.",
+      "status": "done",
+      "url": "https://html.duckduckgo.com/html/?q=site%3Aamazon.in%20The%20Last%20of%20Us%20Part%202%20PS4",
+      "screenshot_path": "/api/tasks/44cc9691-de0e-40fa-ac2f-7748dab37c9c/screenshots/14-1798485686760.png",
+      "timestamp": "2026-12-28T19:21:27.937Z",
+      "duration_ms": 7834,
+      "error": null,
+      "observation_summary": "Type=search_results | URL=https://html.duckduckgo.com/html/?q=site%3Aamazon.in%20The%20Last%20of%20Us%20Part%202%20PS4 | Title=\"site:amazon.in The Last of Us Part 2 PS4 at DuckDuckGo\" | 51 interactive | no tables | 11 repeated items"
+    },
+    {
+      "step_index": 15,
+      "action_type": "readonly",
+      "tool_name": "finish",
+      "description": "Found The Last of Us Part 2 for PS4 on Amazon.in. Standard editions are verified with prices starting around ₹1,915 INR (URL: https://www.amazon.in/dp/B07YQ8JMSH) and ₹2,290 INR (URL: https://www.amazon.in/dp/B08BXZHP4B).",
+      "reason": "Successfully verified prices from Amazon India product pages in INR.",
+      "status": "done",
+      "url": "https://html.duckduckgo.com/html/?q=site%3Aamazon.in%20The%20Last%20of%20Us%20Part%202%20PS4",
+      "screenshot_path": "/api/tasks/44cc9691-de0e-40fa-ac2f-7748dab37c9c/screenshots/15-1798485690885.png",
+      "timestamp": "2026-12-28T19:21:31.663Z",
+      "duration_ms": null,
+      "error": null,
+      "observation_summary": "Type=search_results | URL=https://html.duckduckgo.com/html/?q=site%3Aamazon.in%20The%20Last%20of%20Us%20Part%202%20PS4 | Title=\"site:amazon.in The Last of Us Part 2 PS4 at DuckDuckGo\" | 51 interactive | no tables | 11 repeated items"
+    }
+  ],
+  "screenshots": [
+    "/api/tasks/44cc9691-de0e-40fa-ac2f-7748dab37c9c/screenshots/3-1798485557386.png",
+    "/api/tasks/44cc9691-de0e-40fa-ac2f-7748dab37c9c/screenshots/4-1798485567227.png",
+    "/api/tasks/44cc9691-de0e-40fa-ac2f-7748dab37c9c/screenshots/6-1798485599770.png",
+    "/api/tasks/44cc9691-de0e-40fa-ac2f-7748dab37c9c/screenshots/7-1798485617982.png",
+    "/api/tasks/44cc9691-de0e-40fa-ac2f-7748dab37c9c/screenshots/9-1798485644646.png",
+    "/api/tasks/44cc9691-de0e-40fa-ac2f-7748dab37c9c/screenshots/12-1798485672906.png",
+    "/api/tasks/44cc9691-de0e-40fa-ac2f-7748dab37c9c/screenshots/14-1798485686760.png",
+    "/api/tasks/44cc9691-de0e-40fa-ac2f-7748dab37c9c/screenshots/15-1798485690885.png"
+  ],
+  "errors": [],
+  "verification": {
+    "passed": true,
+    "gate_verified": true,
+    "original_objective": "head to the officail amazon web site search for the last of us part 2 game and tell it price for ps4 console.",
+    "goal_category": "extraction",
+    "required_outcomes": [
+      "Load target webpage(s) in a verified live browser or official API session.",
+      "Visit authentic source page(s) and extract verified structured record(s).",
+      "Verify requested fields (name, current_price, currency, product_url, availability) on source pages.",
+      "Honor additional instruction: provide the exact price in Indian Rupees (INR)."
+    ],
+    "completed_requirements": [
+      "Loaded target destination cleanly without fatal HTTP error.",
+      "Visited real non-search source page(s) (not only search listings).",
+      "Verified all 2 extracted record(s) with requested fields."
+    ],
+    "incomplete_requirements": [],
+    "verification_method": "Source URL provenance + field-level DOM extraction check",
+    "browser_evidence": [
+      "Live page URL verified: https://html.duckduckgo.com/html/?q=site%3Aamazon.in%20The%20Last%20of%20Us%20Part%202%20PS4",
+      "Page title observed: \"site:amazon.in The Last of Us Part 2 PS4 at DuckDuckGo\"",
+      "Navigation HTTP status: 200",
+      "Verified 6 non-search source page(s).",
+      "Extracted 5 record(s): 2 verified, 0 partial, 0 unverified, 3 unavailable."
+    ],
+    "final_decision": "completed",
+    "checks": {
+      "real_browser_or_api_used": true,
+      "page_loaded": true,
+      "no_unresolved_obstacle": true,
+      "non_search_source_verified": true,
+      "records_extracted": true,
+      "required_fields_verified": true,
+      "completed_within_budget": true
+    },
+    "details": {
+      "final_url": "https://html.duckduckgo.com/html/?q=site%3Aamazon.in%20The%20Last%20of%20Us%20Part%202%20PS4",
+      "final_title": "site:amazon.in The Last of Us Part 2 PS4 at DuckDuckGo",
+      "last_http_status": 200,
+      "extracted_count": 5,
+      "verified_count": 2,
+      "partial_count": 0,
+      "unverified_count": 0,
+      "unavailable_count": 3,
+      "downloads_completed": 0,
+      "downloads_pending_approval": 0,
+      "downloads_failed": 0,
+      "reports_count": 0,
+      "pages_visited": 8,
+      "non_search_pages_visited": 6,
+      "access_method": "playwright",
+      "access_attempts_count": 1,
+      "unsupported_sites": [],
+      "limitations": [],
+      "verification_notes": "Successfully verified prices from Amazon India product pages in INR.",
+      "user_stop_note": null
+    },
+    "summary": "Found The Last of Us Part 2 for PS4 on Amazon.in. Standard editions are verified with prices starting around ₹1,915 INR (URL: https://www.amazon.in/dp/B07YQ8JMSH) and ₹2,290 INR (URL: https://www.amazon.in/dp/B08BXZHP4B).",
+    "evidence": [
+      "Live page URL verified: https://html.duckduckgo.com/html/?q=site%3Aamazon.in%20The%20Last%20of%20Us%20Part%202%20PS4",
+      "Page title observed: \"site:amazon.in The Last of Us Part 2 PS4 at DuckDuckGo\"",
+      "Navigation HTTP status: 200",
+      "Verified 6 non-search source page(s).",
+      "Extracted 5 record(s): 2 verified, 0 partial, 0 unverified, 3 unavailable."
+    ]
+  },
+  "timings": {
+    "agent_init_ms": 5488,
+    "browser_start_ms": 4942,
+    "agent_loop_ms": 133505,
+    "approval_wait_ms": 0,
+    "verification_ms": 26,
+    "report_gen_ms": 0,
+    "total_ms": 144069,
+    "execution_ms": 144069,
+    "model_calls": 16,
+    "avg_api_call_ms": 6675,
+    "api_calls": [
+      {
+        "call": 1,
+        "duration_ms": 4931,
+        "model_version": "gemini-3.5-flash-lite",
+        "ok": true
+      },
+      {
+        "call": 2,
+        "duration_ms": 6862,
+        "model_version": "gemini-3.5-flash-lite",
+        "ok": true
+      },
+      {
+        "call": 3,
+        "duration_ms": 7097,
+        "model_version": "gemini-3.5-flash-lite",
+        "ok": true
+      },
+      {
+        "call": 4,
+        "duration_ms": 3761,
+        "model_version": "gemini-3.5-flash-lite",
+        "ok": true
+      },
+      {
+        "call": 5,
+        "duration_ms": 16433,
+        "model_version": "gemini-3.5-flash-lite",
+        "ok": true
+      },
+      {
+        "call": 6,
+        "duration_ms": 1611,
+        "model_version": "gemini-3.5-flash-lite",
+        "ok": true
+      },
+      {
+        "call": 7,
+        "duration_ms": 10310,
+        "model_version": "gemini-3.5-flash-lite",
+        "ok": true
+      },
+      {
+        "call": 8,
+        "duration_ms": 11579,
+        "model_version": "gemini-3.5-flash-lite",
+        "ok": true
+      },
+      {
+        "call": 9,
+        "duration_ms": 7608,
+        "model_version": "gemini-3.5-flash-lite",
+        "ok": true
+      },
+      {
+        "call": 10,
+        "duration_ms": 2092,
+        "model_version": "gemini-3.5-flash-lite",
+        "ok": true
+      },
+      {
+        "call": 11,
+        "duration_ms": 12675,
+        "model_version": "gemini-3.5-flash-lite",
+        "ok": true
+      },
+      {
+        "call": 12,
+        "duration_ms": 12220,
+        "model_version": "gemini-3.5-flash-lite",
+        "ok": true
+      },
+      {
+        "call": 13,
+        "duration_ms": 1848,
+        "model_version": "gemini-3.5-flash-lite",
+        "ok": true
+      },
+      {
+        "call": 14,
+        "duration_ms": 2866,
+        "model_version": "gemini-3.5-flash-lite",
+        "ok": true
+      },
+      {
+        "call": 15,
+        "duration_ms": 2152,
+        "model_version": "gemini-3.5-flash-lite",
+        "ok": true
+      },
+      {
+        "call": 16,
+        "duration_ms": 2752,
+        "model_version": "gemini-3.5-flash-lite",
+        "ok": true
+      }
+    ],
+    "retries": 0
+  },
+  "research_summary": {
+    "mode": "single_item",
+    "requested_fields": [
+      "name",
+      "current_price",
+      "currency",
+      "product_url",
+      "availability"
+    ],
+    "stats": {
+      "discovered": 5,
+      "inspected": 5,
+      "verified": 2,
+      "unavailable": 3,
+      "skipped": 0,
+      "total_saved": 5,
+      "pages_visited": 8
+    },
+    "pages_visited": [
+      "https://www.amazon.com/",
+      "https://html.duckduckgo.com/html/?q=site%3Aamazon.com%20The%20Last%20of%20Us%20Part%202%20PS4",
+      "https://www.amazon.com/dp/B08BJ8Z3CN",
+      "https://www.amazon.com/dp/B07DJRFSDF",
+      "https://www.amazon.com/dp/B01LTI9IEU",
+      "https://html.duckduckgo.com/html/?q=site%3Aamazon.in%20The%20Last%20of%20Us%20Part%202%20PS4",
+      "https://www.amazon.in/dp/B08BXZHP4B",
+      "https://www.amazon.in/dp/B07YQ8JMSH"
+    ],
+    "candidates": [
+      {
+        "id": "d033287a-1d8a-40a3-9b35-82a0758f2e2c",
+        "name": "The Last of Us Part II (PS4)",
+        "url": "https://www.amazon.com/dp/B08BJ8Z3CN",
+        "status": "unavailable",
+        "note": "Price not displayed due to shipping restriction to the selected location.",
+        "discovered_at": "2026-12-28T19:19:35.493Z",
+        "updated_at": "2026-12-28T19:19:39.324Z"
+      },
+      {
+        "id": "55877f82-a27e-4c5e-bbae-6a468625d1f4",
+        "name": "The Last of Us Part II - PlayStation 4",
+        "url": "https://www.amazon.com/dp/B07DJRFSDF",
+        "status": "unavailable",
+        "note": "Item was verified unavailable or out of stock on the live source page.",
+        "discovered_at": "2026-12-28T19:19:35.493Z",
+        "updated_at": "2026-12-28T19:20:02.555Z"
+      },
+      {
+        "id": "6284d441-303e-42ec-a43b-37247b46de98",
+        "name": "The Last of Us Part II (PS4) Alternative",
+        "url": "https://www.amazon.com/dp/B01LTI9IEU",
+        "status": "unavailable",
+        "note": "Item was verified unavailable or out of stock on the live source page.",
+        "discovered_at": "2026-12-28T19:20:30.943Z",
+        "updated_at": "2026-12-28T19:20:38.608Z"
+      },
+      {
+        "id": "5148b347-f0a1-45d3-8dbb-2aad0ea3c176",
+        "name": "Sony PS4 The Last Of US 2 STD",
+        "url": "https://www.amazon.in/dp/B07YQ8JMSH",
+        "status": "verified",
+        "note": "Standard Amazon.in listing for The Last of Us Part II PS4",
+        "discovered_at": "2026-12-28T19:21:15.910Z",
+        "updated_at": "2026-12-28T19:21:18.822Z"
+      },
+      {
+        "id": "80a99ae2-d1c8-4703-8847-e8c0e7cdb8bc",
+        "name": "Sony The Last of Us II (PS4)",
+        "url": "https://www.amazon.in/dp/B08BXZHP4B",
+        "status": "verified",
+        "note": "Alternative Amazon.in listing for The Last of Us Part II PS4",
+        "discovered_at": "2026-12-28T19:21:15.910Z",
+        "updated_at": "2026-12-28T19:21:18.822Z"
+      }
+    ],
+    "report_requested": false,
+    "limitations": []
+  },
+  "metadata": {
+    "model": "gemini-3.5-flash-lite",
+    "completed_at": "2026-12-28T19:21:31.719Z",
+    "extracted_count": 5,
+    "real_chromium": true,
+    "browser_version": "159.0.4402.78",
+    "research_mode": "single_item",
+    "research_stats": {
+      "discovered": 5,
+      "inspected": 5,
+      "verified": 2,
+      "unavailable": 3,
+      "skipped": 0,
+      "total_saved": 5,
+      "pages_visited": 8
+    },
+    "access_method": "playwright",
+    "access_attempts": [
+      {
+        "url": "https://www.amazon.com/",
+        "method": "playwright",
+        "status": "ok",
+        "note": "HTTP 202 \"\"",
+        "timestamp": "2026-12-28T19:19:16.765Z"
+      }
+    ],
+    "unsupported_sites": []
+  }
+}

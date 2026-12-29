@@ -41,5 +41,12 @@
     "tsx": "^4.19.2",
     "typescript": "^5.7.2",
     "vite": "^6.0.7"
+  },
+  "allowScripts": {
+    "@firebase/util@1.15.4": true,
+    "@google/genai@2.32.0": true,
+    "esbuild@0.28.2": true,
+    "esbuild@0.25.12": true,
+    "protobufjs@7.6.6": true
   }
 }

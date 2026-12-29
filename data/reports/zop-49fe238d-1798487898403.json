@@ -1,0 +1,340 @@
+{
+  "task_id": "49fe238d-09f0-4a78-ba74-6d97900d9122",
+  "instruction": "Go to the official YouTube site, search for Citizen The Artist channel, play their song Light It Up, skip any ads that interrupt, play the video until the whole original song is completely finished, and only end the task after that.",
+  "objective": "Go to YouTube, find Citizen The Artist channel, play Light It Up, skip ads, and watch until the song finishes.",
+  "target_url": "https://www.youtube.com/",
+  "status": "cancelled",
+  "model": "gemini-3.5-flash-lite",
+  "summary": "Task cancelled by user while paused.",
+  "records": [],
+  "actions_performed": [
+    {
+      "step_index": 1,
+      "action_type": "readonly",
+      "tool_name": "plan",
+      "description": "Objective (general): Go to YouTube, find Citizen The Artist channel, play Light It Up, skip ads, and watch until the song finishes.",
+      "status": "done",
+      "duration_ms": 15970,
+      "url": "https://www.youtube.com/"
+    },
+    {
+      "step_index": 2,
+      "action_type": "readonly",
+      "tool_name": "launch_browser",
+      "description": "Launched real Chromium 159.0.4402.78",
+      "status": "done",
+      "duration_ms": 2059,
+      "url": "https://www.youtube.com/"
+    },
+    {
+      "step_index": 3,
+      "action_type": "readonly",
+      "tool_name": "navigate",
+      "description": "Opened https://www.youtube.com/ (YouTube)",
+      "status": "done",
+      "duration_ms": 2540,
+      "url": "https://www.youtube.com/"
+    },
+    {
+      "step_index": 4,
+      "action_type": "write",
+      "tool_name": "fill",
+      "description": "Filled ref=e2",
+      "status": "done",
+      "duration_ms": 214,
+      "url": "https://www.youtube.com/"
+    },
+    {
+      "step_index": 5,
+      "action_type": "readonly",
+      "tool_name": "click",
+      "description": "Clicked ref=e6 (button \"Search\") [verified: url_changed:https://www.youtube.com/results?search_query=Citizen+The+Artist+Light+It+Up, title_changed:Citizen The Artist Light It Up - YouTube, dom_content_changed]; now at https://www.youtube.com/results?search_query=Citizen+The+Artist+Light+It+Up (\"Citizen The Artist Light It Up - YouTube\")",
+      "status": "done",
+      "duration_ms": 351,
+      "url": "https://www.youtube.com/results?search_query=Citizen+The+Artist+Light+It+Up"
+    },
+    {
+      "step_index": 6,
+      "action_type": "write",
+      "tool_name": "press_key",
+      "description": "Pressed key Enter (now at https://www.youtube.com/results?search_query=Citizen+The+Artist+Light+It+Up)",
+      "status": "done",
+      "duration_ms": 531,
+      "url": "https://www.youtube.com/results?search_query=Citizen+The+Artist+Light+It+Up"
+    },
+    {
+      "step_index": 7,
+      "action_type": "readonly",
+      "tool_name": "click",
+      "description": "Action failed (click): Operation timed out: locator.click: Timeout 10000ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('[data-zop-ref=\"e49\"]')\u001b[22m\n\u001b[2m    - locator resolved to <a id=\"video-title\" data-zop-ref=\"e49\" data-zop-obs=\"obs_4_7dd24c\" title=\"Light It Up - CITIZEN the Artist (Music Video)\" class=\"yt-simple-endpoint style-scope ytd-video-renderer\" aria-label=\"Light It Up - CITIZEN the Artist (Music Video) 2 minutes, 50 seconds\" href=\"/watch?v=KY3QiO6Qxfc&list=RDKY3QiO6Qxfc&start_radio=1&pp=ygUeQ2l0aXplbiBUaGUgQXJ0aXN0IExpZ2h0IEl0IFVwoAcB\">…</a>\u001b[22m\n\u001b[2m  - attempting click action\u001b[22m\n\u001b[2m    2 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m      - element is visible, enabled and stable\u001b[22m\n\u001b[2m      - scrolling into view if needed\u001b[22m\n\u001b[2m      - done scrolling\u001b[22m\n\u001b[2m      - element is outside of the viewport\u001b[22m\n\u001b[2m    - retrying click action\u001b[22m\n\u001b[2m    - waiting 20ms\u001b[22m\n\u001b[2m    2 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m      - element is visible, enabled and stable\u001b[22m\n\u001b[2m      - scrolling into view if needed\u001b[22m\n\u001b[2m      - done scrolling\u001b[22m\n\u001b[2m      - element is outside of the viewport\u001b[22m\n\u001b[2m    - retrying click action\u001b[22m\n\u001b[2m      - waiting 100ms\u001b[22m\n\u001b[2m    19 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m       - element is visible, enabled and stable\u001b[22m\n\u001b[2m       - scrolling into view if needed\u001b[22m\n\u001b[2m       - done scrolling\u001b[22m\n\u001b[2m       - element is outside of the viewport\u001b[22m\n\u001b[2m     - retrying click action\u001b[22m\n\u001b[2m       - waiting 500ms\u001b[22m\n",
+      "status": "recovered",
+      "duration_ms": 10136,
+      "url": "https://www.youtube.com/results?search_query=Citizen+The+Artist+Light+It+Up"
+    },
+    {
+      "step_index": 8,
+      "action_type": "readonly",
+      "tool_name": "click",
+      "description": "Action failed (click): Operation timed out: locator.click: Timeout 10000ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('[data-zop-ref=\"e27\"]')\u001b[22m\n\u001b[2m    - locator resolved to <a id=\"video-title\" data-zop-ref=\"e27\" title=\"LIGHT IT UP\" data-zop-obs=\"obs_5_1b4fd7\" aria-label=\"LIGHT IT UP 2 minutes, 29 seconds\" class=\"yt-simple-endpoint style-scope ytd-video-renderer\" href=\"/watch?v=vHICwpoiM4I&list=RDvHICwpoiM4I&start_radio=1&pp=ygUeQ2l0aXplbiBUaGUgQXJ0aXN0IExpZ2h0IEl0IFVwoAcB\">…</a>\u001b[22m\n\u001b[2m  - attempting click action\u001b[22m\n\u001b[2m    2 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m      - element is visible, enabled and stable\u001b[22m\n\u001b[2m      - scrolling into view if needed\u001b[22m\n\u001b[2m      - done scrolling\u001b[22m\n\u001b[2m      - <div id=\"scrim\" class=\"style-scope tp-yt-app-drawer visible\"></div> from <tp-yt-app-drawer opened=\"\" id=\"guide\" align=\"start\" swipe-open=\"\" position=\"left\" role=\"navigation\" class=\"style-scope ytd-app\" mini-guide-transition-enabled=\"\">…</tp-yt-app-drawer> subtree intercepts pointer events\u001b[22m\n\u001b[2m    - retrying click action\u001b[22m\n\u001b[2m    - waiting 20ms\u001b[22m\n\u001b[2m    2 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m      - element is visible, enabled and stable\u001b[22m\n\u001b[2m      - scrolling into view if needed\u001b[22m\n\u001b[2m      - done scrolling\u001b[22m\n\u001b[2m      - <div id=\"scrim\" class=\"style-scope tp-yt-app-drawer visible\"></div> from <tp-yt-app-drawer opened=\"\" id=\"guide\" align=\"start\" swipe-open=\"\" position=\"left\" role=\"navigation\" class=\"style-scope ytd-app\" mini-guide-transition-enabled=\"\">…</tp-yt-app-drawer> subtree intercepts pointer events\u001b[22m\n\u001b[2m    - retrying click action\u001b[22m\n\u001b[2m      - waiting 100ms\u001b[22m\n\u001b[2m    19 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m       - element is visible, enabled and stable\u001b[22m\n\u001b[2m       - scrolling into view if needed\u001b[22m\n\u001b[2m       - done scrolling\u001b[22m\n\u001b[2m       - <div id=\"scrim\" class=\"style-scope tp-yt-app-drawer visible\"></div> from <tp-yt-app-drawer opened=\"\" id=\"guide\" align=\"start\" swipe-open=\"\" position=\"left\" role=\"navigation\" class=\"style-scope ytd-app\" mini-guide-transition-enabled=\"\">…</tp-yt-app-drawer> subtree intercepts pointer events\u001b[22m\n\u001b[2m     - retrying click action\u001b[22m\n\u001b[2m       - waiting 500ms\u001b[22m\n",
+      "status": "recovered",
+      "duration_ms": 10123,
+      "url": "https://www.youtube.com/results?search_query=Citizen+The+Artist+Light+It+Up"
+    },
+    {
+      "step_index": 9,
+      "action_type": "consequential",
+      "tool_name": "human_intervention",
+      "description": "Navigation interrupted or timed out: Operation timed out: locator.click: Timeout 10000ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('[data-zop-ref=\"e27\"]')\u001b[22m\n\u001b[2m    - locator resolved to <a id=\"video-title\" data-zop-ref=\"e27\" title=\"LIGHT IT UP\" data-zop-obs=\"obs_5_1b4fd7\" aria-label=\"LIGHT IT UP 2 minutes, 29 seconds\" class=\"yt-simple-endpoint style-scope ytd-video-renderer\" href=\"/watch?v=vHICwpoiM4I&list=RDvHICwpoiM4I&start_radio=1&pp=ygUeQ2l0aXplbiBUaGUgQXJ0aXN0IExpZ2h0IEl0IFVwoAcB\">…</a>\u001b[22m\n\u001b[2m  - attempting click action\u001b[22m\n\u001b[2m    2 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m      - element is visible, enabled and stable\u001b[22m\n\u001b[2m      - scrolling into view if needed\u001b[22m\n\u001b[2m      - done scrolling\u001b[22m\n\u001b[2m      - <div id=\"scrim\" class=\"style-scope tp-yt-app-drawer visible\"></div> from <tp-yt-app-drawer opened=\"\" id=\"guide\" align=\"start\" swipe-open=\"\" position=\"left\" role=\"navigation\" class=\"style-scope ytd-app\" mini-guide-transition-enabled=\"\">…</tp-yt-app-drawer> subtree intercepts pointer events\u001b[22m\n\u001b[2m    - retrying click action\u001b[22m\n\u001b[2m    - waiting 20ms\u001b[22m\n\u001b[2m    2 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m      - element is visible, enabled and stable\u001b[22m\n\u001b[2m      - scrolling into view if needed\u001b[22m\n\u001b[2m      - done scrolling\u001b[22m\n\u001b[2m      - <div id=\"scrim\" class=\"style-scope tp-yt-app-drawer visible\"></div> from <tp-yt-app-drawer opened=\"\" id=\"guide\" align=\"start\" swipe-open=\"\" position=\"left\" role=\"navigation\" class=\"style-scope ytd-app\" mini-guide-transition-enabled=\"\">…</tp-yt-app-drawer> subtree intercepts pointer events\u001b[22m\n\u001b[2m    - retrying click action\u001b[22m\n\u001b[2m      - waiting 100ms\u001b[22m\n\u001b[2m    19 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m       - element is visible, enabled and stable\u001b[22m\n\u001b[2m       - scrolling into view if needed\u001b[22m\n\u001b[2m       - done scrolling\u001b[22m\n\u001b[2m       - <div id=\"scrim\" class=\"style-scope tp-yt-app-drawer visible\"></div> from <tp-yt-app-drawer opened=\"\" id=\"guide\" align=\"start\" swipe-open=\"\" position=\"left\" role=\"navigation\" class=\"style-scope ytd-app\" mini-guide-transition-enabled=\"\">…</tp-yt-app-drawer> subtree intercepts pointer events\u001b[22m\n\u001b[2m     - retrying click action\u001b[22m\n\u001b[2m       - waiting 500ms\u001b[22m\n",
+      "status": "paused",
+      "duration_ms": null,
+      "url": "https://www.youtube.com/results?search_query=Citizen+The+Artist+Light+It+Up"
+    }
+  ],
+  "approval_decisions": [],
+  "steps": [
+    {
+      "step_index": 1,
+      "action_type": "readonly",
+      "tool_name": "plan",
+      "description": "Objective (general): Go to YouTube, find Citizen The Artist channel, play Light It Up, skip ads, and watch until the song finishes.",
+      "reason": "Planned 5 milestone(s), required fields: [dynamic] using gemini-3.5-flash-lite.",
+      "status": "done",
+      "url": "https://www.youtube.com/",
+      "screenshot_path": null,
+      "timestamp": "2026-12-28T19:56:11.667Z",
+      "duration_ms": 15970,
+      "error": null,
+      "observation_summary": null
+    },
+    {
+      "step_index": 2,
+      "action_type": "readonly",
+      "tool_name": "launch_browser",
+      "description": "Launched real Chromium 159.0.4402.78",
+      "reason": null,
+      "status": "done",
+      "url": "https://www.youtube.com/",
+      "screenshot_path": null,
+      "timestamp": "2026-12-28T19:56:11.774Z",
+      "duration_ms": 2059,
+      "error": null,
+      "observation_summary": "Session 38e93e28 active"
+    },
+    {
+      "step_index": 3,
+      "action_type": "readonly",
+      "tool_name": "navigate",
+      "description": "Opened https://www.youtube.com/ (YouTube)",
+      "reason": null,
+      "status": "done",
+      "url": "https://www.youtube.com/",
+      "screenshot_path": "/api/tasks/49fe238d-09f0-4a78-ba74-6d97900d9122/screenshots/3-1798487775180.png",
+      "timestamp": "2026-12-28T19:56:16.240Z",
+      "duration_ms": 2540,
+      "error": null,
+      "observation_summary": "Type=homepage | URL=https://www.youtube.com/ | Title=\"YouTube\" | 3 interactive | no tables | no repeated lists"
+    },
+    {
+      "step_index": 4,
+      "action_type": "write",
+      "tool_name": "fill",
+      "description": "Filled ref=e2",
+      "reason": "I am on the YouTube homepage. I will now search for 'Citizen The Artist Light It Up' using the search input.",
+      "status": "done",
+      "url": "https://www.youtube.com/",
+      "screenshot_path": null,
+      "timestamp": "2026-12-28T19:56:18.563Z",
+      "duration_ms": 214,
+      "error": null,
+      "observation_summary": "Type=homepage | URL=https://www.youtube.com/ | Title=\"YouTube\" | 13 interactive | no tables | no repeated lists"
+    },
+    {
+      "step_index": 5,
+      "action_type": "readonly",
+      "tool_name": "click",
+      "description": "Clicked ref=e6 (button \"Search\") [verified: url_changed:https://www.youtube.com/results?search_query=Citizen+The+Artist+Light+It+Up, title_changed:Citizen The Artist Light It Up - YouTube, dom_content_changed]; now at https://www.youtube.com/results?search_query=Citizen+The+Artist+Light+It+Up (\"Citizen The Artist Light It Up - YouTube\")",
+      "reason": "I have entered the search term in the YouTube search box. Now I will click the search button to perform the search.",
+      "status": "done",
+      "url": "https://www.youtube.com/results?search_query=Citizen+The+Artist+Light+It+Up",
+      "screenshot_path": "/api/tasks/49fe238d-09f0-4a78-ba74-6d97900d9122/screenshots/5-1798487780722.png",
+      "timestamp": "2026-12-28T19:56:21.430Z",
+      "duration_ms": 351,
+      "error": null,
+      "observation_summary": "Type=detail | URL=https://www.youtube.com/results?search_query=Citizen+The+Artist+Light+It+Up | Title=\"Citizen The Artist Light It Up - YouTube\" | 14 interactive | no tables | no repeated lists"
+    },
+    {
+      "step_index": 6,
+      "action_type": "write",
+      "tool_name": "press_key",
+      "description": "Pressed key Enter (now at https://www.youtube.com/results?search_query=Citizen+The+Artist+Light+It+Up)",
+      "reason": "I searched for the song on YouTube, and now I will press Enter to ensure the search results load completely.",
+      "status": "done",
+      "url": "https://www.youtube.com/results?search_query=Citizen+The+Artist+Light+It+Up",
+      "screenshot_path": "/api/tasks/49fe238d-09f0-4a78-ba74-6d97900d9122/screenshots/6-1798487788597.png",
+      "timestamp": "2026-12-28T19:56:29.949Z",
+      "duration_ms": 531,
+      "error": null,
+      "observation_summary": "Type=detail | URL=https://www.youtube.com/results?search_query=Citizen+The+Artist+Light+It+Up | Title=\"Citizen The Artist Light It Up - YouTube\" | 120 interactive | no tables | no repeated lists"
+    },
+    {
+      "step_index": 7,
+      "action_type": "readonly",
+      "tool_name": "click",
+      "description": "Action failed (click): Operation timed out: locator.click: Timeout 10000ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('[data-zop-ref=\"e49\"]')\u001b[22m\n\u001b[2m    - locator resolved to <a id=\"video-title\" data-zop-ref=\"e49\" data-zop-obs=\"obs_4_7dd24c\" title=\"Light It Up - CITIZEN the Artist (Music Video)\" class=\"yt-simple-endpoint style-scope ytd-video-renderer\" aria-label=\"Light It Up - CITIZEN the Artist (Music Video) 2 minutes, 50 seconds\" href=\"/watch?v=KY3QiO6Qxfc&list=RDKY3QiO6Qxfc&start_radio=1&pp=ygUeQ2l0aXplbiBUaGUgQXJ0aXN0IExpZ2h0IEl0IFVwoAcB\">…</a>\u001b[22m\n\u001b[2m  - attempting click action\u001b[22m\n\u001b[2m    2 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m      - element is visible, enabled and stable\u001b[22m\n\u001b[2m      - scrolling into view if needed\u001b[22m\n\u001b[2m      - done scrolling\u001b[22m\n\u001b[2m      - element is outside of the viewport\u001b[22m\n\u001b[2m    - retrying click action\u001b[22m\n\u001b[2m    - waiting 20ms\u001b[22m\n\u001b[2m    2 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m      - element is visible, enabled and stable\u001b[22m\n\u001b[2m      - scrolling into view if needed\u001b[22m\n\u001b[2m      - done scrolling\u001b[22m\n\u001b[2m      - element is outside of the viewport\u001b[22m\n\u001b[2m    - retrying click action\u001b[22m\n\u001b[2m      - waiting 100ms\u001b[22m\n\u001b[2m    19 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m       - element is visible, enabled and stable\u001b[22m\n\u001b[2m       - scrolling into view if needed\u001b[22m\n\u001b[2m       - done scrolling\u001b[22m\n\u001b[2m       - element is outside of the viewport\u001b[22m\n\u001b[2m     - retrying click action\u001b[22m\n\u001b[2m       - waiting 500ms\u001b[22m\n",
+      "reason": "I have searched for 'Citizen The Artist Light It Up' on YouTube and found the music video. Now I will click on the music video link to play it.",
+      "status": "recovered",
+      "url": "https://www.youtube.com/results?search_query=Citizen+The+Artist+Light+It+Up",
+      "screenshot_path": "/api/tasks/49fe238d-09f0-4a78-ba74-6d97900d9122/screenshots/7-1798487802867.png",
+      "timestamp": "2026-12-28T19:56:44.348Z",
+      "duration_ms": 10136,
+      "error": "Operation timed out: locator.click: Timeout 10000ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('[data-zop-ref=\"e49\"]')\u001b[22m\n\u001b[2m    - locator resolved to <a id=\"video-title\" data-zop-ref=\"e49\" data-zop-obs=\"obs_4_7dd24c\" title=\"Light It Up - CITIZEN the Artist (Music Video)\" class=\"yt-simple-endpoint style-scope ytd-video-renderer\" aria-label=\"Light It Up - CITIZEN the Artist (Music Video) 2 minutes, 50 seconds\" href=\"/watch?v=KY3QiO6Qxfc&list=RDKY3QiO6Qxfc&start_radio=1&pp=ygUeQ2l0aXplbiBUaGUgQXJ0aXN0IExpZ2h0IEl0IFVwoAcB\">…</a>\u001b[22m\n\u001b[2m  - attempting click action\u001b[22m\n\u001b[2m    2 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m      - element is visible, enabled and stable\u001b[22m\n\u001b[2m      - scrolling into view if needed\u001b[22m\n\u001b[2m      - done scrolling\u001b[22m\n\u001b[2m      - element is outside of the viewport\u001b[22m\n\u001b[2m    - retrying click action\u001b[22m\n\u001b[2m    - waiting 20ms\u001b[22m\n\u001b[2m    2 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m      - element is visible, enabled and stable\u001b[22m\n\u001b[2m      - scrolling into view if needed\u001b[22m\n\u001b[2m      - done scrolling\u001b[22m\n\u001b[2m      - element is outside of the viewport\u001b[22m\n\u001b[2m    - retrying click action\u001b[22m\n\u001b[2m      - waiting 100ms\u001b[22m\n\u001b[2m    19 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m       - element is visible, enabled and stable\u001b[22m\n\u001b[2m       - scrolling into view if needed\u001b[22m\n\u001b[2m       - done scrolling\u001b[22m\n\u001b[2m       - element is outside of the viewport\u001b[22m\n\u001b[2m     - retrying click action\u001b[22m\n\u001b[2m       - waiting 500ms\u001b[22m\n",
+      "observation_summary": null
+    },
+    {
+      "step_index": 8,
+      "action_type": "readonly",
+      "tool_name": "click",
+      "description": "Action failed (click): Operation timed out: locator.click: Timeout 10000ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('[data-zop-ref=\"e27\"]')\u001b[22m\n\u001b[2m    - locator resolved to <a id=\"video-title\" data-zop-ref=\"e27\" title=\"LIGHT IT UP\" data-zop-obs=\"obs_5_1b4fd7\" aria-label=\"LIGHT IT UP 2 minutes, 29 seconds\" class=\"yt-simple-endpoint style-scope ytd-video-renderer\" href=\"/watch?v=vHICwpoiM4I&list=RDvHICwpoiM4I&start_radio=1&pp=ygUeQ2l0aXplbiBUaGUgQXJ0aXN0IExpZ2h0IEl0IFVwoAcB\">…</a>\u001b[22m\n\u001b[2m  - attempting click action\u001b[22m\n\u001b[2m    2 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m      - element is visible, enabled and stable\u001b[22m\n\u001b[2m      - scrolling into view if needed\u001b[22m\n\u001b[2m      - done scrolling\u001b[22m\n\u001b[2m      - <div id=\"scrim\" class=\"style-scope tp-yt-app-drawer visible\"></div> from <tp-yt-app-drawer opened=\"\" id=\"guide\" align=\"start\" swipe-open=\"\" position=\"left\" role=\"navigation\" class=\"style-scope ytd-app\" mini-guide-transition-enabled=\"\">…</tp-yt-app-drawer> subtree intercepts pointer events\u001b[22m\n\u001b[2m    - retrying click action\u001b[22m\n\u001b[2m    - waiting 20ms\u001b[22m\n\u001b[2m    2 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m      - element is visible, enabled and stable\u001b[22m\n\u001b[2m      - scrolling into view if needed\u001b[22m\n\u001b[2m      - done scrolling\u001b[22m\n\u001b[2m      - <div id=\"scrim\" class=\"style-scope tp-yt-app-drawer visible\"></div> from <tp-yt-app-drawer opened=\"\" id=\"guide\" align=\"start\" swipe-open=\"\" position=\"left\" role=\"navigation\" class=\"style-scope ytd-app\" mini-guide-transition-enabled=\"\">…</tp-yt-app-drawer> subtree intercepts pointer events\u001b[22m\n\u001b[2m    - retrying click action\u001b[22m\n\u001b[2m      - waiting 100ms\u001b[22m\n\u001b[2m    19 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m       - element is visible, enabled and stable\u001b[22m\n\u001b[2m       - scrolling into view if needed\u001b[22m\n\u001b[2m       - done scrolling\u001b[22m\n\u001b[2m       - <div id=\"scrim\" class=\"style-scope tp-yt-app-drawer visible\"></div> from <tp-yt-app-drawer opened=\"\" id=\"guide\" align=\"start\" swipe-open=\"\" position=\"left\" role=\"navigation\" class=\"style-scope ytd-app\" mini-guide-transition-enabled=\"\">…</tp-yt-app-drawer> subtree intercepts pointer events\u001b[22m\n\u001b[2m     - retrying click action\u001b[22m\n\u001b[2m       - waiting 500ms\u001b[22m\n",
+      "reason": "The previous attempt to click e49 timed out because it was out of view. I will click the visible 'LIGHT IT UP' video link e27 directly.",
+      "status": "recovered",
+      "url": "https://www.youtube.com/results?search_query=Citizen+The+Artist+Light+It+Up",
+      "screenshot_path": "/api/tasks/49fe238d-09f0-4a78-ba74-6d97900d9122/screenshots/8-1798487820592.png",
+      "timestamp": "2026-12-28T19:57:02.223Z",
+      "duration_ms": 10123,
+      "error": "Operation timed out: locator.click: Timeout 10000ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('[data-zop-ref=\"e27\"]')\u001b[22m\n\u001b[2m    - locator resolved to <a id=\"video-title\" data-zop-ref=\"e27\" title=\"LIGHT IT UP\" data-zop-obs=\"obs_5_1b4fd7\" aria-label=\"LIGHT IT UP 2 minutes, 29 seconds\" class=\"yt-simple-endpoint style-scope ytd-video-renderer\" href=\"/watch?v=vHICwpoiM4I&list=RDvHICwpoiM4I&start_radio=1&pp=ygUeQ2l0aXplbiBUaGUgQXJ0aXN0IExpZ2h0IEl0IFVwoAcB\">…</a>\u001b[22m\n\u001b[2m  - attempting click action\u001b[22m\n\u001b[2m    2 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m      - element is visible, enabled and stable\u001b[22m\n\u001b[2m      - scrolling into view if needed\u001b[22m\n\u001b[2m      - done scrolling\u001b[22m\n\u001b[2m      - <div id=\"scrim\" class=\"style-scope tp-yt-app-drawer visible\"></div> from <tp-yt-app-drawer opened=\"\" id=\"guide\" align=\"start\" swipe-open=\"\" position=\"left\" role=\"navigation\" class=\"style-scope ytd-app\" mini-guide-transition-enabled=\"\">…</tp-yt-app-drawer> subtree intercepts pointer events\u001b[22m\n\u001b[2m    - retrying click action\u001b[22m\n\u001b[2m    - waiting 20ms\u001b[22m\n\u001b[2m    2 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m      - element is visible, enabled and stable\u001b[22m\n\u001b[2m      - scrolling into view if needed\u001b[22m\n\u001b[2m      - done scrolling\u001b[22m\n\u001b[2m      - <div id=\"scrim\" class=\"style-scope tp-yt-app-drawer visible\"></div> from <tp-yt-app-drawer opened=\"\" id=\"guide\" align=\"start\" swipe-open=\"\" position=\"left\" role=\"navigation\" class=\"style-scope ytd-app\" mini-guide-transition-enabled=\"\">…</tp-yt-app-drawer> subtree intercepts pointer events\u001b[22m\n\u001b[2m    - retrying click action\u001b[22m\n\u001b[2m      - waiting 100ms\u001b[22m\n\u001b[2m    19 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m       - element is visible, enabled and stable\u001b[22m\n\u001b[2m       - scrolling into view if needed\u001b[22m\n\u001b[2m       - done scrolling\u001b[22m\n\u001b[2m       - <div id=\"scrim\" class=\"style-scope tp-yt-app-drawer visible\"></div> from <tp-yt-app-drawer opened=\"\" id=\"guide\" align=\"start\" swipe-open=\"\" position=\"left\" role=\"navigation\" class=\"style-scope ytd-app\" mini-guide-transition-enabled=\"\">…</tp-yt-app-drawer> subtree intercepts pointer events\u001b[22m\n\u001b[2m     - retrying click action\u001b[22m\n\u001b[2m       - waiting 500ms\u001b[22m\n",
+      "observation_summary": null
+    },
+    {
+      "step_index": 9,
+      "action_type": "consequential",
+      "tool_name": "human_intervention",
+      "description": "Navigation interrupted or timed out: Operation timed out: locator.click: Timeout 10000ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('[data-zop-ref=\"e27\"]')\u001b[22m\n\u001b[2m    - locator resolved to <a id=\"video-title\" data-zop-ref=\"e27\" title=\"LIGHT IT UP\" data-zop-obs=\"obs_5_1b4fd7\" aria-label=\"LIGHT IT UP 2 minutes, 29 seconds\" class=\"yt-simple-endpoint style-scope ytd-video-renderer\" href=\"/watch?v=vHICwpoiM4I&list=RDvHICwpoiM4I&start_radio=1&pp=ygUeQ2l0aXplbiBUaGUgQXJ0aXN0IExpZ2h0IEl0IFVwoAcB\">…</a>\u001b[22m\n\u001b[2m  - attempting click action\u001b[22m\n\u001b[2m    2 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m      - element is visible, enabled and stable\u001b[22m\n\u001b[2m      - scrolling into view if needed\u001b[22m\n\u001b[2m      - done scrolling\u001b[22m\n\u001b[2m      - <div id=\"scrim\" class=\"style-scope tp-yt-app-drawer visible\"></div> from <tp-yt-app-drawer opened=\"\" id=\"guide\" align=\"start\" swipe-open=\"\" position=\"left\" role=\"navigation\" class=\"style-scope ytd-app\" mini-guide-transition-enabled=\"\">…</tp-yt-app-drawer> subtree intercepts pointer events\u001b[22m\n\u001b[2m    - retrying click action\u001b[22m\n\u001b[2m    - waiting 20ms\u001b[22m\n\u001b[2m    2 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m      - element is visible, enabled and stable\u001b[22m\n\u001b[2m      - scrolling into view if needed\u001b[22m\n\u001b[2m      - done scrolling\u001b[22m\n\u001b[2m      - <div id=\"scrim\" class=\"style-scope tp-yt-app-drawer visible\"></div> from <tp-yt-app-drawer opened=\"\" id=\"guide\" align=\"start\" swipe-open=\"\" position=\"left\" role=\"navigation\" class=\"style-scope ytd-app\" mini-guide-transition-enabled=\"\">…</tp-yt-app-drawer> subtree intercepts pointer events\u001b[22m\n\u001b[2m    - retrying click action\u001b[22m\n\u001b[2m      - waiting 100ms\u001b[22m\n\u001b[2m    19 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m       - element is visible, enabled and stable\u001b[22m\n\u001b[2m       - scrolling into view if needed\u001b[22m\n\u001b[2m       - done scrolling\u001b[22m\n\u001b[2m       - <div id=\"scrim\" class=\"style-scope tp-yt-app-drawer visible\"></div> from <tp-yt-app-drawer opened=\"\" id=\"guide\" align=\"start\" swipe-open=\"\" position=\"left\" role=\"navigation\" class=\"style-scope ytd-app\" mini-guide-transition-enabled=\"\">…</tp-yt-app-drawer> subtree intercepts pointer events\u001b[22m\n\u001b[2m     - retrying click action\u001b[22m\n\u001b[2m       - waiting 500ms\u001b[22m\n",
+      "reason": "Unfinished action: The previous attempt to click e49 timed out because it was out of view. I will click the visible 'LIGHT IT UP' video link e27 directly.",
+      "status": "paused",
+      "url": "https://www.youtube.com/results?search_query=Citizen+The+Artist+Light+It+Up",
+      "screenshot_path": "/api/tasks/49fe238d-09f0-4a78-ba74-6d97900d9122/screenshots/9-1798487822417.png",
+      "timestamp": "2026-12-28T19:57:03.609Z",
+      "duration_ms": null,
+      "error": null,
+      "observation_summary": "Type=detail | URL=https://www.youtube.com/results?search_query=Citizen+The+Artist+Light+It+Up | Title=\"Citizen The Artist Light It Up - YouTube\" | 120 interactive | no tables | no repeated lists"
+    }
+  ],
+  "screenshots": [
+    "/api/tasks/49fe238d-09f0-4a78-ba74-6d97900d9122/screenshots/3-1798487775180.png",
+    "/api/tasks/49fe238d-09f0-4a78-ba74-6d97900d9122/screenshots/5-1798487780722.png",
+    "/api/tasks/49fe238d-09f0-4a78-ba74-6d97900d9122/screenshots/6-1798487788597.png",
+    "/api/tasks/49fe238d-09f0-4a78-ba74-6d97900d9122/screenshots/7-1798487802867.png",
+    "/api/tasks/49fe238d-09f0-4a78-ba74-6d97900d9122/screenshots/8-1798487820592.png",
+    "/api/tasks/49fe238d-09f0-4a78-ba74-6d97900d9122/screenshots/9-1798487822417.png"
+  ],
+  "errors": [
+    "Step error (click): Operation timed out: locator.click: Timeout 10000ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('[data-zop-ref=\"e49\"]')\u001b[22m\n\u001b[2m    - locator resolved to <a id=\"video-title\" data-zop-ref=\"e49\" data-zop-obs=\"obs_4_7dd24c\" title=\"Light It Up - CITIZEN the Artist (Music Video)\" class=\"yt-simple-endpoint style-scope ytd-video-renderer\" aria-label=\"Light It Up - CITIZEN the Artist (Music Video) 2 minutes, 50 seconds\" href=\"/watch?v=KY3QiO6Qxfc&list=RDKY3QiO6Qxfc&start_radio=1&pp=ygUeQ2l0aXplbiBUaGUgQXJ0aXN0IExpZ2h0IEl0IFVwoAcB\">…</a>\u001b[22m\n\u001b[2m  - attempting click action\u001b[22m\n\u001b[2m    2 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m      - element is visible, enabled and stable\u001b[22m\n\u001b[2m      - scrolling into view if needed\u001b[22m\n\u001b[2m      - done scrolling\u001b[22m\n\u001b[2m      - element is outside of the viewport\u001b[22m\n\u001b[2m    - retrying click action\u001b[22m\n\u001b[2m    - waiting 20ms\u001b[22m\n\u001b[2m    2 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m      - element is visible, enabled and stable\u001b[22m\n\u001b[2m      - scrolling into view if needed\u001b[22m\n\u001b[2m      - done scrolling\u001b[22m\n\u001b[2m      - element is outside of the viewport\u001b[22m\n\u001b[2m    - retrying click action\u001b[22m\n\u001b[2m      - waiting 100ms\u001b[22m\n\u001b[2m    19 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m       - element is visible, enabled and stable\u001b[22m\n\u001b[2m       - scrolling into view if needed\u001b[22m\n\u001b[2m       - done scrolling\u001b[22m\n\u001b[2m       - element is outside of the viewport\u001b[22m\n\u001b[2m     - retrying click action\u001b[22m\n\u001b[2m       - waiting 500ms\u001b[22m\n",
+    "Step error (click): Operation timed out: locator.click: Timeout 10000ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('[data-zop-ref=\"e27\"]')\u001b[22m\n\u001b[2m    - locator resolved to <a id=\"video-title\" data-zop-ref=\"e27\" title=\"LIGHT IT UP\" data-zop-obs=\"obs_5_1b4fd7\" aria-label=\"LIGHT IT UP 2 minutes, 29 seconds\" class=\"yt-simple-endpoint style-scope ytd-video-renderer\" href=\"/watch?v=vHICwpoiM4I&list=RDvHICwpoiM4I&start_radio=1&pp=ygUeQ2l0aXplbiBUaGUgQXJ0aXN0IExpZ2h0IEl0IFVwoAcB\">…</a>\u001b[22m\n\u001b[2m  - attempting click action\u001b[22m\n\u001b[2m    2 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m      - element is visible, enabled and stable\u001b[22m\n\u001b[2m      - scrolling into view if needed\u001b[22m\n\u001b[2m      - done scrolling\u001b[22m\n\u001b[2m      - <div id=\"scrim\" class=\"style-scope tp-yt-app-drawer visible\"></div> from <tp-yt-app-drawer opened=\"\" id=\"guide\" align=\"start\" swipe-open=\"\" position=\"left\" role=\"navigation\" class=\"style-scope ytd-app\" mini-guide-transition-enabled=\"\">…</tp-yt-app-drawer> subtree intercepts pointer events\u001b[22m\n\u001b[2m    - retrying click action\u001b[22m\n\u001b[2m    - waiting 20ms\u001b[22m\n\u001b[2m    2 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m      - element is visible, enabled and stable\u001b[22m\n\u001b[2m      - scrolling into view if needed\u001b[22m\n\u001b[2m      - done scrolling\u001b[22m\n\u001b[2m      - <div id=\"scrim\" class=\"style-scope tp-yt-app-drawer visible\"></div> from <tp-yt-app-drawer opened=\"\" id=\"guide\" align=\"start\" swipe-open=\"\" position=\"left\" role=\"navigation\" class=\"style-scope ytd-app\" mini-guide-transition-enabled=\"\">…</tp-yt-app-drawer> subtree intercepts pointer events\u001b[22m\n\u001b[2m    - retrying click action\u001b[22m\n\u001b[2m      - waiting 100ms\u001b[22m\n\u001b[2m    19 × waiting for element to be visible, enabled and stable\u001b[22m\n\u001b[2m       - element is visible, enabled and stable\u001b[22m\n\u001b[2m       - scrolling into view if needed\u001b[22m\n\u001b[2m       - done scrolling\u001b[22m\n\u001b[2m       - <div id=\"scrim\" class=\"style-scope tp-yt-app-drawer visible\"></div> from <tp-yt-app-drawer opened=\"\" id=\"guide\" align=\"start\" swipe-open=\"\" position=\"left\" role=\"navigation\" class=\"style-scope ytd-app\" mini-guide-transition-enabled=\"\">…</tp-yt-app-drawer> subtree intercepts pointer events\u001b[22m\n\u001b[2m     - retrying click action\u001b[22m\n\u001b[2m       - waiting 500ms\u001b[22m\n"
+  ],
+  "verification": {
+    "passed": false,
+    "summary": "Cancelled by user.",
+    "gate_verified": true,
+    "final_decision": "cancelled",
+    "browser_evidence": []
+  },
+  "timings": {
+    "agent_init_ms": 15970,
+    "browser_start_ms": 2059,
+    "agent_loop_ms": 0,
+    "approval_wait_ms": 74690,
+    "verification_ms": 0,
+    "report_gen_ms": 0,
+    "total_ms": 142699,
+    "execution_ms": 68009,
+    "model_calls": 6,
+    "avg_api_call_ms": 5689,
+    "api_calls": [
+      {
+        "call": 1,
+        "duration_ms": 15822,
+        "model_version": "gemini-3.5-flash-lite",
+        "ok": true
+      },
+      {
+        "call": 2,
+        "duration_ms": 2043,
+        "model_version": "gemini-3.5-flash-lite",
+        "ok": true
+      },
+      {
+        "call": 3,
+        "duration_ms": 1521,
+        "model_version": "gemini-3.5-flash-lite",
+        "ok": true
+      },
+      {
+        "call": 4,
+        "duration_ms": 6396,
+        "model_version": "gemini-3.5-flash-lite",
+        "ok": true
+      },
+      {
+        "call": 5,
+        "duration_ms": 2500,
+        "model_version": "gemini-3.5-flash-lite",
+        "ok": true
+      },
+      {
+        "call": 6,
+        "duration_ms": 5851,
+        "model_version": "gemini-3.5-flash-lite",
+        "ok": true
+      }
+    ],
+    "retries": 2
+  },
+  "research_summary": {
+    "mode": "general",
+    "requested_fields": [],
+    "stats": {
+      "discovered": 0,
+      "inspected": 0,
+      "verified": 0,
+      "unavailable": 0,
+      "skipped": 0,
+      "total_saved": 0,
+      "pages_visited": 2
+    },
+    "pages_visited": [
+      "https://www.youtube.com/",
+      "https://www.youtube.com/results?search_query=Citizen+The+Artist+Light+It+Up"
+    ],
+    "candidates": [],
+    "report_requested": false,
+    "limitations": []
+  },
+  "metadata": {
+    "model": "gemini-3.5-flash-lite",
+    "completed_at": "2026-12-28T19:58:18.394Z",
+    "extracted_count": 0,
+    "real_chromium": true,
+    "browser_version": "159.0.4402.78",
+    "research_mode": "general",
+    "research_stats": {
+      "discovered": 0,
+      "inspected": 0,
+      "verified": 0,
+      "unavailable": 0,
+      "skipped": 0,
+      "total_saved": 0,
+      "pages_visited": 2
+    },
+    "access_method": "playwright",
+    "access_attempts": [
+      {
+        "url": "https://www.youtube.com/",
+        "method": "playwright",
+        "status": "ok",
+        "note": "HTTP 200 \"YouTube\"",
+        "timestamp": "2026-12-28T19:56:14.380Z"
+      }
+    ],
+    "unsupported_sites": []
+  }
+}
