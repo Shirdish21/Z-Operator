@@ -4,8 +4,16 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import chromium from "@sparticuz/chromium";
 import { waitWhilePaused, type AgentControlSignal } from "../server/agent.ts";
+import {
+  applyEnv,
+  createTempProfileDir,
+  logTestBrowserDiagnostics,
+  removeDirSafely,
+  resolveTestBrowserConfig,
+  restoreEnv,
+  snapshotEnv,
+} from "./testBrowserConfig.ts";
 import {
   BrowserLockError,
   closeBrowserSession,
@@ -354,27 +362,19 @@ async function testGoogleOAuthAndNoSpoofing(): Promise<void> {
 }
 
 async function testTaskToTabMappingAndPlaybackVerification(): Promise<void> {
-  const execPath = await chromium.executablePath();
-  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "zop-master-tabs-"));
+  const tempRoot = createTempProfileDir("zop-master-tabs-");
+  const profileDir = path.join(tempRoot, "profile");
   const ownerId = `master-tabs-owner-${Date.now()}`;
   const fixture = await startPlaybackFixtureServer();
-
-  const prev = {
-    mode: process.env.ZOP_EXECUTION_MODE,
-    rt: process.env.ZOP_BROWSER_RUNTIME,
-    hl: process.env.ZOP_BROWSER_HEADLESS,
-    pb: process.env.ZOP_PERSISTENT_BROWSER,
-    ud: process.env.ZOP_BROWSER_USER_DATA_DIR,
-    ep: process.env.ZOP_BROWSER_EXECUTABLE_PATH,
-  };
+  const envSnap = snapshotEnv();
 
   try {
-    process.env.ZOP_EXECUTION_MODE = "local";
-    process.env.ZOP_BROWSER_RUNTIME = "local_chromium";
-    process.env.ZOP_BROWSER_HEADLESS = "true";
-    process.env.ZOP_PERSISTENT_BROWSER = "true";
-    process.env.ZOP_BROWSER_USER_DATA_DIR = path.join(tempRoot, "profile");
-    process.env.ZOP_BROWSER_EXECUTABLE_PATH = execPath;
+    const browserConfig = await resolveTestBrowserConfig({
+      persistentBrowser: true,
+      profileDir,
+    });
+    applyEnv(browserConfig.envVars);
+    logTestBrowserDiagnostics("masterImprovements", browserConfig, profileDir);
 
     // Task A opens a tab and navigates to playing video
     const sA = await createBrowserSession({
@@ -563,19 +563,8 @@ async function testTaskToTabMappingAndPlaybackVerification(): Promise<void> {
     const leftover = getPersistentSessionForOwner(ownerId);
     if (leftover) await closeBrowserSession(leftover.id, "closed").catch(() => {});
     await new Promise<void>((resolve) => fixture.server.close(() => resolve()));
-    fs.rmSync(tempRoot, { recursive: true, force: true });
-    if (prev.mode === undefined) delete process.env.ZOP_EXECUTION_MODE;
-    else process.env.ZOP_EXECUTION_MODE = prev.mode;
-    if (prev.rt === undefined) delete process.env.ZOP_BROWSER_RUNTIME;
-    else process.env.ZOP_BROWSER_RUNTIME = prev.rt;
-    if (prev.hl === undefined) delete process.env.ZOP_BROWSER_HEADLESS;
-    else process.env.ZOP_BROWSER_HEADLESS = prev.hl;
-    if (prev.pb === undefined) delete process.env.ZOP_PERSISTENT_BROWSER;
-    else process.env.ZOP_PERSISTENT_BROWSER = prev.pb;
-    if (prev.ud === undefined) delete process.env.ZOP_BROWSER_USER_DATA_DIR;
-    else process.env.ZOP_BROWSER_USER_DATA_DIR = prev.ud;
-    if (prev.ep === undefined) delete process.env.ZOP_BROWSER_EXECUTABLE_PATH;
-    else process.env.ZOP_BROWSER_EXECUTABLE_PATH = prev.ep;
+    restoreEnv(envSnap);
+    await removeDirSafely(tempRoot);
   }
 
   // Silence unused helper warning

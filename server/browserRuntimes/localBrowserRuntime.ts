@@ -129,7 +129,7 @@ export async function launchLocalBrowser(timeoutMs = 30_000): Promise<{
     args: [
       "--no-first-run",
       "--no-default-browser-check",
-      "--disable-dev-shm-usage",
+      ...(process.platform !== "win32" ? ["--disable-dev-shm-usage"] : []),
     ],
   };
 

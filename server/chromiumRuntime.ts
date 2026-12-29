@@ -152,6 +152,11 @@ export async function prepareChromiumRuntime(): Promise<{
   }
 
   initPromise = (async () => {
+    if (process.platform !== "linux") {
+      throw new Error(
+        `Cloud @sparticuz/chromium runtime is only supported on Linux (detected platform: ${process.platform}). Use ZOP_EXECUTION_MODE=local and ZOP_BROWSER_RUNTIME=${process.platform === "win32" ? "local_edge" : "local_chrome"} on ${process.platform}.`
+      );
+    }
     const binDir = getChromiumBinDir();
     const executablePath = await sparticuzChromium.executablePath(binDir);
     if (!executablePath) {

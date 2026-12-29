@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import http from "node:http";
+import path from "node:path";
 import {
   clickElement,
   closeBrowserSession,
@@ -14,6 +15,15 @@ import {
   validateResolvedElement,
   type ResolvedElementSnapshot,
 } from "../server/domRefValidation.ts";
+import {
+  applyEnv,
+  createTempProfileDir,
+  logTestBrowserDiagnostics,
+  removeDirSafely,
+  resolveTestBrowserConfig,
+  restoreEnv,
+  snapshotEnv,
+} from "./testBrowserConfig.ts";
 
 function makeSnapshot(overrides: Partial<ResolvedElementSnapshot> = {}): ResolvedElementSnapshot {
   return {
@@ -264,15 +274,28 @@ function startFixtureServer(): Promise<{ server: http.Server; baseUrl: string }>
 }
 
 async function runPlaywrightRegressionTests(): Promise<void> {
-  const { server, baseUrl } = await startFixtureServer();
-  const session = await createBrowserSession({
-    ownerId: "regression-test",
-    taskId: "dom-ref-regression",
-    blockPrivateNetworks: false,
+  const tempRoot = createTempProfileDir("zop-dom-ref-");
+  const profileDir = path.join(tempRoot, "profile");
+  const envSnap = snapshotEnv();
+  const browserConfig = await resolveTestBrowserConfig({
+    persistentBrowser: false,
+    profileDir,
+    preferCloudOnLinux: true,
   });
+  applyEnv(browserConfig.envVars);
+  logTestBrowserDiagnostics("domRefRegression", browserConfig, profileDir);
+
+  const { server, baseUrl } = await startFixtureServer();
+  let session: Awaited<ReturnType<typeof createBrowserSession>> | null = null;
 
   try {
-    const page = session.pages[0];
+    const activeSession = await createBrowserSession({
+      ownerId: "regression-test",
+      taskId: "dom-ref-regression",
+      blockPrivateNetworks: false,
+    });
+    session = activeSession;
+    const page = activeSession.pages[0];
     await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
 
     // Test 1: Pre-existing duplicate data-zop-ref attributes wiped; unique refs generated; hidden & footer excluded
@@ -404,7 +427,7 @@ async function runPlaywrightRegressionTests(): Promise<void> {
     });
 
     await assert.rejects(
-      () => clickElement(session, { ref: alphaGone.ref, expected: alphaGone }),
+      () => clickElement(activeSession, { ref: alphaGone.ref, expected: alphaGone }),
       (err: unknown) =>
         err instanceof DomRefMismatchError &&
         Boolean(err.refreshedObservation) &&
@@ -420,7 +443,7 @@ async function runPlaywrightRegressionTests(): Promise<void> {
       document.getElementById("targetAlpha")!.style.display = "none";
     });
     await assert.rejects(
-      () => clickElement(session, { ref: alphaHide.ref, expected: alphaHide }),
+      () => clickElement(activeSession, { ref: alphaHide.ref, expected: alphaHide }),
       (err: unknown) => err instanceof DomRefMismatchError
     );
     assert.ok(
@@ -451,8 +474,12 @@ async function runPlaywrightRegressionTests(): Promise<void> {
 
     console.log("PLAYWRIGHT_DOM_REF_REGRESSION_OK");
   } finally {
-    await closeBrowserSession(session.id, "closed");
-    server.close();
+    if (session) {
+      await closeBrowserSession(session.id, "closed").catch(() => {});
+    }
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    restoreEnv(envSnap);
+    await removeDirSafely(tempRoot);
   }
 }
 

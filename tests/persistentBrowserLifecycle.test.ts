@@ -5,7 +5,6 @@ import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import chromium from "@sparticuz/chromium";
 import {
   BrowserLockError,
   closeBrowserSession,
@@ -16,11 +15,22 @@ import {
   releaseBrowserSession,
   setKeepBrowserOpen,
 } from "../server/browserController.ts";
+import { detectInstalledLocalBrowsers } from "../server/browserRuntimes/localBrowserRuntime.ts";
 import {
   getRuntimeConfig,
   isSystemDefaultBrowserProfile,
   resolveBrowserCdpUrl,
 } from "../server/runtimeConfig.ts";
+import {
+  applyEnv,
+  createTempProfileDir,
+  getCdpLaunchArgs,
+  logTestBrowserDiagnostics,
+  removeDirSafely,
+  resolveTestBrowserConfig,
+  restoreEnv,
+  snapshotEnv,
+} from "./testBrowserConfig.ts";
 
 function withEnv(vars: Record<string, string | undefined>, fn: () => void): void {
   const prev = new Map<string, string | undefined>();
@@ -174,41 +184,70 @@ async function runUnitConfigAndSafetyTests(): Promise<void> {
 }
 
 async function runPlaywrightLifecycleTests(): Promise<void> {
-  const execPath = await chromium.executablePath();
-  assert(execPath && fs.existsSync(execPath), "Expected Chromium executable for container tests");
-
-  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "zop-persist-test-"));
+  const tempRoot = createTempProfileDir("zop-persist-test-");
   const profileDir = path.join(tempRoot, "dedicated-profile");
   const externalProfileDir = path.join(tempRoot, "external-cdp-profile");
   const ownerId = `test-owner-${Date.now()}`;
+  const envSnap = snapshotEnv();
   const fixture = await startFixtureServer();
   let externalProc: ChildProcess | null = null;
 
   try {
     // --- A. Verify Cloud Mode Remains Ephemeral & Unchanged ---
-    process.env.ZOP_EXECUTION_MODE = "cloud";
-    process.env.ZOP_BROWSER_RUNTIME = "cloud_chromium";
-    const cloudSession = await createBrowserSession({
-      ownerId: `${ownerId}-cloud`,
-      taskId: "cloud-task-1",
-      blockPrivateNetworks: false,
-      appPort: 3000,
+    applyEnv({
+      ZOP_EXECUTION_MODE: "cloud",
+      ZOP_BROWSER_RUNTIME: "cloud_chromium",
+      ZOP_BROWSER_HEADLESS: undefined,
+      ZOP_PERSISTENT_BROWSER: undefined,
+      ZOP_BROWSER_USER_DATA_DIR: undefined,
+      ZOP_BROWSER_EXECUTABLE_PATH: undefined,
+      ZOP_BROWSER_CDP_ENABLED: "false",
     });
-    assert.equal(cloudSession.persistent, false);
-    assert.equal(cloudSession.ownership, "ephemeral_cloud");
-    const cloudRelease = await releaseBrowserSession(cloudSession.id, "cloud-task-1");
-    assert.equal(cloudRelease.keptOpen, false);
-    assert.equal(cloudRelease.status, "closed");
-    assert.equal(getPersistentSessionForOwner(`${ownerId}-cloud`), null);
-    console.log("CLOUD_EPHEMERAL_UNCHANGED_OK");
+    const cloudCfg = getRuntimeConfig();
+    assert.equal(cloudCfg.executionMode, "cloud");
+    assert.equal(cloudCfg.persistentBrowser, false);
+    assert.equal(cloudCfg.browserRuntime, "cloud_chromium");
+    assert.equal(cloudCfg.browserHeadless, true);
+    assert.equal(cloudCfg.browserCdpEnabled, false);
+
+    if (process.platform === "linux") {
+      const cloudSession = await createBrowserSession({
+        ownerId: `${ownerId}-cloud`,
+        taskId: "cloud-task-1",
+        blockPrivateNetworks: false,
+        appPort: 3000,
+      });
+      assert.equal(cloudSession.persistent, false);
+      assert.equal(cloudSession.ownership, "ephemeral_cloud");
+      const cloudRelease = await releaseBrowserSession(cloudSession.id, "cloud-task-1");
+      assert.equal(cloudRelease.keptOpen, false);
+      assert.equal(cloudRelease.status, "closed");
+      assert.equal(getPersistentSessionForOwner(`${ownerId}-cloud`), null);
+      console.log("CLOUD_EPHEMERAL_UNCHANGED_OK");
+    } else {
+      console.log(
+        `[test-config:persistentBrowserLifecycle] platform=${process.platform}: verifying cloud_chromium platform guard (Linux-only binary cannot launch on ${process.platform}).`
+      );
+      await assert.rejects(
+        () =>
+          createBrowserSession({
+            ownerId: `${ownerId}-cloud`,
+            taskId: "cloud-task-1",
+            blockPrivateNetworks: false,
+            appPort: 3000,
+          }),
+        /only supported on Linux/i
+      );
+      console.log("CLOUD_PLATFORM_GUARD_VERIFIED_OK");
+    }
 
     // --- B. Local Persistent Mode Lifecycle ---
-    process.env.ZOP_EXECUTION_MODE = "local";
-    process.env.ZOP_BROWSER_RUNTIME = "local_chromium";
-    process.env.ZOP_BROWSER_HEADLESS = "true";
-    process.env.ZOP_PERSISTENT_BROWSER = "true";
-    process.env.ZOP_BROWSER_USER_DATA_DIR = profileDir;
-    process.env.ZOP_BROWSER_EXECUTABLE_PATH = execPath;
+    const localConfig = await resolveTestBrowserConfig({
+      persistentBrowser: true,
+      profileDir,
+    });
+    applyEnv(localConfig.envVars);
+    logTestBrowserDiagnostics("persistentBrowserLifecycle", localConfig, profileDir);
 
     // Task 1 opens YouTube-like playback fixture + sets persistent login cookie & localStorage
     const s1 = await createBrowserSession({
@@ -335,19 +374,25 @@ async function runPlaywrightLifecycleTests(): Promise<void> {
     const cdpPort = await getFreePort();
     const cdpUrl = `http://127.0.0.1:${cdpPort}`;
     fs.mkdirSync(externalProfileDir, { recursive: true });
-    externalProc = spawn(
-      execPath,
-      [
-        "--headless=new",
-        `--remote-debugging-port=${cdpPort}`,
-        "--remote-debugging-address=127.0.0.1",
-        `--user-data-dir=${externalProfileDir}`,
-        "--no-sandbox",
-        "--disable-dev-shm-usage",
-        "about:blank",
-      ],
-      { stdio: "ignore" }
+    const cdpExecPath =
+      localConfig.executablePath ||
+      detectInstalledLocalBrowsers().find((b) =>
+        process.platform === "win32" ? b.browser === "edge" : true
+      )?.path ||
+      null;
+    assert(
+      cdpExecPath && fs.existsSync(cdpExecPath),
+      `Expected a concrete browser executable path for external CDP attach test on ${process.platform}. Set ZOP_BROWSER_EXECUTABLE_PATH if installed in a non-standard location.`
     );
+    const cdpArgs = getCdpLaunchArgs({
+      cdpPort,
+      profileDir: externalProfileDir,
+      headless: localConfig.headless,
+    });
+    console.log(
+      `[test-config:persistentBrowserLifecycle:cdp] launching ${cdpExecPath} on ${cdpUrl} (headless=${localConfig.headless})`
+    );
+    externalProc = spawn(cdpExecPath, cdpArgs, { stdio: "ignore" });
     await waitForCdpReady(cdpUrl);
 
     // Must reject without explicit user consent
@@ -405,13 +450,8 @@ async function runPlaywrightLifecycleTests(): Promise<void> {
       await closeBrowserSession(leftover.id, "closed").catch(() => {});
     }
     await new Promise<void>((resolve) => fixture.server.close(() => resolve()));
-    fs.rmSync(tempRoot, { recursive: true, force: true });
-    delete process.env.ZOP_EXECUTION_MODE;
-    delete process.env.ZOP_BROWSER_RUNTIME;
-    delete process.env.ZOP_BROWSER_HEADLESS;
-    delete process.env.ZOP_PERSISTENT_BROWSER;
-    delete process.env.ZOP_BROWSER_USER_DATA_DIR;
-    delete process.env.ZOP_BROWSER_EXECUTABLE_PATH;
+    restoreEnv(envSnap);
+    await removeDirSafely(tempRoot);
   }
 }
 
