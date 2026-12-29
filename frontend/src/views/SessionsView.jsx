@@ -713,6 +713,58 @@ export default function SessionsView({
                       : `Dedicated Profile: ${activeSession.profile_dir}`}
                   </p>
                 )}
+                {Array.isArray(activeSession.tabs) && activeSession.tabs.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {activeSession.tabs.map((tab) => {
+                      const isActiveTab = Boolean(tab.active);
+                      return (
+                        <button
+                          key={tab.page_id || tab.index}
+                          type="button"
+                          disabled={busy}
+                          onClick={async () => {
+                            setBusy(true);
+                            setError("");
+                            try {
+                              await apiFetch(
+                                `/api/sessions/${encodeURIComponent(activeSession.id)}/switch-tab`,
+                                {
+                                  method: "POST",
+                                  body: tab.page_id
+                                    ? { page_id: tab.page_id }
+                                    : { tab_index: tab.index },
+                                }
+                              );
+                              await refreshScreenshot(activeSession.id);
+                              await loadSessions();
+                            } catch (err) {
+                              setError(err.message || "Failed to switch tab.");
+                            } finally {
+                              setBusy(false);
+                            }
+                          }}
+                          className={`flex max-w-[220px] items-center gap-1.5 rounded-lg border px-2 py-1 text-[10px] transition ${
+                            isActiveTab
+                              ? "border-[#3B82F6] bg-[#3B82F6]/15 text-white"
+                              : "border-[#525252]/50 bg-[#000000]/50 text-[#A3A3A3] hover:text-white"
+                          }`}
+                          title={tab.url || "about:blank"}
+                        >
+                          <span className="font-mono">#{tab.index + 1}</span>
+                          <span className="truncate">
+                            {tab.title || tab.url || "New Tab"}
+                          </span>
+                          {tab.locked_by_task_id && (
+                            <Lock
+                              className="h-2.5 w-2.5 shrink-0 text-amber-400"
+                              title={`Locked by task ${tab.locked_by_task_id.slice(0, 8)}`}
+                            />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
 
                 <div className="flex flex-wrap items-center gap-2">
                   <button

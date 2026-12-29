@@ -174,7 +174,7 @@ export async function launchPersistentLocalContext(options?: {
   const launchArgs = [
     "--no-first-run",
     "--no-default-browser-check",
-    "--disable-dev-shm-usage",
+    ...(process.platform !== "win32" ? ["--disable-dev-shm-usage"] : []),
   ];
 
   const contextOptions: Parameters<typeof playwrightChromium.launchPersistentContext>[1] = {

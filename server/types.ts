@@ -271,10 +271,92 @@ export interface ResearchStats {
   pages_visited: number;
 }
 
+export type AdditionalInstructionStatus =
+  | "received"
+  | "resuming"
+  | "processing"
+  | "executing"
+  | "applied"
+  | "blocked";
+
 export interface AdditionalInstructionItem {
   id: string;
   text: string;
   created_at: string;
+  status?: AdditionalInstructionStatus;
+  status_note?: string | null;
+  processed_at?: string | null;
+  attempt_number?: number | null;
+}
+
+export interface TaskAttemptRecord {
+  attempt_number: number;
+  task_id: string;
+  status: TaskStatus;
+  instruction_summary: string;
+  started_at: string | null;
+  completed_at: string | null;
+  step_count: number;
+  verification_summary?: string | null;
+}
+
+export interface TaskTabBinding {
+  task_id: string;
+  session_id: string;
+  browser_context_id: string;
+  page_id: string;
+  tab_index: number;
+  url: string;
+  title: string;
+  status: "active" | "idle" | "closed" | "recovered";
+  recovered_from_closed_tab?: boolean;
+  updated_at: string;
+}
+
+export interface PlaybackEventSample {
+  type: "waiting" | "stalled" | "playing" | "pause" | "error" | "ended" | "timeupdate";
+  current_time: number;
+  ready_state: number;
+  network_state: number;
+  timestamp: string;
+}
+
+export interface PlaybackSample {
+  captured_at: string;
+  url: string;
+  video_present: boolean;
+  paused: boolean;
+  ended: boolean;
+  muted: boolean;
+  current_time: number;
+  duration: number | null;
+  ready_state: number;
+  network_state: number;
+  buffered_ranges: Array<{ start: number; end: number }>;
+  error_code: number | null;
+  error_message: string | null;
+  youtube_error_text: string | null;
+}
+
+export interface PlaybackDiagnosticsRecord {
+  task_id: string;
+  attempt_number: number;
+  url: string;
+  verified: boolean;
+  status: "verified" | "buffering" | "paused" | "error" | "failed" | "needs_user_action" | "no_video";
+  observation_window_ms: number;
+  started_at: string;
+  completed_at: string;
+  advance_seconds: number;
+  recovery_attempts: number;
+  summary: string;
+  codec_support: Record<string, string>;
+  browser_version: string | null;
+  gpu_renderer: string | null;
+  samples: PlaybackSample[];
+  events: PlaybackEventSample[];
+  failed_requests: Array<{ method: string; origin_path: string; status: number | null; error: string | null; timestamp: string }>;
+  console_errors: string[];
 }
 
 export interface TaskRecord {
@@ -283,6 +365,11 @@ export interface TaskRecord {
   short_title?: string | null;
   instruction: string;
   additional_instructions?: AdditionalInstructionItem[];
+  parent_task_id?: string | null;
+  attempt_number?: number;
+  attempt_history?: TaskAttemptRecord[];
+  assigned_tab?: TaskTabBinding | null;
+  playback_diagnostics?: PlaybackDiagnosticsRecord | null;
   target_url: string | null;
   objective: string | null;
   status: TaskStatus;
@@ -328,9 +415,11 @@ export interface ApprovalDecisionPayload {
 
 export interface BrowserTabInfo {
   index: number;
+  page_id?: string;
   title: string;
   url: string;
   active: boolean;
+  locked_by_task_id?: string | null;
 }
 
 export interface BrowserSessionInfo {

@@ -17,15 +17,20 @@ export default function IntegrationsView({ onIntegrationSaved, onIntegrationDele
   const [probeResult, setProbeResult] = useState(null);
   const [probing, setProbing] = useState(false);
   const [capabilities, setCapabilities] = useState(null);
+  const [googleOAuth, setGoogleOAuth] = useState(null);
+  const [oauthBusy, setOauthBusy] = useState(false);
+  const [oauthMsg, setOauthMsg] = useState("");
 
   const load = async () => {
     try {
-      const [list, caps] = await Promise.all([
+      const [list, caps, oauth] = await Promise.all([
         apiFetch("/api/integrations"),
         apiFetch("/api/access/capabilities").catch(() => null),
+        apiFetch("/api/google-oauth/status").catch(() => null),
       ]);
       setItems(list || []);
       if (caps) setCapabilities(caps);
+      if (oauth) setGoogleOAuth(oauth);
     } catch (err) {
       setError(err.message || "Failed to load integrations.");
     }
@@ -127,6 +132,108 @@ export default function IntegrationsView({ onIntegrationSaved, onIntegrationDele
         <div className="rounded-xl border border-rose-500/30 bg-rose-950/20 px-4 py-2 text-xs text-rose-300">
           {error}
         </div>
+      )}
+
+      {googleOAuth && (
+        <GlowCard className="p-5 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-white">
+              <ShieldCheck className="h-4 w-4 text-emerald-400" />
+              Google Account (Official System-Browser OAuth)
+            </h3>
+            <span
+              className={`rounded-md border px-2 py-0.5 font-mono text-[10px] uppercase ${
+                googleOAuth.connected
+                  ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
+                  : "border-[#525252]/60 bg-[#171717] text-[#A3A3A3]"
+              }`}
+            >
+              {googleOAuth.connected ? `Connected${googleOAuth.email ? ` • ${googleOAuth.email}` : ""}` : "Not Connected"}
+            </span>
+          </div>
+          <p className="text-[11px] text-[#A3A3A3]">
+            {googleOAuth.note ||
+              "Uses Authorization Code + PKCE in your normal system browser. Tokens are encrypted at rest and never exposed to Playwright pages or Gemini."}
+          </p>
+          {googleOAuth.connected && googleOAuth.scopes?.length > 0 && (
+            <p className="font-mono text-[10px] text-[#A3A3A3]">
+              Scopes: {googleOAuth.scopes.join(", ")}
+            </p>
+          )}
+          <div className="flex flex-wrap items-center gap-2">
+            {googleOAuth.system_browser_oauth_supported && googleOAuth.configured && (
+              <button
+                type="button"
+                disabled={oauthBusy}
+                onClick={async () => {
+                  setOauthBusy(true);
+                  setOauthMsg("");
+                  setError("");
+                  try {
+                    const res = await apiFetch("/api/google-oauth/start", { method: "POST", body: {} });
+                    setOauthMsg(
+                      res?.opened_in_system_browser
+                        ? "Opened Google sign-in in your normal system browser. Complete approval there, then refresh."
+                        : "OAuth request prepared. Open the authorization URL in your normal browser."
+                    );
+                  } catch (err) {
+                    setError(err.message || "Could not start Google OAuth.");
+                  } finally {
+                    setOauthBusy(false);
+                  }
+                }}
+                className="btn-primary !px-3.5 !py-1.5 text-xs disabled:opacity-50"
+              >
+                {googleOAuth.connected ? "Reconnect Google" : "Connect Google (System Browser)"}
+              </button>
+            )}
+            {googleOAuth.connected && googleOAuth.has_refresh_token && (
+              <button
+                type="button"
+                disabled={oauthBusy}
+                onClick={async () => {
+                  setOauthBusy(true);
+                  setError("");
+                  try {
+                    const res = await apiFetch("/api/google-oauth/refresh", { method: "POST" });
+                    if (res?.status) setGoogleOAuth(res.status);
+                    setOauthMsg("Google OAuth token refreshed.");
+                  } catch (err) {
+                    setError(err.message || "Token refresh failed.");
+                  } finally {
+                    setOauthBusy(false);
+                  }
+                }}
+                className="btn-secondary !px-3 !py-1.5 text-xs disabled:opacity-50"
+              >
+                Refresh Token
+              </button>
+            )}
+            {googleOAuth.connected && (
+              <button
+                type="button"
+                disabled={oauthBusy}
+                onClick={async () => {
+                  setOauthBusy(true);
+                  setError("");
+                  try {
+                    const res = await apiFetch("/api/google-oauth/revoke", { method: "POST" });
+                    if (res?.status) setGoogleOAuth(res.status);
+                    setOauthMsg("Google OAuth disconnected and local tokens deleted.");
+                  } catch (err) {
+                    setError(err.message || "Failed to revoke Google OAuth.");
+                  } finally {
+                    setOauthBusy(false);
+                  }
+                }}
+                className="btn-destructive !px-3 !py-1.5 text-xs disabled:opacity-50"
+              >
+                Disconnect
+              </button>
+            )}
+          </div>
+          {oauthMsg && <p className="text-[11px] text-emerald-300">{oauthMsg}</p>}
+        </GlowCard>
       )}
 
       <GlowCard className="p-5 space-y-3">

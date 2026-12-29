@@ -257,6 +257,18 @@ export default function App() {
               );
             }
             void pushTaskSnapshotToCloud(taskId);
+          } else if (msg.type === "task_tab_updated" && msg.assigned_tab) {
+            setActiveTask((prev) =>
+              prev && prev.id === (msg.task_id || taskId)
+                ? { ...prev, assigned_tab: msg.assigned_tab, session_id: msg.session_id ?? prev.session_id }
+                : prev
+            );
+          } else if (msg.type === "playback_diagnostics" && msg.diagnostics) {
+            setActiveTask((prev) =>
+              prev && prev.id === (msg.task_id || taskId)
+                ? { ...prev, playback_diagnostics: msg.diagnostics }
+                : prev
+            );
           } else if (msg.type === "access_event") {
             setAccessNotice({
               method: msg.method || "playwright",
@@ -687,7 +699,7 @@ export default function App() {
   };
 
   const handleSendAdditionalInstruction = async (text) => {
-    if (!activeTask) return;
+    if (!activeTask) return null;
     const res = await apiFetch(
       `/api/tasks/${encodeURIComponent(activeTask.id)}/additional-instructions`,
       {
@@ -695,7 +707,13 @@ export default function App() {
         body: { instruction: text },
       }
     );
-    if (res?.task) {
+    if (res?.continued && res?.task) {
+      setActiveTask(res.task);
+      setSteps([]);
+      setTaskReports([]);
+      setWorkspaceError("");
+      connectTaskSocket(res.task.id);
+    } else if (res?.task) {
       setActiveTask(res.task);
     } else if (Array.isArray(res?.additional_instructions)) {
       setActiveTask((prev) =>
@@ -703,8 +721,61 @@ export default function App() {
       );
     }
     if (firebaseUidRef.current) {
-      void pushTaskSnapshotToCloud(activeTask.id);
+      void pushTaskSnapshotToCloud(res?.task?.id || activeTask.id);
     }
+    return res;
+  };
+
+  const handleContinueTask = async (taskId, followUpText = "") => {
+    setWorkspaceError("");
+    const res = await apiFetch(`/api/tasks/${encodeURIComponent(taskId)}/continue`, {
+      method: "POST",
+      body: followUpText ? { instruction: followUpText } : {},
+    });
+    if (res?.task) {
+      setActiveTask(res.task);
+      setSteps([]);
+      setTaskReports([]);
+      connectTaskSocket(res.task.id);
+    }
+    return res;
+  };
+
+  const handleFocusTaskTab = async (taskId) => {
+    setWorkspaceError("");
+    try {
+      const res = await apiFetch(`/api/tasks/${encodeURIComponent(taskId)}/focus-tab`, {
+        method: "POST",
+      });
+      if (res?.assigned_tab) {
+        setActiveTask((prev) =>
+          prev && prev.id === taskId ? { ...prev, assigned_tab: res.assigned_tab } : prev
+        );
+      }
+      if (res?.session_id) {
+        setPreferredSessionId(res.session_id);
+        setActiveView("sessions");
+      }
+    } catch (err) {
+      setWorkspaceError(err?.message || "Task tab is no longer open.");
+    }
+  };
+
+  const handleRunPlaybackCheck = async (taskId) => {
+    setWorkspaceError("");
+    const res = await apiFetch(
+      `/api/tasks/${encodeURIComponent(taskId)}/playback-diagnostics`,
+      { method: "POST", body: { window_ms: 5000 } }
+    );
+    if (res?.task) setActiveTask(res.task);
+    else if (res?.playback_diagnostics) {
+      setActiveTask((prev) =>
+        prev && prev.id === taskId
+          ? { ...prev, playback_diagnostics: res.playback_diagnostics }
+          : prev
+      );
+    }
+    return res;
   };
 
   const handleTaskAction = async (action) => {
@@ -954,6 +1025,9 @@ export default function App() {
                 }
               }}
               onSendAdditionalInstruction={handleSendAdditionalInstruction}
+              onContinueTask={handleContinueTask}
+              onFocusTaskTab={handleFocusTaskTab}
+              onRunPlaybackCheck={handleRunPlaybackCheck}
               accessNotice={accessNotice}
               cloudSyncStatus={cloudSyncStatus}
               onStartGoogleHandoff={async () => {

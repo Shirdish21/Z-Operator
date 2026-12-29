@@ -237,7 +237,7 @@ async function runPlaywrightLifecycleTests(): Promise<void> {
     assert.equal(p1.isClosed(), false, "Open playback tab must remain open after task completion");
     assert.match(p1.url(), /watch\?v=demo123/);
 
-    // Task 2 reuses the exact same session, context, tab, cookie, and localStorage
+    // Task 2 reuses the exact same session & context, gets a NEW tab, and keeps Task 1's tab untouched
     const s2 = await createBrowserSession({
       ownerId,
       taskId: "task-2",
@@ -247,9 +247,14 @@ async function runPlaywrightLifecycleTests(): Promise<void> {
     assert.equal(s2.id, s1.id, "Subsequent task must reuse the same persistent session");
     assert.equal(s2.context, s1.context, "Subsequent task must reuse the same BrowserContext");
     assert.equal(s2.activeTaskId, "task-2");
-    const cookieText = await s2.pages[0].textContent("#cookie-echo");
+    assert.equal(p1.isClosed(), false, "Task 1 tab must remain open");
+    assert.match(p1.url(), /watch\?v=demo123/, "Task 1 tab must remain untouched at its URL");
+    const p2 = s2.pages[s2.activePageIndex];
+    assert.notEqual(p2, p1, "New task must receive a separate dedicated tab");
+    await p2.goto(`${fixture.url}/watch?v=task2`, { waitUntil: "domcontentloaded" });
+    const cookieText = await p2.textContent("#cookie-echo");
     assert.match(String(cookieText || ""), /zop_session=logged_in_user_42/);
-    const token = await s2.pages[0].evaluate(() => localStorage.getItem("zop_demo_token"));
+    const token = await p2.evaluate(`localStorage.getItem("zop_demo_token")`);
     assert.equal(token, "tok_persist_999");
 
     // Concurrent Task 3 while Task 2 holds the lock must fail cleanly with BrowserLockError
@@ -269,7 +274,8 @@ async function runPlaywrightLifecycleTests(): Promise<void> {
     const rel2 = await releaseBrowserSession(s2.id, "task-2");
     assert.equal(rel2.keptOpen, true);
     assert.equal(rel2.status, "idle");
-    assert.equal(s2.pages[0].isClosed(), false);
+    assert.equal(p1.isClosed(), false);
+    assert.equal(p2.isClosed(), false);
 
     // Explicit Close Browser closes context cleanly
     const explicitClose = await closeBrowserSession(s2.id, "closed");

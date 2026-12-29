@@ -19,6 +19,9 @@ import {
   Cloud,
   CloudOff,
   RefreshCw,
+  Layers,
+  PlayCircle,
+  CornerDownRight,
 } from "lucide-react";
 import { apiFetch } from "../api.js";
 import TaskInput from "../components/TaskInput.jsx";
@@ -67,6 +70,9 @@ export default function WorkspaceView({
   onOpenSessions,
   onReportsGenerated,
   onSendAdditionalInstruction,
+  onContinueTask,
+  onFocusTaskTab,
+  onRunPlaybackCheck,
   accessNotice = null,
   cloudSyncStatus = "local_only",
   onStartGoogleHandoff,
@@ -100,6 +106,8 @@ export default function WorkspaceView({
   const [shotSyncMessage, setShotSyncMessage] = useState("");
   const [shotSyncError, setShotSyncError] = useState("");
   const [interventionNote, setInterventionNote] = useState("");
+  const [continueBusy, setContinueBusy] = useState(false);
+  const [playbackBusy, setPlaybackBusy] = useState(false);
 
   useEffect(() => {
     setInterventionNote("");
@@ -149,15 +157,73 @@ export default function WorkspaceView({
     setExtraError("");
     setExtraFeedback("");
     try {
-      await onSendAdditionalInstruction(cleaned);
+      const res = await onSendAdditionalInstruction(cleaned);
       setExtraInstruction("");
-      setExtraFeedback("Sent to the active agent.");
-      setTimeout(() => setExtraFeedback(""), 2500);
+      if (res?.continued) {
+        setExtraFeedback(
+          `Created continuation attempt #${res.task?.attempt_number || 2} preserving previous task history.`
+        );
+      } else if (res?.blocked_by_security) {
+        setExtraError(
+          `Instruction saved, but auto-resume stayed blocked: ${res.reason || "Complete required security/human check first."}`
+        );
+      } else if (res?.auto_resumed) {
+        setExtraFeedback("Instruction received → Agent resuming automatically.");
+      } else if (res?.reconnection_required) {
+        setExtraFeedback("Instruction saved. Task session is inactive — use Continue Task or Rerun to run it.");
+      } else {
+        setExtraFeedback("Instruction received and queued for the active agent.");
+      }
+      setTimeout(() => setExtraFeedback(""), 4500);
     } catch (err) {
       setExtraError(err?.message || "Failed to send additional instruction.");
     } finally {
       setExtraSending(false);
     }
+  };
+
+  const handleContinueClick = async () => {
+    if (!task?.id || !onContinueTask || continueBusy) return;
+    setContinueBusy(true);
+    setExtraError("");
+    try {
+      await onContinueTask(task.id);
+    } catch (err) {
+      setExtraError(err?.message || "Failed to continue task.");
+    } finally {
+      setContinueBusy(false);
+    }
+  };
+
+  const handleVerifyPlaybackClick = async () => {
+    if (!task?.id || !onRunPlaybackCheck || playbackBusy) return;
+    setPlaybackBusy(true);
+    setExtraError("");
+    try {
+      await onRunPlaybackCheck(task.id);
+    } catch (err) {
+      setExtraError(err?.message || "Playback verification failed.");
+    } finally {
+      setPlaybackBusy(false);
+    }
+  };
+
+  const canAcceptAdditional = Boolean(
+    task &&
+      (isInFlight || task.status === "completed" || task.status === "partial")
+  );
+  const showsPlaybackButton = Boolean(
+    task &&
+      (task.playback_diagnostics ||
+        /youtube\.com|youtu\.be|vimeo\.com|dailymotion\.com/i.test(task.current_url || task.target_url || ""))
+  );
+  const INSTRUCTION_STATUS_META = {
+    received: { label: "Received", cls: "border-[#525252]/70 bg-[#171717] text-[#D4D4D4]" },
+    resuming: { label: "Resuming", cls: "border-blue-500/50 bg-blue-500/15 text-blue-200" },
+    processing: { label: "Processing", cls: "border-sky-500/50 bg-sky-500/15 text-sky-200" },
+    executing: { label: "Executing", cls: "border-amber-500/50 bg-amber-500/15 text-amber-200" },
+    applied: { label: "Applied", cls: "border-emerald-500/40 bg-emerald-500/15 text-emerald-200" },
+    blocked: { label: "Blocked", cls: "border-rose-500/50 bg-rose-500/15 text-rose-200" },
   };
 
   useEffect(() => {
@@ -392,6 +458,30 @@ export default function WorkspaceView({
                   Cancel
                 </button>
               )}
+              {(task.status === "completed" || task.status === "partial" || task.status === "needs_user_action") &&
+                onContinueTask && (
+                  <button
+                    type="button"
+                    disabled={continueBusy}
+                    onClick={handleContinueClick}
+                    className="btn-primary px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap disabled:opacity-50"
+                  >
+                    <CornerDownRight className="h-3.5 w-3.5" />
+                    {continueBusy ? "Continuing..." : "Continue Task"}
+                  </button>
+                )}
+              {task.assigned_tab && onFocusTaskTab && (
+                <button
+                  type="button"
+                  onClick={() => onFocusTaskTab(task.id)}
+                  className="btn-secondary px-3 py-1.5 text-xs font-semibold whitespace-nowrap"
+                  title={`Assigned page ${task.assigned_tab.page_id || ""}`}
+                >
+                  <Layers className="h-3.5 w-3.5 text-[#93C5FD]" />
+                  Tab #{(task.assigned_tab.tab_index ?? 0) + 1}
+                  {task.assigned_tab.recovered_from_closed_tab ? " (Recovered)" : ""}
+                </button>
+              )}
               {!isRunning && !isWaitingApproval && !isAwaitingDecision && !isNeedsUserAction && (
                 <button
                   type="button"
@@ -404,6 +494,19 @@ export default function WorkspaceView({
               )}
             </div>
           </div>
+
+          {task.attempt_number > 1 && (
+            <div className="mt-2.5 flex flex-wrap items-center gap-2 text-[11px] text-[#A3A3A3]">
+              <span className="rounded-md border border-blue-500/40 bg-blue-500/10 px-2 py-0.5 font-mono text-blue-200">
+                Attempt #{task.attempt_number}
+              </span>
+              {task.parent_task_id && (
+                <span className="font-mono">
+                  Linked from task {task.parent_task_id.slice(0, 8)} (prior attempt preserved)
+                </span>
+              )}
+            </div>
+          )}
 
           {task.error_message && (
             <div className="mt-3 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-200">
@@ -845,33 +948,115 @@ export default function WorkspaceView({
         </GlowCard>
       )}
 
+      {task && showsPlaybackButton && (
+        <GlowCard className="p-4 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-white">
+              <PlayCircle className="h-4 w-4 text-[#3B82F6]" />
+              Video Playback Verification
+            </h3>
+            {onRunPlaybackCheck && (
+              <button
+                type="button"
+                disabled={playbackBusy}
+                onClick={handleVerifyPlaybackClick}
+                className="btn-secondary !px-3 !py-1 text-xs disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3 w-3 ${playbackBusy ? "animate-spin" : ""}`} />
+                {playbackBusy ? "Verifying..." : "Verify Playback"}
+              </button>
+            )}
+          </div>
+          {task.playback_diagnostics ? (
+            <div className="space-y-2 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  className={`rounded-md border px-2 py-0.5 font-mono text-[10px] uppercase ${
+                    task.playback_diagnostics.verified
+                      ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
+                      : task.playback_diagnostics.status === "buffering"
+                        ? "border-amber-500/40 bg-amber-500/15 text-amber-200"
+                        : "border-rose-500/40 bg-rose-500/15 text-rose-200"
+                  }`}
+                >
+                  {task.playback_diagnostics.status}
+                </span>
+                <span className="font-mono text-[11px] text-[#A3A3A3]">
+                  Advanced {Number(task.playback_diagnostics.advance_seconds || 0).toFixed(2)}s ·
+                  Recoveries: {task.playback_diagnostics.recovery_attempts || 0}
+                  {task.playback_diagnostics.gpu_renderer
+                    ? ` · GPU: ${String(task.playback_diagnostics.gpu_renderer).slice(0, 42)}`
+                    : ""}
+                </span>
+              </div>
+              <p className="text-white">{task.playback_diagnostics.summary}</p>
+              {Array.isArray(task.playback_diagnostics.failed_requests) &&
+                task.playback_diagnostics.failed_requests.length > 0 && (
+                  <p className="font-mono text-[10px] text-rose-300">
+                    Failed media/API requests: {task.playback_diagnostics.failed_requests.length} (e.g.{" "}
+                    {task.playback_diagnostics.failed_requests[0].origin_path} —{" "}
+                    {task.playback_diagnostics.failed_requests[0].error})
+                  </p>
+                )}
+              {Array.isArray(task.playback_diagnostics.console_errors) &&
+                task.playback_diagnostics.console_errors.length > 0 && (
+                  <p className="font-mono text-[10px] text-amber-300 truncate">
+                    Console error: {task.playback_diagnostics.console_errors[0]}
+                  </p>
+                )}
+            </div>
+          ) : (
+            <p className="text-[11px] text-[#A3A3A3]">
+              No playback verification recorded yet. Click Verify Playback while this tab is open to measure real currentTime advancement and capture media diagnostics.
+            </p>
+          )}
+        </GlowCard>
+      )}
+
       {task &&
         Array.isArray(task.additional_instructions) &&
         task.additional_instructions.length > 0 && (
           <GlowCard className="p-4">
             <p className="mb-2.5 flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-[#93C5FD]">
               <MessageSquarePlus className="h-3.5 w-3.5" />
-              Additional Instructions History ({task.additional_instructions.length})
+              Additional Instructions Queue ({task.additional_instructions.length})
             </p>
             <div className="space-y-2">
-              {task.additional_instructions.map((item, idx) => (
-                <div
-                  key={item.id || idx}
-                  className="flex flex-wrap items-start justify-between gap-2 rounded-xl border border-[#525252]/40 bg-[#000000]/50 px-3.5 py-2 text-xs"
-                >
-                  <p className="min-w-0 flex-1 whitespace-pre-wrap break-words text-white">
-                    {item.text}
-                  </p>
-                  <span className="shrink-0 font-mono text-[10px] text-[#A3A3A3]">
-                    {item.created_at ? new Date(item.created_at).toLocaleString() : ""}
-                  </span>
-                </div>
-              ))}
+              {task.additional_instructions.map((item, idx) => {
+                const stMeta =
+                  INSTRUCTION_STATUS_META[item.status || "applied"] ||
+                  INSTRUCTION_STATUS_META.received;
+                return (
+                  <div
+                    key={item.id || idx}
+                    className="space-y-1 rounded-xl border border-[#525252]/40 bg-[#000000]/50 px-3.5 py-2 text-xs"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <p className="min-w-0 flex-1 whitespace-pre-wrap break-words text-white">
+                        {item.text}
+                      </p>
+                      <div className="flex shrink-0 items-center gap-2">
+                        <span
+                          className={`rounded-md border px-1.5 py-0.5 font-mono text-[10px] uppercase ${stMeta.cls}`}
+                        >
+                          {stMeta.label}
+                        </span>
+                        <span className="font-mono text-[10px] text-[#A3A3A3]">
+                          {item.created_at ? new Date(item.created_at).toLocaleTimeString() : ""}
+                        </span>
+                      </div>
+                    </div>
+                    {item.status_note && (
+                      <p className="text-[11px] text-[#A3A3A3]">{item.status_note}</p>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           </GlowCard>
         )}
 
-      {task && isInFlight && !isTerminal && (
+      {canAcceptAdditional && (
         <GlowCard className="p-4" glow glowColor="rgba(59, 130, 246, 0.22)">
           <form onSubmit={handleSubmitExtraInstruction} className="space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -883,7 +1068,11 @@ export default function WorkspaceView({
                 Additional Instructions
               </label>
               <span className="text-[11px] text-[#A3A3A3]">
-                Guides the running agent without replacing your original task
+                {task.status === "paused"
+                  ? "Automatically resumes paused task (unless blocked by CAPTCHA/login/approval)"
+                  : task.status === "completed" || task.status === "partial"
+                    ? "Starts a linked continuation attempt while preserving this completed result"
+                    : "Guides the running agent without replacing your original task"}
               </span>
             </div>
             <div className="flex items-center gap-2">
@@ -894,7 +1083,13 @@ export default function WorkspaceView({
                 onChange={(e) => setExtraInstruction(e.target.value)}
                 disabled={extraSending}
                 maxLength={2000}
-                placeholder="Type or speak extra guidance while the task is running (Tamil / English / Tanglish)..."
+                placeholder={
+                  task.status === "completed" || task.status === "partial"
+                    ? "Send a follow-up instruction to continue this task..."
+                    : task.status === "paused"
+                      ? "Type or speak an instruction to auto-resume the paused agent..."
+                      : "Type or speak extra guidance while the task is running (Tamil / English / Tanglish)..."
+                }
                 className="min-w-0 flex-1 rounded-xl border border-[#525252]/60 bg-[#000000]/70 px-3.5 py-2 text-xs text-white placeholder-[#A3A3A3]/60 outline-none transition focus:border-[#3B82F6]"
               />
               <VoiceMicButton
@@ -921,7 +1116,13 @@ export default function WorkspaceView({
                 className="btn-primary px-4 py-2 text-xs font-semibold whitespace-nowrap disabled:opacity-50"
               >
                 <Send className="h-3.5 w-3.5" />
-                {extraSending ? "Sending..." : "Send"}
+                {extraSending
+                  ? "Sending..."
+                  : task.status === "completed" || task.status === "partial"
+                    ? "Continue"
+                    : task.status === "paused"
+                      ? "Send & Resume"
+                      : "Send"}
               </button>
             </div>
             {extraError && (

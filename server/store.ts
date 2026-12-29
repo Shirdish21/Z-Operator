@@ -14,6 +14,7 @@ import {
   TERMINAL_TASK_STATUSES,
   type ActionType,
   type AdditionalInstructionItem,
+  type AdditionalInstructionStatus,
   type ApprovalRecord,
   type CrmRecord,
   type DownloadRecord,
@@ -26,6 +27,7 @@ import {
   type PasswordResetRecord,
   type PendingIntervention,
   type PlanItem,
+  type PlaybackDiagnosticsRecord,
   type ReportFileRecord,
   type ResearchCandidate,
   type ResearchMode,
@@ -34,9 +36,11 @@ import {
   type SessionTokenRecord,
   type StepRecord,
   type StepStatus,
+  type TaskAttemptRecord,
   type TaskRecord,
   type TaskScreenshotMeta,
   type TaskStatus,
+  type TaskTabBinding,
   type UserRecord,
   type UserSettings,
   type VerificationRecord,
@@ -338,6 +342,21 @@ if (!existingTaskCols.includes("pending_intervention_json")) {
 if (!existingTaskCols.includes("intervention_history_json")) {
   db.exec("ALTER TABLE tasks ADD COLUMN intervention_history_json TEXT");
 }
+if (!existingTaskCols.includes("parent_task_id")) {
+  db.exec("ALTER TABLE tasks ADD COLUMN parent_task_id TEXT");
+}
+if (!existingTaskCols.includes("attempt_number")) {
+  db.exec("ALTER TABLE tasks ADD COLUMN attempt_number INTEGER NOT NULL DEFAULT 1");
+}
+if (!existingTaskCols.includes("attempt_history_json")) {
+  db.exec("ALTER TABLE tasks ADD COLUMN attempt_history_json TEXT");
+}
+if (!existingTaskCols.includes("assigned_tab_json")) {
+  db.exec("ALTER TABLE tasks ADD COLUMN assigned_tab_json TEXT");
+}
+if (!existingTaskCols.includes("playback_diagnostics_json")) {
+  db.exec("ALTER TABLE tasks ADD COLUMN playback_diagnostics_json TEXT");
+}
 
 const existingUserCols = (
   db.prepare("PRAGMA table_info(users)").all() as Array<{ name: string }>
@@ -402,16 +421,39 @@ function parseAdditionalInstructions(raw: unknown): AdditionalInstructionItem[] 
   try {
     const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
     if (!Array.isArray(parsed)) return [];
+    const validStatuses = new Set<string>([
+      "received",
+      "resuming",
+      "processing",
+      "executing",
+      "applied",
+      "blocked",
+    ]);
     return parsed
       .filter((item) => item && typeof item === "object" && typeof item.text === "string" && item.text.trim())
-      .map((item) => ({
-        id: typeof item.id === "string" && item.id.trim() ? item.id.trim() : crypto.randomUUID(),
-        text: String(item.text).trim().slice(0, 2000),
-        created_at:
-          typeof item.created_at === "string" && item.created_at.trim()
-            ? item.created_at.trim()
-            : utcNowIso(),
-      }))
+      .map((item) => {
+        const entry: AdditionalInstructionItem = {
+          id: typeof item.id === "string" && item.id.trim() ? item.id.trim() : crypto.randomUUID(),
+          text: String(item.text).trim().slice(0, 2000),
+          created_at:
+            typeof item.created_at === "string" && item.created_at.trim()
+              ? item.created_at.trim()
+              : utcNowIso(),
+        };
+        if (typeof item.status === "string" && validStatuses.has(item.status)) {
+          entry.status = item.status as AdditionalInstructionStatus;
+        }
+        if (typeof item.status_note === "string" && item.status_note.trim()) {
+          entry.status_note = item.status_note.trim().slice(0, 400);
+        }
+        if (typeof item.processed_at === "string" && item.processed_at.trim()) {
+          entry.processed_at = item.processed_at.trim();
+        }
+        if (typeof item.attempt_number === "number" && Number.isFinite(item.attempt_number)) {
+          entry.attempt_number = Math.max(1, Math.floor(item.attempt_number));
+        }
+        return entry;
+      })
       .slice(-100);
   } catch {
     return [];
@@ -1099,6 +1141,17 @@ function deserializeTask(row: Record<string, unknown>): TaskRecord {
     short_title: rawShortTitle || deriveShortTaskTitle(instruction),
     instruction,
     additional_instructions: parseAdditionalInstructions(row.additional_instructions_json),
+    parent_task_id: row.parent_task_id ? String(row.parent_task_id) : null,
+    attempt_number: row.attempt_number ? Number(row.attempt_number) : 1,
+    attempt_history: row.attempt_history_json
+      ? (JSON.parse(String(row.attempt_history_json)) as TaskAttemptRecord[])
+      : [],
+    assigned_tab: row.assigned_tab_json
+      ? (JSON.parse(String(row.assigned_tab_json)) as TaskTabBinding)
+      : null,
+    playback_diagnostics: row.playback_diagnostics_json
+      ? (JSON.parse(String(row.playback_diagnostics_json)) as PlaybackDiagnosticsRecord)
+      : null,
     target_url: row.target_url ? String(row.target_url) : null,
     objective: row.objective ? String(row.objective) : null,
     status: row.status as TaskStatus,
@@ -1155,6 +1208,11 @@ export function createTask(params: {
   maxSteps?: number;
   taskTimeoutMs?: number;
   modelName?: string | null;
+  parentTaskId?: string | null;
+  attemptNumber?: number;
+  attemptHistory?: TaskRecord["attempt_history"];
+  additionalInstructions?: AdditionalInstructionItem[];
+  assignedTab?: TaskRecord["assigned_tab"];
 }): TaskRecord {
   const now = utcNowIso();
   const task: TaskRecord = {
@@ -1165,7 +1223,9 @@ export function createTask(params: {
         ? params.shortTitle.trim().slice(0, 120)
         : deriveShortTaskTitle(params.instruction),
     instruction: params.instruction,
-    additional_instructions: [],
+    additional_instructions: Array.isArray(params.additionalInstructions)
+      ? params.additionalInstructions
+      : [],
     target_url: params.targetUrl ?? null,
     objective: null,
     status: "planning",
@@ -1192,9 +1252,31 @@ export function createTask(params: {
     pending_intervention: null,
     intervention_history: [],
     verification: null,
+    parent_task_id: params.parentTaskId ?? null,
+    attempt_number: params.attemptNumber ?? 1,
+    attempt_history: params.attemptHistory ?? [],
+    assigned_tab: params.assignedTab ?? null,
+    playback_diagnostics: null,
   };
 
   createOrMigrateTask(task);
+  if (
+    params.parentTaskId ||
+    (params.attemptNumber && params.attemptNumber > 1) ||
+    (params.attemptHistory && params.attemptHistory.length > 0) ||
+    params.assignedTab
+  ) {
+    return updateTask(
+      task.id,
+      {
+        parent_task_id: params.parentTaskId ?? null,
+        attempt_number: params.attemptNumber ?? 1,
+        attempt_history: params.attemptHistory ?? [],
+        assigned_tab: params.assignedTab ?? null,
+      },
+      true
+    );
+  }
   return task;
 }
 
@@ -1272,7 +1354,12 @@ export function updateTask(
       pending_decision_json = ?,
       pending_intervention_json = ?,
       intervention_history_json = ?,
-      verification_json = ?
+      verification_json = ?,
+      parent_task_id = ?,
+      attempt_number = ?,
+      attempt_history_json = ?,
+      assigned_tab_json = ?,
+      playback_diagnostics_json = ?
     WHERE id = ?
   `);
 
@@ -1309,6 +1396,11 @@ export function updateTask(
     updated.pending_intervention ? JSON.stringify(updated.pending_intervention) : null,
     updated.intervention_history ? JSON.stringify(updated.intervention_history) : null,
     updated.verification ? JSON.stringify(updated.verification) : null,
+    updated.parent_task_id ?? null,
+    updated.attempt_number ?? 1,
+    updated.attempt_history ? JSON.stringify(updated.attempt_history) : null,
+    updated.assigned_tab ? JSON.stringify(updated.assigned_tab) : null,
+    updated.playback_diagnostics ? JSON.stringify(updated.playback_diagnostics) : null,
     taskId
   );
 
@@ -1318,7 +1410,8 @@ export function updateTask(
 export function appendAdditionalInstruction(
   taskId: string,
   ownerId: string,
-  text: string
+  text: string,
+  options?: { status?: AdditionalInstructionStatus; statusNote?: string | null }
 ): { item: AdditionalInstructionItem; task: TaskRecord } | null {
   const existing = getTask(taskId);
   if (!existing || existing.owner_id !== ownerId) return null;
@@ -1328,6 +1421,9 @@ export function appendAdditionalInstruction(
     id: crypto.randomUUID(),
     text: cleaned,
     created_at: utcNowIso(),
+    status: options?.status ?? "received",
+    status_note: options?.statusNote ?? null,
+    attempt_number: existing.attempt_number ?? 1,
   };
   const nextList = [...(existing.additional_instructions || []), item].slice(-100);
   const nextLogs = [...(existing.logs || []), `[${item.created_at}] Additional user instruction: ${cleaned}`];
@@ -1339,6 +1435,32 @@ export function appendAdditionalInstruction(
   ).run(JSON.stringify(nextList), JSON.stringify(nextLogs), taskId, ownerId);
   const updated = getTask(taskId)!;
   return { item, task: updated };
+}
+
+export function updateAdditionalInstructionStatus(
+  taskId: string,
+  ownerId: string,
+  itemId: string,
+  status: AdditionalInstructionStatus,
+  statusNote?: string | null
+): TaskRecord | null {
+  const existing = getTask(taskId);
+  if (!existing || existing.owner_id !== ownerId) return null;
+  const now = utcNowIso();
+  const nextList = (existing.additional_instructions || []).map((entry) =>
+    entry.id === itemId
+      ? {
+          ...entry,
+          status,
+          status_note: statusNote !== undefined ? statusNote : entry.status_note ?? null,
+          processed_at: status === "applied" || status === "blocked" ? now : entry.processed_at ?? null,
+        }
+      : entry
+  );
+  db.prepare(
+    "UPDATE tasks SET additional_instructions_json = ? WHERE id = ? AND owner_id = ?"
+  ).run(JSON.stringify(nextList), taskId, ownerId);
+  return getTask(taskId);
 }
 
 export function appendTaskLog(taskId: string, line: string): void {

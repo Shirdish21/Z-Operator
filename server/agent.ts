@@ -40,6 +40,11 @@ import { validateNavigationUrl } from "./urlSafety.ts";
 import { getValidUserFirebaseToken } from "./firebaseContext.ts";
 import { uploadScreenshotToFirestore } from "./firestoreScreenshots.ts";
 import {
+  isMediaPlaybackRequest,
+  isVideoPlaybackUrl,
+  verifyVideoPlayback,
+} from "./playbackDiagnostics.ts";
+import {
   buildInterventionPrompt,
   detectRuntimeObstacle,
   evaluateGoalCompletion,
@@ -49,6 +54,7 @@ import {
   TERMINAL_TASK_STATUSES,
   type ActionType,
   type AdditionalInstructionItem,
+  type AdditionalInstructionStatus,
   type ApprovalDecisionPayload,
   type ApprovalRecord,
   type DiscoveryDecisionAction,
@@ -57,6 +63,7 @@ import {
   type PendingIntervention,
   type PendingUserDecision,
   type PlanItem,
+  type PlaybackDiagnosticsRecord,
   type ReportFileRecord,
   type ResearchCandidate,
   type ResearchCandidateStatus,
@@ -93,12 +100,18 @@ export interface AgentControlSignal {
   paused: boolean;
   manualTakeover: boolean;
   awaitingDecision: boolean;
+  instructionWakePending?: boolean;
   resumeWaiters: Array<() => void>;
   pendingDecisionResolver?: ((action: DiscoveryDecisionAction) => void) | null;
   pendingInterventionResolver?:
     | ((choice: { action: InterventionAction; note?: string }) => void)
     | null;
   additionalInstructions?: AdditionalInstructionItem[];
+  onInstructionStatusChange?: (
+    itemId: string,
+    status: AdditionalInstructionStatus,
+    note?: string | null
+  ) => void;
 }
 
 export interface AgentToolDecision {
@@ -482,8 +495,8 @@ function formatObservationForPrompt(obs: browserCtrl.PageObservation | null): st
     .join("\n");
 }
 
-async function waitWhilePaused(control: AgentControlSignal): Promise<void> {
-  while ((control.paused || control.manualTakeover) && !control.cancelled) {
+export async function waitWhilePaused(control: AgentControlSignal): Promise<void> {
+  while ((control.paused || control.manualTakeover) && !control.cancelled && !control.instructionWakePending) {
     await new Promise<void>((resolve) => {
       control.resumeWaiters.push(resolve);
       setTimeout(resolve, 400);
@@ -501,6 +514,12 @@ export async function runAutonomousAgentTask(params: {
   control: AgentControlSignal;
   waitForApproval: ApprovalWaiter;
   emit: EmitEvent;
+  reuseTaskTab?: boolean;
+  preferredPageId?: string | null;
+  allowConcurrentTabs?: boolean;
+  attemptNumber?: number;
+  initialRecords?: Array<Record<string, unknown>>;
+  priorContextNote?: string | null;
 }): Promise<void> {
   const {
     taskId,
@@ -512,6 +531,12 @@ export async function runAutonomousAgentTask(params: {
     control,
     waitForApproval,
     emit,
+    reuseTaskTab = false,
+    preferredPageId = null,
+    allowConcurrentTabs = true,
+    attemptNumber = 1,
+    initialRecords = [],
+    priorContextNote = null,
   } = params;
 
   const taskStart = Date.now();
@@ -528,7 +553,12 @@ export async function runAutonomousAgentTask(params: {
   const errors: string[] = [];
   const limitations: string[] = [];
   const historyForModel: string[] = [];
-  let accumulatedRecords: Array<Record<string, unknown>> = [];
+  if (priorContextNote && priorContextNote.trim()) {
+    historyForModel.push(priorContextNote.trim());
+  }
+  let accumulatedRecords: Array<Record<string, unknown>> = Array.isArray(initialRecords)
+    ? [...initialRecords]
+    : [];
   let researchCandidates: ResearchCandidate[] = [];
   let researchMode: ResearchMode = "general";
   let requestedFields: string[] = [];
@@ -541,6 +571,7 @@ export async function runAutonomousAgentTask(params: {
   let session: browserCtrl.ManagedBrowserSession | null = null;
   let currentObservation: browserCtrl.PageObservation | null = null;
   let pendingDecision: PendingUserDecision | null = null;
+  let latestPlaybackDiagnostics: PlaybackDiagnosticsRecord | null = null;
   type DecisionPolicy = "ask_on_multi" | "continue_searching" | "process_all";
   let decisionPolicy = "ask_on_multi" as DecisionPolicy;
   let isFinalized = false;
@@ -1288,6 +1319,9 @@ export async function runAutonomousAgentTask(params: {
         maxConcurrentSessions: settings.max_concurrent_sessions,
         launchTimeoutMs: 30_000,
         sessionTtlMs: effectiveTaskTimeoutMs,
+        reuseTaskTab,
+        preferredPageId,
+        allowConcurrentTabs,
       })
       .then((sess) => {
         session = sess;
@@ -1425,14 +1459,33 @@ export async function runAutonomousAgentTask(params: {
       return;
     }
 
-    store.updateTask(taskId, { session_id: session.id });
-    emitTaskUpdate("running", { session_id: session.id });
-    log(`Launched real Chromium ${session.browserVersion} (session=${session.id})`);
+    const assignedTab = browserCtrl.getTaskTabBinding(session.id, taskId);
+    store.updateTask(taskId, {
+      session_id: session.id,
+      assigned_tab: assignedTab ?? undefined,
+    });
+    emitTaskUpdate("running", {
+      session_id: session.id,
+      assigned_tab: assignedTab ?? null,
+    });
+    if (assignedTab) {
+      emit({
+        type: "task_tab_updated",
+        task_id: taskId,
+        session_id: session.id,
+        assigned_tab: assignedTab,
+      });
+    }
+    log(
+      `Launched real Chromium ${session.browserVersion} (session=${session.id}${assignedTab ? `, tab=#${assignedTab.tab_index} page=${assignedTab.page_id.slice(0, 8)}${assignedTab.recovered_from_closed_tab ? " recovered" : ""}` : ""})`
+    );
 
     await emitStep({
       action_type: "readonly",
       tool_name: "launch_browser",
-      description: `Launched real Chromium ${session.browserVersion}`,
+      description: assignedTab
+        ? `Ready on tab #${assignedTab.tab_index + 1} (${assignedTab.recovered_from_closed_tab ? "recovered after prior tab closed" : reuseTaskTab ? "reused task tab" : "dedicated new tab"}) in ${session.browserVersion}`
+        : `Launched real Chromium ${session.browserVersion}`,
       status: "done",
       duration_ms: timings.browser_start_ms,
       observation_summary: `Session ${session.id.slice(0, 8)} active`,
@@ -1683,13 +1736,45 @@ export async function runAutonomousAgentTask(params: {
         control.additionalInstructions.push(item);
       }
     }
-    let lastSeenAdditionalCount = 0;
+    const processedInstructionIds = new Set<string>();
+    const markInstructionStatus = (
+      itemId: string,
+      status: AdditionalInstructionStatus,
+      note?: string | null
+    ) => {
+      if (Array.isArray(control.additionalInstructions)) {
+        const target = control.additionalInstructions.find((a) => a.id === itemId);
+        if (target) {
+          target.status = status;
+          if (note !== undefined) target.status_note = note;
+          if (status === "applied" || status === "blocked") {
+            target.processed_at = store.utcNowIso();
+          }
+        }
+      }
+      store.updateAdditionalInstructionStatus(taskId, ownerId, itemId, status, note);
+      if (control.onInstructionStatusChange) {
+        control.onInstructionStatusChange(itemId, status, note);
+      } else {
+        const updatedTask = store.getTask(taskId);
+        const item = (updatedTask?.additional_instructions || []).find((a) => a.id === itemId);
+        if (item) {
+          emit({ type: "additional_instruction", item, task: updatedTask });
+        }
+      }
+    };
 
     const getLatestAdditionalInstructions = (): AdditionalInstructionItem[] => {
-      if (Array.isArray(control.additionalInstructions) && control.additionalInstructions.length > 0) {
-        return control.additionalInstructions;
+      const fromStore = store.getTask(taskId)?.additional_instructions || [];
+      if (!Array.isArray(control.additionalInstructions)) {
+        control.additionalInstructions = [];
       }
-      return store.getTask(taskId)?.additional_instructions || [];
+      for (const item of fromStore) {
+        if (!control.additionalInstructions.some((a) => a.id === item.id)) {
+          control.additionalInstructions.push(item);
+        }
+      }
+      return control.additionalInstructions;
     };
 
     const settleAndReobserve = async (): Promise<browserCtrl.PageObservation> => {
@@ -1788,6 +1873,11 @@ export async function runAutonomousAgentTask(params: {
           return false;
         }
 
+        const wokenByInstruction = Boolean(control.instructionWakePending);
+        if (wokenByInstruction) {
+          control.instructionWakePending = false;
+        }
+
         // Wait for any pending navigation/redirect and capture fresh live URL + DOM
         emitTaskUpdate("resuming", { manual_takeover: false });
         const fresh = await settleAndReobserve();
@@ -1816,6 +1906,18 @@ export async function runAutonomousAgentTask(params: {
             fresh.authChallengeDetected ||
             blockingObstacleAfterTakeover.explanation ||
             "Verification or obstacle is still active on this page.";
+          if (wokenByInstruction) {
+            const queued = getLatestAdditionalInstructions().filter(
+              (a) => !processedInstructionIds.has(a.id) && a.status !== "applied"
+            );
+            for (const q of queued) {
+              markInstructionStatus(
+                q.id,
+                "blocked",
+                `Cannot auto-resume while security/human check is active: ${remainingChallenge}`
+              );
+            }
+          }
           log(`Obstacle still active after Return Control on ${fresh.url}: ${remainingChallenge}`);
           control.manualTakeover = true;
           control.paused = true;
@@ -1856,6 +1958,12 @@ export async function runAutonomousAgentTask(params: {
             emit({ type: "approval_logged", approval: authApprovalRec });
           }
           continue;
+        }
+
+        if (wokenByInstruction) {
+          control.paused = false;
+          control.manualTakeover = false;
+          log(`Auto-resumed from pause on live page ${fresh.url} after receiving additional instruction.`);
         }
 
         // Genuine verification cleared (or normal manual pause ended on an accessible page)
@@ -2579,24 +2687,29 @@ export async function runAutonomousAgentTask(params: {
         }
       }
 
-      // Emit timeline records for any newly arrived additional user instructions (without interrupting)
+      // Consume all newly arrived additional user instructions in FIFO submission order
       const latestAdditional = getLatestAdditionalInstructions();
-      if (latestAdditional.length > lastSeenAdditionalCount) {
-        const newlyAdded = latestAdditional.slice(lastSeenAdditionalCount);
-        for (const extra of newlyAdded) {
+      const pendingExtras = latestAdditional.filter(
+        (item) => !processedInstructionIds.has(item.id) && item.status !== "applied" && item.status !== "blocked"
+      );
+      if (pendingExtras.length > 0) {
+        for (const extra of pendingExtras) {
+          processedInstructionIds.add(extra.id);
+          markInstructionStatus(extra.id, "processing", "Incorporating into active task plan.");
           historyForModel.push(
-            `ADDITIONAL USER INSTRUCTION RECEIVED (${extra.created_at}): "${extra.text}". Incorporate this guidance into subsequent actions WITHOUT replacing or changing the original task's main objective.`
+            `ADDITIONAL USER INSTRUCTION RECEIVED (${extra.created_at}): "${extra.text}". Re-plan your remaining steps to incorporate this guidance alongside ALL unfinished objectives from the original task.`
           );
-          log(`Applied additional user instruction: ${extra.text}`);
+          log(`Processing additional user instruction: ${extra.text}`);
+          markInstructionStatus(extra.id, "executing", "Applying instruction to remaining browser steps.");
           await emitStep({
             action_type: "readonly",
             tool_name: "additional_instruction",
             description: `Additional instruction: ${extra.text}`,
-            reason: "Incorporated alongside the original task objective without interrupting execution.",
+            reason: "Auto-queued in FIFO order and incorporated into the active objective.",
             status: "done",
           });
+          markInstructionStatus(extra.id, "applied", "Incorporated into execution plan.");
         }
-        lastSeenAdditionalCount = latestAdditional.length;
       }
 
       const systemInstruction = [
@@ -2877,6 +2990,38 @@ export async function runAutonomousAgentTask(params: {
       lastAttemptedAction = decision.thought_summary || `${decision.tool}(${JSON.stringify(args).slice(0, 120)})`;
 
       if (decision.tool === "finish") {
+        // If this is a media/video playback task, verify real currentTime advancement before finishing
+        if (session && (isMediaPlaybackRequest(instruction, currentUrl) || isVideoPlaybackUrl(currentUrl || ""))) {
+          try {
+            const activePage = browserCtrl.getActivePageForSession(session);
+            if (activePage) {
+              latestPlaybackDiagnostics = await verifyVideoPlayback(activePage, {
+                taskId,
+                attemptNumber,
+                browserVersion: session.browserVersion,
+                observationWindowMs: 5_000,
+                pollIntervalMs: 1_000,
+                maxRecoveryAttempts: 2,
+              });
+              store.updateTask(taskId, { playback_diagnostics: latestPlaybackDiagnostics });
+              emit({
+                type: "playback_diagnostics",
+                task_id: taskId,
+                diagnostics: latestPlaybackDiagnostics,
+              });
+              await emitStep({
+                action_type: "readonly",
+                tool_name: "verify_playback",
+                description: latestPlaybackDiagnostics.summary,
+                status: latestPlaybackDiagnostics.verified ? "done" : "error",
+                error: latestPlaybackDiagnostics.verified ? null : latestPlaybackDiagnostics.summary,
+              });
+            }
+          } catch (pdErr) {
+            log(`Playback verification error: ${pdErr instanceof Error ? pdErr.message : pdErr}`);
+          }
+        }
+
         // Gate pre-check BEFORE accepting finish: verify actual goal outcomes against concrete evidence
         const preCheck = evaluateGoalCompletion({
           taskId,
@@ -2904,6 +3049,7 @@ export async function runAutonomousAgentTask(params: {
           accessMethod: activeAccessMethod,
           accessAttemptsCount: accessAttempts.length,
           unsupportedSites,
+          playbackDiagnostics: latestPlaybackDiagnostics,
         });
 
         if (
@@ -4101,6 +4247,35 @@ export async function runAutonomousAgentTask(params: {
       const finalDownloads = store.listDownloadsForOwner(ownerId, { taskId });
       const finalBrowserDownloads = session?.trackedDownloads || [];
 
+      if (
+        session &&
+        !latestPlaybackDiagnostics &&
+        (isMediaPlaybackRequest(instruction, finalObs?.url || currentUrl) ||
+          isVideoPlaybackUrl(finalObs?.url || currentUrl || ""))
+      ) {
+        try {
+          const activePage = browserCtrl.getActivePageForSession(session);
+          if (activePage) {
+            latestPlaybackDiagnostics = await verifyVideoPlayback(activePage, {
+              taskId,
+              attemptNumber,
+              browserVersion: session.browserVersion,
+              observationWindowMs: 4_500,
+              pollIntervalMs: 1_000,
+              maxRecoveryAttempts: 1,
+            });
+            store.updateTask(taskId, { playback_diagnostics: latestPlaybackDiagnostics });
+            emit({
+              type: "playback_diagnostics",
+              task_id: taskId,
+              diagnostics: latestPlaybackDiagnostics,
+            });
+          }
+        } catch (pdErr) {
+          log(`Final playback verification skipped: ${pdErr instanceof Error ? pdErr.message : pdErr}`);
+        }
+      }
+
       const finalVerification = evaluateGoalCompletion({
         taskId,
         instruction,
@@ -4131,6 +4306,7 @@ export async function runAutonomousAgentTask(params: {
         accessMethod: activeAccessMethod,
         accessAttemptsCount: accessAttempts.length,
         unsupportedSites,
+        playbackDiagnostics: latestPlaybackDiagnostics,
       });
 
       const finalStatus: TaskStatus = finalVerification.final_decision || "partial";

@@ -20,6 +20,7 @@ build/
 data/voice_tmp/
 data/voice_retained/
 data/browser-profile/
+data/google_oauth/
 local_agent/.env
 local_agent/.venv/
 

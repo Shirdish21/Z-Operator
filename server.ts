@@ -55,6 +55,9 @@ import {
   closeBrowserSession,
   connectExternalEdgeCdp,
   executeManualAction,
+  findTaskTabBindingForOwner,
+  focusTaskTab,
+  getActivePageForSession,
   getBrowserSession,
   getPersistentSessionForOwner,
   listBrowserSessionsForOwner,
@@ -63,8 +66,19 @@ import {
   releaseBrowserSession,
   setKeepBrowserOpen,
   setSessionStatus,
+  switchTab,
+  switchTabByPageId,
   waitForPageSettle,
 } from "./server/browserController.ts";
+import { verifyVideoPlayback } from "./server/playbackDiagnostics.ts";
+import {
+  createSystemBrowserOAuthRequest,
+  exchangeGoogleOAuthCode,
+  getGoogleOAuthStatus,
+  openUrlInSystemBrowser,
+  refreshGoogleAccessToken,
+  revokeGoogleOAuth,
+} from "./server/googleOAuth.ts";
 import {
   isBrowserDiagnosticRunning,
   runBrowserDiagnostic,
@@ -98,11 +112,13 @@ import { getRuntimeConfig } from "./server/runtimeConfig.ts";
 import { probeLocalComputerAgent } from "./server/localComputerAgent.ts";
 import {
   TERMINAL_TASK_STATUSES,
+  type AdditionalInstructionItem,
   type ApprovalDecisionPayload,
   type ApprovalRecord,
   type DiscoveryDecisionAction,
   type IntegrationConfig,
   type InterventionAction,
+  type TaskAttemptRecord,
   type TaskDetail,
   type VerificationRecord,
 } from "./server/types.ts";
@@ -299,11 +315,54 @@ async function findLiveSessionForTask(ownerId: string, task: { id: string; sessi
   return null;
 }
 
+function escapeHtmlText(raw: string): string {
+  return String(raw || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+const SECURITY_BLOCKING_INTERVENTION_KINDS = new Set([
+  "captcha",
+  "mfa_otp",
+  "login_required",
+  "google_oauth_handoff",
+  "payment_confirmation",
+  "permission_request",
+  "bot_protection",
+]);
+
+function getPauseSecurityBlockReason(task: { id: string; pending_intervention?: { obstacle_kind?: string; title?: string; explanation?: string } | null; manual_takeover?: boolean; status?: string }): string | null {
+  if (task.pending_intervention && SECURITY_BLOCKING_INTERVENTION_KINDS.has(String(task.pending_intervention.obstacle_kind || ""))) {
+    return task.pending_intervention.explanation || task.pending_intervention.title || "Security or human verification is still required.";
+  }
+  const approvals = store.listApprovalsForTask(task.id);
+  const pendingApproval = approvals.find((a) => a.status === "pending");
+  if (pendingApproval) {
+    return `Waiting for explicit approval/verification: ${pendingApproval.description}`;
+  }
+  if (task.manual_takeover && task.status === "paused") {
+    return "Manual browser takeover is active. Complete your verification or sign-in in the browser, then click Return Control.";
+  }
+  return null;
+}
+
 function launchTaskRun(params: {
   ownerId: string;
   instruction: string;
   explicitTargetUrl?: string | null;
   originUrl: string;
+  parentTaskId?: string | null;
+  attemptNumber?: number;
+  attemptHistory?: TaskAttemptRecord[];
+  additionalInstructions?: AdditionalInstructionItem[];
+  reuseTaskTab?: boolean;
+  preferredPageId?: string | null;
+  allowConcurrentTabs?: boolean;
+  initialRecords?: Array<Record<string, unknown>>;
+  priorContextNote?: string | null;
 }) {
   const settings = store.getUserSettings(params.ownerId);
   const taskId = crypto.randomUUID();
@@ -317,10 +376,30 @@ function launchTaskRun(params: {
     maxSteps: settings.max_steps,
     taskTimeoutMs: effectiveTimeoutMs,
     modelName,
+    parentTaskId: params.parentTaskId ?? null,
+    attemptNumber: params.attemptNumber ?? 1,
+    attemptHistory: params.attemptHistory ?? [],
+    additionalInstructions: params.additionalInstructions ?? [],
   });
 
   const rt = ensureRuntime(taskId, params.ownerId);
   rt.control = createEmptyControl();
+  if (Array.isArray(params.additionalInstructions) && params.additionalInstructions.length > 0) {
+    rt.control.additionalInstructions = [...params.additionalInstructions];
+  }
+  rt.control.onInstructionStatusChange = (itemId) => {
+    const updatedTask = store.getTask(taskId);
+    const list = updatedTask?.additional_instructions || [];
+    const item = list.find((a) => a.id === itemId);
+    if (item && updatedTask) {
+      broadcast(taskId, {
+        type: "additional_instruction",
+        item,
+        additional_instructions: list,
+        task: updatedTask,
+      });
+    }
+  };
   rt.pendingApproval = null;
 
   void runAutonomousAgentTask({
@@ -333,6 +412,12 @@ function launchTaskRun(params: {
     control: rt.control,
     waitForApproval: (approval) => waitForApproval(taskId, approval),
     emit: (event) => broadcast(taskId, event),
+    reuseTaskTab: params.reuseTaskTab,
+    preferredPageId: params.preferredPageId,
+    allowConcurrentTabs: params.allowConcurrentTabs ?? true,
+    attemptNumber: params.attemptNumber ?? 1,
+    initialRecords: params.initialRecords ?? [],
+    priorContextNote: params.priorContextNote ?? null,
   })
     .catch((err) => {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1432,13 +1517,130 @@ async function startServer() {
     });
   });
 
+  function continueCompletedTask(params: {
+    original: NonNullable<ReturnType<typeof store.getTask>>;
+    ownerId: string;
+    followUpInstruction?: string | null;
+    originUrl: string;
+  }) {
+    const { original, ownerId, originUrl } = params;
+    const prevAttemptNum = original.attempt_number ?? 1;
+    const nextAttemptNum = prevAttemptNum + 1;
+    const priorHistory = Array.isArray(original.attempt_history) ? [...original.attempt_history] : [];
+    const priorSummary =
+      original.verification?.summary ||
+      original.error_message ||
+      `Previous attempt ended with status=${original.status}.`;
+    priorHistory.push({
+      attempt_number: prevAttemptNum,
+      task_id: original.id,
+      status: original.status,
+      instruction_summary: params.followUpInstruction
+        ? params.followUpInstruction.slice(0, 240)
+        : original.instruction.slice(0, 240),
+      started_at: original.started_at || original.created_at,
+      completed_at: original.completed_at,
+      step_count: original.current_step_index ?? 0,
+      verification_summary: priorSummary.slice(0, 400),
+    });
+
+    const inheritedInstructions = (original.additional_instructions || []).map((item) => ({ ...item }));
+    const followUpClean = typeof params.followUpInstruction === "string" ? params.followUpInstruction.trim() : "";
+    let followUpItem: {
+      id: string;
+      text: string;
+      created_at: string;
+      status: "received";
+      status_note: string;
+      attempt_number: number;
+    } | null = null;
+    if (followUpClean) {
+      followUpItem = {
+        id: crypto.randomUUID(),
+        text: followUpClean.slice(0, 2000),
+        created_at: store.utcNowIso(),
+        status: "received",
+        status_note: `Queued for continuation attempt #${nextAttemptNum}.`,
+        attempt_number: nextAttemptNum,
+      };
+      inheritedInstructions.push(followUpItem);
+    }
+
+    const priorContextNote = [
+      `CONTINUATION ATTEMPT #${nextAttemptNum} (linked to previous ${original.status} task ${original.id}, attempt #${prevAttemptNum}):`,
+      `Previous final URL: ${original.current_url || original.target_url || "(none)"}`,
+      `Previous outcome summary: ${priorSummary}`,
+      followUpClean
+        ? `NEW FOLLOW-UP INSTRUCTION: "${followUpClean}". Build upon the previous attempt and preserve its context.`
+        : "Continue from the previous attempt's state and verify any remaining objectives.",
+    ].join("\n");
+
+    const continuedTask = launchTaskRun({
+      ownerId,
+      instruction: original.instruction,
+      explicitTargetUrl: original.current_url || original.target_url || null,
+      originUrl,
+      parentTaskId: original.parent_task_id || original.id,
+      attemptNumber: nextAttemptNum,
+      attemptHistory: priorHistory,
+      additionalInstructions: inheritedInstructions,
+      reuseTaskTab: Boolean(original.assigned_tab?.page_id),
+      preferredPageId: original.assigned_tab?.page_id ?? null,
+      allowConcurrentTabs: true,
+      initialRecords: Array.isArray(original.extracted_records) ? original.extracted_records : [],
+      priorContextNote,
+    });
+
+    return { continuedTask, followUpItem };
+  }
+
   app.post(
-    "/api/tasks/:taskId/additional-instructions",
+    "/api/tasks/:taskId/continue",
     requireAuth,
     (req: AuthenticatedRequest, res) => {
       const task = getOwnedTask(req.params.taskId, req.user!.id, res);
       if (!task) return;
-      if (TERMINAL_TASK_STATUSES.has(task.status)) {
+      if (task.status !== "completed" && task.status !== "partial" && task.status !== "needs_user_action") {
+        res.status(409).json({
+          detail: `Task is currently "${task.status}". Continue Task is available for completed, partial, or needs_user_action tasks.`,
+        });
+        return;
+      }
+      const rawText =
+        typeof req.body?.instruction === "string"
+          ? req.body.instruction
+          : typeof req.body?.text === "string"
+            ? req.body.text
+            : "";
+      const originUrl = `${req.protocol}://${req.get("host")}`;
+      const { continuedTask, followUpItem } = continueCompletedTask({
+        original: task,
+        ownerId: req.user!.id,
+        followUpInstruction: rawText || null,
+        originUrl,
+      });
+      res.status(201).json({
+        ok: true,
+        continued: true,
+        parent_task_id: task.id,
+        attempt_number: continuedTask.attempt_number ?? 2,
+        item: followUpItem,
+        task: continuedTask,
+      });
+    }
+  );
+
+  app.post(
+    "/api/tasks/:taskId/additional-instructions",
+    requireAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const task = getOwnedTask(req.params.taskId, req.user!.id, res);
+      if (!task) return;
+      if (
+        TERMINAL_TASK_STATUSES.has(task.status) &&
+        task.status !== "completed" &&
+        task.status !== "partial"
+      ) {
         res.status(409).json({
           detail: `Task is already ${task.status} and cannot accept additional instructions.`,
         });
@@ -1459,11 +1661,37 @@ async function startServer() {
         res.status(400).json({ detail: "Additional instruction must be 2000 characters or less." });
         return;
       }
-      const saved = store.appendAdditionalInstruction(task.id, req.user!.id, cleaned);
+
+      // Completed / partial tasks spin up a linked continuation attempt while keeping the prior attempt immutable
+      if (task.status === "completed" || task.status === "partial") {
+        const originUrl = `${req.protocol}://${req.get("host")}`;
+        const { continuedTask, followUpItem } = continueCompletedTask({
+          original: task,
+          ownerId: req.user!.id,
+          followUpInstruction: cleaned,
+          originUrl,
+        });
+        res.status(201).json({
+          ok: true,
+          continued: true,
+          auto_resumed: true,
+          parent_task_id: task.id,
+          item: followUpItem,
+          additional_instructions: continuedTask.additional_instructions || [],
+          task: continuedTask,
+        });
+        return;
+      }
+
+      const saved = store.appendAdditionalInstruction(task.id, req.user!.id, cleaned, {
+        status: "received",
+        statusNote: "Instruction received and persisted.",
+      });
       if (!saved) {
         res.status(404).json({ detail: "Task not found or access denied." });
         return;
       }
+
       const rt = taskRuntimes.get(task.id);
       if (rt) {
         if (!Array.isArray(rt.control.additionalInstructions)) {
@@ -1473,18 +1701,203 @@ async function startServer() {
           rt.control.additionalInstructions.push(saved.item);
         }
       }
+
+      let autoResumed = false;
+      let blockedBySecurity = false;
+      let blockReason: string | null = null;
+      let reconnectionRequired = false;
+      let responseTask = saved.task;
+      let responseItem = saved.item;
+
+      if (task.status === "paused" || task.status === "needs_user_action") {
+        const securityReason = getPauseSecurityBlockReason(task);
+        if (securityReason) {
+          blockedBySecurity = true;
+          blockReason = securityReason;
+          const marked = store.updateAdditionalInstructionStatus(
+            task.id,
+            req.user!.id,
+            saved.item.id,
+            "blocked",
+            `Auto-resume skipped: ${securityReason}`
+          );
+          if (marked) {
+            responseTask = marked;
+            responseItem =
+              (marked.additional_instructions || []).find((a) => a.id === saved.item.id) || saved.item;
+            if (rt && Array.isArray(rt.control.additionalInstructions)) {
+              const idx = rt.control.additionalInstructions.findIndex((a) => a.id === saved.item.id);
+              if (idx >= 0) rt.control.additionalInstructions[idx] = responseItem;
+            }
+          }
+        } else if (!rt || rt.control.cancelled) {
+          reconnectionRequired = true;
+          const marked = store.updateAdditionalInstructionStatus(
+            task.id,
+            req.user!.id,
+            saved.item.id,
+            "received",
+            "Live execution context is inactive after restart. Use Continue Task or Rerun to execute."
+          );
+          if (marked) {
+            responseTask = marked;
+            responseItem =
+              (marked.additional_instructions || []).find((a) => a.id === saved.item.id) || saved.item;
+          }
+        } else {
+          // Genuine auto-resume from ordinary pause
+          const marked = store.updateAdditionalInstructionStatus(
+            task.id,
+            req.user!.id,
+            saved.item.id,
+            "resuming",
+            "Waking paused agent automatically to incorporate instruction."
+          );
+          if (marked) {
+            responseTask = marked;
+            responseItem =
+              (marked.additional_instructions || []).find((a) => a.id === saved.item.id) || saved.item;
+            if (rt && Array.isArray(rt.control.additionalInstructions)) {
+              const idx = rt.control.additionalInstructions.findIndex((a) => a.id === saved.item.id);
+              if (idx >= 0) rt.control.additionalInstructions[idx] = responseItem;
+            }
+          }
+          rt.control.paused = false;
+          rt.control.manualTakeover = false;
+          rt.control.instructionWakePending = true;
+          wakeResumeWaiters(rt.control);
+          const liveSession = await findLiveSessionForTask(req.user!.id, task);
+          if (liveSession) {
+            setSessionStatus(liveSession.id, "active");
+          }
+          responseTask = store.updateTask(
+            task.id,
+            {
+              status: "running",
+              manual_takeover: false,
+              ...(liveSession ? { session_id: liveSession.id } : {}),
+            },
+            true
+          );
+          autoResumed = true;
+          broadcast(task.id, { type: "task_status", status: "running", task: responseTask });
+        }
+      }
+
       broadcast(task.id, {
         type: "additional_instruction",
-        item: saved.item,
-        additional_instructions: saved.task.additional_instructions || [],
-        task: saved.task,
+        item: responseItem,
+        additional_instructions: responseTask.additional_instructions || [],
+        auto_resumed: autoResumed,
+        blocked_by_security: blockedBySecurity,
+        reason: blockReason,
+        task: responseTask,
       });
+
       res.status(201).json({
         ok: true,
-        item: saved.item,
-        additional_instructions: saved.task.additional_instructions || [],
-        task: saved.task,
+        auto_resumed: autoResumed,
+        blocked_by_security: blockedBySecurity,
+        reconnection_required: reconnectionRequired,
+        reason: blockReason,
+        item: responseItem,
+        additional_instructions: responseTask.additional_instructions || [],
+        task: responseTask,
       });
+    }
+  );
+
+  app.get("/api/tasks/:taskId/tab", requireAuth, (req: AuthenticatedRequest, res) => {
+    const task = getOwnedTask(req.params.taskId, req.user!.id, res);
+    if (!task) return;
+    const live = findTaskTabBindingForOwner(req.user!.id, task.id);
+    res.json({
+      task_id: task.id,
+      session_id: live?.session.id ?? task.session_id ?? null,
+      assigned_tab: live?.binding ?? task.assigned_tab ?? null,
+      is_live: Boolean(live && live.binding.status !== "closed"),
+    });
+  });
+
+  app.post("/api/tasks/:taskId/focus-tab", requireAuth, async (req: AuthenticatedRequest, res) => {
+    const task = getOwnedTask(req.params.taskId, req.user!.id, res);
+    if (!task) return;
+    const focused = await focusTaskTab(req.user!.id, task.id);
+    if (!focused) {
+      res.status(404).json({
+        detail: "The browser tab assigned to this task is no longer open.",
+      });
+      return;
+    }
+    store.updateTask(task.id, { assigned_tab: focused.binding });
+    broadcast(task.id, {
+      type: "task_tab_updated",
+      task_id: task.id,
+      session_id: focused.sessionId,
+      assigned_tab: focused.binding,
+    });
+    res.json({ ok: true, session_id: focused.sessionId, assigned_tab: focused.binding });
+  });
+
+  app.get(
+    "/api/tasks/:taskId/playback-diagnostics",
+    requireAuth,
+    (req: AuthenticatedRequest, res) => {
+      const task = getOwnedTask(req.params.taskId, req.user!.id, res);
+      if (!task) return;
+      res.json({
+        task_id: task.id,
+        playback_diagnostics: task.playback_diagnostics ?? null,
+      });
+    }
+  );
+
+  app.post(
+    "/api/tasks/:taskId/playback-diagnostics",
+    requireAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const task = getOwnedTask(req.params.taskId, req.user!.id, res);
+      if (!task) return;
+      const liveTab = findTaskTabBindingForOwner(req.user!.id, task.id);
+      const liveSession =
+        liveTab?.session ?? (await findLiveSessionForTask(req.user!.id, task));
+      if (!liveSession) {
+        res.status(409).json({
+          detail: "No live browser tab is open for this task to inspect playback.",
+        });
+        return;
+      }
+      try {
+        const page =
+          (liveTab?.binding.page_id
+            ? liveSession.pageById.get(liveTab.binding.page_id)
+            : null) ?? getActivePageForSession(liveSession);
+        if (!page || page.isClosed()) {
+          res.status(409).json({ detail: "The assigned browser tab is closed." });
+          return;
+        }
+        const diagnostics = await verifyVideoPlayback(page, {
+          taskId: task.id,
+          attemptNumber: task.attempt_number ?? 1,
+          browserVersion: liveSession.browserVersion,
+          observationWindowMs: Math.min(Math.max(Number(req.body?.window_ms) || 5000, 1200), 15000),
+          pollIntervalMs: 1000,
+          maxRecoveryAttempts: req.body?.recover === false ? 0 : 2,
+          autoStartIfPaused: req.body?.auto_start !== false,
+        });
+        const updated = store.updateTask(task.id, { playback_diagnostics: diagnostics }, true);
+        broadcast(task.id, {
+          type: "playback_diagnostics",
+          task_id: task.id,
+          diagnostics,
+          task: updated,
+        });
+        res.json({ ok: true, playback_diagnostics: diagnostics, task: updated });
+      } catch (err) {
+        res.status(500).json({
+          detail: err instanceof Error ? err.message : "Failed to run playback diagnostics.",
+        });
+      }
     }
   );
 
@@ -3245,6 +3658,139 @@ async function startServer() {
           detail: err instanceof Error ? err.message : "Failed to connect to running Edge via CDP.",
         });
       }
+    }
+  );
+
+  app.post(
+    "/api/sessions/:sessionId/switch-tab",
+    requireAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const sessionId = Array.isArray(req.params.sessionId)
+        ? req.params.sessionId[0]
+        : req.params.sessionId;
+      const session = getBrowserSession(sessionId);
+      if (!session || session.ownerId !== req.user!.id) {
+        res.status(404).json({ detail: "Browser session not found." });
+        return;
+      }
+      try {
+        const pageId = typeof req.body?.page_id === "string" ? req.body.page_id.trim() : "";
+        const result = pageId
+          ? await switchTabByPageId(session, pageId)
+          : await switchTab(session, Number(req.body?.tab_index ?? 0));
+        res.json({ ok: true, tab: result });
+      } catch (err) {
+        res.status(400).json({
+          detail: err instanceof Error ? err.message : "Failed to switch browser tab.",
+        });
+      }
+    }
+  );
+
+  // ---- Legitimate System-Browser Google OAuth (PKCE, loopback callback) ----
+  app.get("/api/google-oauth/status", requireAuth, (req: AuthenticatedRequest, res) => {
+    res.json(getGoogleOAuthStatus(req.user!.id));
+  });
+
+  app.post("/api/google-oauth/start", requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const scopes = Array.isArray(req.body?.scopes)
+        ? req.body.scopes.map((s: unknown) => String(s))
+        : undefined;
+      const request = createSystemBrowserOAuthRequest({
+        ownerId: req.user!.id,
+        scopes,
+      });
+      const openSystem = req.body?.open_in_system_browser !== false;
+      const launch = openSystem
+        ? openUrlInSystemBrowser(request.authorizationUrl)
+        : { launched: false, reason: "manual" };
+      res.json({
+        ok: true,
+        authorization_url: request.authorizationUrl,
+        redirect_uri: request.redirectUri,
+        scopes: request.scopes,
+        expires_at: request.expiresAt,
+        opened_in_system_browser: launch.launched,
+        launch_note: launch.reason ?? null,
+      });
+    } catch (err) {
+      res.status(400).json({
+        detail: err instanceof Error ? err.message : "Could not start Google OAuth flow.",
+      });
+    }
+  });
+
+  const handleGoogleOAuthCallback = async (req: express.Request, res: express.Response) => {
+    const errParam = typeof req.query.error === "string" ? req.query.error : "";
+    const code = typeof req.query.code === "string" ? req.query.code : "";
+    const state = typeof req.query.state === "string" ? req.query.state : "";
+    if (errParam) {
+      res
+        .status(400)
+        .type("html")
+        .send(
+          `<!doctype html><html><body style="font-family:system-ui;padding:32px"><h2>Google Sign-In Cancelled or Denied</h2><p>${escapeHtmlText(errParam)}</p><p>You may close this tab and return to Z-Operator.</p></body></html>`
+        );
+      return;
+    }
+    try {
+      const result = await exchangeGoogleOAuthCode({ code, state });
+      res
+        .status(200)
+        .type("html")
+        .send(
+          `<!doctype html><html><body style="font-family:system-ui;padding:32px"><h2>Google Account Connected</h2><p>Connected${result.status.email ? ` as ${escapeHtmlText(result.status.email)}` : ""} with minimum requested scopes. Tokens are stored encrypted on your local device.</p><p>You may close this tab and return to Z-Operator.</p></body></html>`
+        );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "OAuth callback failed.";
+      res
+        .status(400)
+        .type("html")
+        .send(
+          `<!doctype html><html><body style="font-family:system-ui;padding:32px"><h2>Google Sign-In Error</h2><p>${escapeHtmlText(msg)}</p><p>Please close this tab and retry from Z-Operator.</p></body></html>`
+        );
+    }
+  };
+  app.get("/api/google-oauth/callback", handleGoogleOAuthCallback);
+  app.get("/api/google-oauth/callback/", handleGoogleOAuthCallback);
+
+  app.post("/api/google-oauth/refresh", requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      await refreshGoogleAccessToken(req.user!.id);
+      res.json({ ok: true, status: getGoogleOAuthStatus(req.user!.id) });
+    } catch (err) {
+      res.status(400).json({
+        detail: err instanceof Error ? err.message : "Failed to refresh Google OAuth token.",
+      });
+    }
+  });
+
+  app.post("/api/google-oauth/revoke", requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      await revokeGoogleOAuth(req.user!.id);
+      res.json({ ok: true, status: getGoogleOAuthStatus(req.user!.id) });
+    } catch (err) {
+      res.status(400).json({
+        detail: err instanceof Error ? err.message : "Failed to revoke Google OAuth connection.",
+      });
+    }
+  });
+
+  app.post(
+    "/api/google-oauth/open-manual-browser",
+    requireAuth,
+    (req: AuthenticatedRequest, res) => {
+      const url = typeof req.body?.url === "string" ? req.body.url.trim() : "https://accounts.google.com";
+      const result = openUrlInSystemBrowser(url);
+      if (!result.launched) {
+        res.status(400).json({
+          ok: false,
+          detail: result.reason || "Unable to open URL in your system browser.",
+        });
+        return;
+      }
+      res.json({ ok: true, launched: true, url });
     }
   );
 

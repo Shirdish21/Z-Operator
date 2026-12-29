@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { detectAccessRestriction } from "./accessLayer.ts";
+import { isMediaPlaybackRequest } from "./playbackDiagnostics.ts";
 import { isSearchResultsUrl } from "./researchUtils.ts";
 import type {
   AdditionalInstructionItem,
@@ -9,6 +10,7 @@ import type {
   InterventionEvent,
   ObstacleKind,
   PendingIntervention,
+  PlaybackDiagnosticsRecord,
   ReportFileRecord,
   ResearchMode,
   StepRecord,
@@ -96,6 +98,7 @@ export interface GoalCompletionInput {
   accessMethod?: string;
   accessAttemptsCount?: number;
   unsupportedSites?: Array<{ url: string; reason: string; kind: string }>;
+  playbackDiagnostics?: PlaybackDiagnosticsRecord | null;
 }
 
 const DOWNLOAD_GOAL_RE =
@@ -748,6 +751,28 @@ export function evaluateGoalCompletion(input: GoalCompletionInput): Verification
     }
   }
 
+  const requiresPlaybackCheck =
+    Boolean(input.playbackDiagnostics) || isMediaPlaybackRequest(input.instruction, finalObs?.url);
+  if (requiresPlaybackCheck) {
+    const pd = input.playbackDiagnostics;
+    if (pd && pd.verified) {
+      checks.video_playback_verified = true;
+      completedRequirements.push(
+        `Verified live video playback advanced by ${pd.advance_seconds.toFixed(2)}s.`
+      );
+      browserEvidence.push(pd.summary);
+    } else if (pd) {
+      checks.video_playback_verified = false;
+      incompleteRequirements.push(`Video playback verification failed (${pd.status}): ${pd.summary}`);
+      browserEvidence.push(`Playback diagnostics (${pd.status}): ${pd.summary}`);
+    } else {
+      checks.video_playback_verified = false;
+      incompleteRequirements.push(
+        "Media playback was requested, but live playback progress (currentTime advancing) was never verified."
+      );
+    }
+  }
+
   if (input.timedOut) {
     checks.completed_within_budget = false;
     incompleteRequirements.push("Execution exceeded configured task timeout before confirming all steps.");
@@ -798,6 +823,12 @@ export function evaluateGoalCompletion(input: GoalCompletionInput): Verification
 
     if (gateConditionsMet) {
       finalDecision = "completed";
+    } else if (
+      input.playbackDiagnostics &&
+      !input.playbackDiagnostics.verified &&
+      input.playbackDiagnostics.status === "needs_user_action"
+    ) {
+      finalDecision = "needs_user_action";
     } else if (hasLiveBlockingObstacle && !hasAnyCompletedWork) {
       finalDecision = "blocked";
     } else if (hasLiveBlockingObstacle || input.rejectedAnyAction || hasAnyCompletedWork) {

@@ -32,7 +32,7 @@ import {
   type ExpectedTargetFingerprint,
   type ResolvedElementSnapshot,
 } from "./domRefValidation.ts";
-import type { BrowserSessionInfo, BrowserTabInfo } from "./types.ts";
+import type { BrowserSessionInfo, BrowserTabInfo, TaskTabBinding } from "./types.ts";
 
 export {
   DomRefMismatchError,
@@ -122,11 +122,16 @@ export class BrowserLockError extends Error {
 
 export interface ManagedBrowserSession {
   id: string;
+  contextId: string;
   taskId: string | null;
   ownerId: string;
   browser: Browser | null;
   context: BrowserContext;
   pages: Page[];
+  pageIds: WeakMap<Page, string>;
+  pageById: Map<string, Page>;
+  taskTabBindings: Map<string, TaskTabBinding>;
+  tabLocks: Map<string, string>; // pageId -> taskId
   activePageIndex: number;
   status: BrowserSessionInfo["status"];
   ownership: BrowserOwnershipMode;
@@ -203,6 +208,20 @@ function isSessionAlive(session: ManagedBrowserSession): boolean {
   }
 }
 
+function ensurePageId(session: ManagedBrowserSession, page: Page): string {
+  const existing = session.pageIds.get(page);
+  if (existing) {
+    if (!session.pageById.has(existing)) {
+      session.pageById.set(existing, page);
+    }
+    return existing;
+  }
+  const pageId = crypto.randomUUID();
+  session.pageIds.set(page, pageId);
+  session.pageById.set(pageId, page);
+  return pageId;
+}
+
 function syncSessionPages(session: ManagedBrowserSession): Page[] {
   try {
     const live = session.context.pages().filter((p) => !p.isClosed());
@@ -210,9 +229,23 @@ function syncSessionPages(session: ManagedBrowserSession): Page[] {
       if (!session.pages.includes(p)) {
         session.pages.push(p);
       }
+      ensurePageId(session, p);
       attachPageListeners(session, p);
     }
     session.pages = session.pages.filter((p) => !p.isClosed());
+    for (const [pageId, page] of Array.from(session.pageById.entries())) {
+      if (page.isClosed()) {
+        session.pageById.delete(pageId);
+        session.tabLocks.delete(pageId);
+        for (const [taskId, binding] of session.taskTabBindings.entries()) {
+          if (binding.page_id === pageId && binding.status !== "closed") {
+            binding.status = "closed";
+            binding.updated_at = new Date().toISOString();
+            session.taskTabBindings.set(taskId, binding);
+          }
+        }
+      }
+    }
     if (session.activePageIndex >= session.pages.length) {
       session.activePageIndex = Math.max(0, session.pages.length - 1);
     }
@@ -221,6 +254,71 @@ function syncSessionPages(session: ManagedBrowserSession): Page[] {
     session.pages = [];
     return [];
   }
+}
+
+export function getActivePageForSession(session: ManagedBrowserSession): Page {
+  return getActivePage(session);
+}
+
+export function getTaskTabBinding(
+  sessionId: string,
+  taskId: string
+): TaskTabBinding | null {
+  const session = sessions.get(sessionId);
+  if (!session) return null;
+  const binding = session.taskTabBindings.get(taskId);
+  if (!binding) return null;
+  const page = session.pageById.get(binding.page_id);
+  const isLive = Boolean(page && !page.isClosed());
+  const tabIndex = isLive ? session.pages.indexOf(page!) : -1;
+  return {
+    ...binding,
+    tab_index: tabIndex >= 0 ? tabIndex : binding.tab_index,
+    url: isLive ? page!.url() : binding.url,
+    status: isLive ? (session.tabLocks.get(binding.page_id) === taskId ? "active" : "idle") : "closed",
+  };
+}
+
+export function findTaskTabBindingForOwner(
+  ownerId: string,
+  taskId: string
+): { session: ManagedBrowserSession; binding: TaskTabBinding } | null {
+  pruneDisconnectedSessions();
+  for (const session of sessions.values()) {
+    if (session.ownerId !== ownerId) continue;
+    const binding = getTaskTabBinding(session.id, taskId);
+    if (binding) return { session, binding };
+  }
+  return null;
+}
+
+export async function focusTaskTab(
+  ownerId: string,
+  taskId: string
+): Promise<{ sessionId: string; binding: TaskTabBinding } | null> {
+  const found = findTaskTabBindingForOwner(ownerId, taskId);
+  if (!found) return null;
+  const { session, binding } = found;
+  const page = session.pageById.get(binding.page_id);
+  if (!page || page.isClosed()) {
+    return null;
+  }
+  syncSessionPages(session);
+  const idx = session.pages.indexOf(page);
+  if (idx >= 0) {
+    session.activePageIndex = idx;
+  }
+  await page.bringToFront().catch(() => {});
+  const title = await readTitleWithTimeout(page, 1200);
+  const updated: TaskTabBinding = {
+    ...binding,
+    tab_index: session.activePageIndex,
+    url: page.url(),
+    title,
+    updated_at: new Date().toISOString(),
+  };
+  session.taskTabBindings.set(taskId, updated);
+  return { sessionId: session.id, binding: updated };
 }
 
 function recordDomRefDebug(
@@ -420,6 +518,24 @@ function attachPageListeners(session: ManagedBrowserSession, page: Page): void {
   });
 }
 
+const STREAMING_MEDIA_HOST_SUFFIXES = [
+  ".googlevideo.com",
+  ".ytimg.com",
+  ".ggpht.com",
+  ".vimeocdn.com",
+];
+
+function isTrustedStreamingMediaUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.toLowerCase();
+    return STREAMING_MEDIA_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix));
+  } catch {
+    return false;
+  }
+}
+
 async function installSsrfRouteGuard(
   context: BrowserContext,
   blockPrivateNetworks: boolean,
@@ -427,7 +543,8 @@ async function installSsrfRouteGuard(
 ): Promise<(route: Route) => Promise<void>> {
   const handler = async (route: Route) => {
     try {
-      const reqUrl = route.request().url();
+      const req = route.request();
+      const reqUrl = req.url();
       if (
         reqUrl.startsWith("data:") ||
         reqUrl.startsWith("blob:") ||
@@ -436,7 +553,16 @@ async function installSsrfRouteGuard(
         await route.continue();
         return;
       }
-      const resourceType = route.request().resourceType();
+      const resourceType = req.resourceType();
+      // Never stall HTTPS adaptive video/audio streaming chunks (e.g. YouTube googlevideo.com)
+      // with async DNS lookups during playback.
+      if (
+        (resourceType === "media" || resourceType === "image" || resourceType === "xhr" || resourceType === "fetch") &&
+        isTrustedStreamingMediaUrl(reqUrl)
+      ) {
+        await route.continue();
+        return;
+      }
       if (resourceType === "document") {
         const check = await validateNavigationUrl(reqUrl, {
           blockPrivateNetworks,
@@ -451,6 +577,17 @@ async function installSsrfRouteGuard(
         try {
           const parsed = new URL(reqUrl);
           if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+            // Skip async DNS lookup on non-document media streams from external public hostnames
+            // while still checking private/reserved IP literals & blocked metadata hosts synchronously.
+            const host = parsed.hostname.toLowerCase();
+            if (host === "metadata.google.internal" || host === "169.254.169.254" || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".internal")) {
+              await route.abort("blockedbyclient");
+              return;
+            }
+            if (resourceType === "media" && !/^\d+\.\d+\.\d+\.\d+$/.test(host) && !host.includes(":")) {
+              await route.continue();
+              return;
+            }
             const check = await validateNavigationUrl(reqUrl, {
               blockPrivateNetworks,
               appPort,
@@ -578,6 +715,9 @@ export async function createBrowserSession(options: {
   sessionTtlMs?: number;
   forceEphemeral?: boolean;
   keepBrowserOpen?: boolean;
+  reuseTaskTab?: boolean;
+  preferredPageId?: string | null;
+  allowConcurrentTabs?: boolean;
 }): Promise<ManagedBrowserSession> {
   const cfg = getRuntimeConfig();
   const usePersistent =
@@ -592,21 +732,69 @@ export async function createBrowserSession(options: {
 
       const existing = getPersistentSessionForOwner(options.ownerId);
       if (existing) {
-        if (existing.activeTaskId && existing.activeTaskId !== options.taskId) {
+        // Default strict single-active-task lock unless explicitly running concurrent tasks in separate tabs
+        if (
+          !options.allowConcurrentTabs &&
+          existing.activeTaskId &&
+          existing.activeTaskId !== options.taskId
+        ) {
           throw new BrowserLockError(
             `The persistent Edge browser is currently in use by task ${existing.activeTaskId.slice(0, 8)}. Wait for it to finish or cancel it before starting another task.`,
             existing.id,
             existing.activeTaskId
           );
         }
-        // Reuse the same persistent browser context, cookies, logins, and existing tabs!
+
         const livePages = syncSessionPages(existing);
-        if (livePages.length === 0) {
-          const freshPage = await existing.context.newPage();
-          existing.pages = [freshPage];
-          existing.activePageIndex = 0;
-          attachPageListeners(existing, freshPage);
+        let assignedPage: Page | null = null;
+        let recoveredFromClosedTab = false;
+
+        // Reopen / continue existing task -> try to reuse its original tab first
+        if (options.taskId && (options.reuseTaskTab || options.preferredPageId)) {
+          const prevBinding = existing.taskTabBindings.get(options.taskId);
+          const targetPageId = options.preferredPageId || prevBinding?.page_id || null;
+          if (targetPageId) {
+            const candidate = existing.pageById.get(targetPageId);
+            if (candidate && !candidate.isClosed()) {
+              const lockHolder = existing.tabLocks.get(targetPageId);
+              if (lockHolder && lockHolder !== options.taskId) {
+                throw new BrowserLockError(
+                  `Tab ${targetPageId.slice(0, 8)} is currently locked by task ${lockHolder.slice(0, 8)}.`,
+                  existing.id,
+                  lockHolder
+                );
+              }
+              assignedPage = candidate;
+            } else {
+              recoveredFromClosedTab = true;
+            }
+          }
         }
+
+        // New task (or closed-tab recovery) -> ALWAYS open a fresh tab inside the persistent Edge context
+        // so previously open tabs remain untouched!
+        if (!assignedPage) {
+          if (options.taskId) {
+            existing.suppressAutoTrackCount++;
+            try {
+              assignedPage = await existing.context.newPage();
+            } finally {
+              existing.suppressAutoTrackCount = Math.max(0, existing.suppressAutoTrackCount - 1);
+            }
+            existing.pages.push(assignedPage);
+            ensurePageId(existing, assignedPage);
+            attachPageListeners(existing, assignedPage);
+          } else if (livePages.length === 0) {
+            assignedPage = await existing.context.newPage();
+            existing.pages = [assignedPage];
+            ensurePageId(existing, assignedPage);
+            attachPageListeners(existing, assignedPage);
+          } else {
+            assignedPage = livePages[existing.activePageIndex] || livePages[0];
+          }
+        }
+
+        existing.activePageIndex = Math.max(0, existing.pages.indexOf(assignedPage));
         existing.blockPrivateNetworks = blockPrivateNetworks;
         existing.appPort = appPort;
         existing.idleTtlMs = idleTtlMs;
@@ -614,6 +802,22 @@ export async function createBrowserSession(options: {
           existing.keepBrowserOpen = options.keepBrowserOpen;
         }
         resetPerTaskBuffers(existing, options.taskId);
+        if (options.taskId) {
+          const pageId = ensurePageId(existing, assignedPage);
+          existing.tabLocks.set(pageId, options.taskId);
+          existing.taskTabBindings.set(options.taskId, {
+            task_id: options.taskId,
+            session_id: existing.id,
+            browser_context_id: existing.contextId,
+            page_id: pageId,
+            tab_index: existing.activePageIndex,
+            url: assignedPage.url(),
+            title: await readTitleWithTimeout(assignedPage, 800),
+            status: recoveredFromClosedTab ? "recovered" : "active",
+            recovered_from_closed_tab: recoveredFromClosedTab || undefined,
+            updated_at: new Date().toISOString(),
+          });
+        }
         touchSession(existing);
         return existing;
       }
@@ -650,13 +854,6 @@ export async function createBrowserSession(options: {
       }
 
       try {
-        await context.addInitScript(() => {
-          try {
-            Object.defineProperty(navigator, "webdriver", { get: () => undefined });
-          } catch {
-            // Ignore non-configurable environments
-          }
-        });
         routeHandler = await installSsrfRouteGuard(context, blockPrivateNetworks, appPort);
       } catch (setupErr) {
         if (ownership === "managed_persistent") {
@@ -668,17 +865,23 @@ export async function createBrowserSession(options: {
       }
 
       const id = crypto.randomUUID();
+      const contextId = crypto.randomUUID();
       const now = new Date().toISOString();
       const existingPages = context.pages().filter((p) => !p.isClosed());
       const trackedPages = existingPages.length > 0 ? existingPages : [page];
 
       const session: ManagedBrowserSession = {
         id,
+        contextId,
         taskId: options.taskId,
         ownerId: options.ownerId,
         browser,
         context,
         pages: trackedPages,
+        pageIds: new WeakMap<Page, string>(),
+        pageById: new Map<string, Page>(),
+        taskTabBindings: new Map<string, TaskTabBinding>(),
+        tabLocks: new Map<string, string>(),
         activePageIndex: Math.max(0, trackedPages.indexOf(page)),
         status: options.taskId ? "active" : "idle",
         ownership,
@@ -712,7 +915,23 @@ export async function createBrowserSession(options: {
       };
 
       for (const p of trackedPages) {
+        ensurePageId(session, p);
         attachPageListeners(session, p);
+      }
+      if (options.taskId) {
+        const assignedPageId = ensurePageId(session, trackedPages[session.activePageIndex] || page);
+        session.tabLocks.set(assignedPageId, options.taskId);
+        session.taskTabBindings.set(options.taskId, {
+          task_id: options.taskId,
+          session_id: id,
+          browser_context_id: contextId,
+          page_id: assignedPageId,
+          tab_index: session.activePageIndex,
+          url: (trackedPages[session.activePageIndex] || page).url(),
+          title: "",
+          status: "active",
+          updated_at: now,
+        });
       }
       wireSessionLifecycleEvents(session);
       touchSession(session);
@@ -752,13 +971,6 @@ export async function createBrowserSession(options: {
       ...(userAgent ? { userAgent } : {}),
       ignoreHTTPSErrors: false,
     });
-    await context.addInitScript(() => {
-      try {
-        Object.defineProperty(navigator, "webdriver", { get: () => undefined });
-      } catch {
-        // Ignore non-configurable environments
-      }
-    });
     routeHandler = await installSsrfRouteGuard(context, blockPrivateNetworks, appPort);
 
     page = await context.newPage();
@@ -771,15 +983,21 @@ export async function createBrowserSession(options: {
   }
 
   const id = crypto.randomUUID();
+  const contextId = crypto.randomUUID();
   const now = new Date().toISOString();
 
   const session: ManagedBrowserSession = {
     id,
+    contextId,
     taskId: options.taskId,
     ownerId: options.ownerId,
     browser,
     context,
     pages: [page],
+    pageIds: new WeakMap<Page, string>(),
+    pageById: new Map<string, Page>(),
+    taskTabBindings: new Map<string, TaskTabBinding>(),
+    tabLocks: new Map<string, string>(),
     activePageIndex: 0,
     status: "active",
     ownership: cfg.executionMode === "cloud" ? "ephemeral_cloud" : "ephemeral_local",
@@ -812,6 +1030,21 @@ export async function createBrowserSession(options: {
     previewInFlight: null,
   };
 
+  const pageId = ensurePageId(session, page);
+  if (options.taskId) {
+    session.tabLocks.set(pageId, options.taskId);
+    session.taskTabBindings.set(options.taskId, {
+      task_id: options.taskId,
+      session_id: id,
+      browser_context_id: contextId,
+      page_id: pageId,
+      tab_index: 0,
+      url: page.url(),
+      title: "",
+      status: "active",
+      updated_at: now,
+    });
+  }
   attachPageListeners(session, page);
   wireSessionLifecycleEvents(session);
 
@@ -862,7 +1095,15 @@ export async function listBrowserSessionsForOwner(
         currentUrl = url;
         pageTitle = title;
       }
-      tabs.push({ index: i, title, url, active });
+      const pageId = ensurePageId(session, p);
+      tabs.push({
+        index: i,
+        page_id: pageId,
+        title,
+        url,
+        active,
+        locked_by_task_id: session.tabLocks.get(pageId) ?? null,
+      });
     }
     result.push({
       id: session.id,
@@ -924,13 +1165,30 @@ export async function releaseBrowserSession(
         removeSessionFromRegistries(live);
         return { released: true, keptOpen: false, status: "closed" };
       }
-      live.activeTaskId = null;
-      live.lockAcquiredAt = null;
-      live.taskId = null;
-      live.status = "idle";
+      if (taskId) {
+        const binding = live.taskTabBindings.get(taskId);
+        if (binding) {
+          live.tabLocks.delete(binding.page_id);
+          const boundPage = live.pageById.get(binding.page_id);
+          live.taskTabBindings.set(taskId, {
+            ...binding,
+            url: boundPage && !boundPage.isClosed() ? boundPage.url() : binding.url,
+            status: boundPage && !boundPage.isClosed() ? "idle" : "closed",
+            updated_at: new Date().toISOString(),
+          });
+        }
+      } else {
+        live.tabLocks.clear();
+      }
+      if (!taskId || live.activeTaskId === taskId) {
+        live.activeTaskId = null;
+        live.lockAcquiredAt = null;
+        live.taskId = null;
+        live.status = live.tabLocks.size > 0 ? "active" : "idle";
+      }
       live.lastPreviewAt = 0;
       touchSession(live);
-      return { released: true, keptOpen: true, status: "idle" };
+      return { released: true, keptOpen: true, status: live.status };
     }
 
     const wasCdp = live.ownership === "external_cdp";
@@ -1056,27 +1314,26 @@ export async function reconnectPersistentBrowser(options: {
       profileDir: cfg.browserProfileDir,
       timeoutMs: 30_000,
     });
-    await launched.context.addInitScript(() => {
-      try {
-        Object.defineProperty(navigator, "webdriver", { get: () => undefined });
-      } catch {
-        // Ignore non-configurable environments
-      }
-    });
     const routeHandler = await installSsrfRouteGuard(launched.context, blockPrivateNetworks, appPort);
 
     const id = crypto.randomUUID();
+    const contextId = crypto.randomUUID();
     const now = new Date().toISOString();
     const existingPages = launched.context.pages().filter((p) => !p.isClosed());
     const trackedPages = existingPages.length > 0 ? existingPages : [launched.page];
 
     const session: ManagedBrowserSession = {
       id,
+      contextId,
       taskId: null,
       ownerId: options.ownerId,
       browser: launched.browser,
       context: launched.context,
       pages: trackedPages,
+      pageIds: new WeakMap<Page, string>(),
+      pageById: new Map<string, Page>(),
+      taskTabBindings: new Map<string, TaskTabBinding>(),
+      tabLocks: new Map<string, string>(),
       activePageIndex: Math.max(0, trackedPages.indexOf(launched.page)),
       status: "idle",
       ownership: "managed_persistent",
@@ -1156,17 +1413,23 @@ export async function connectExternalEdgeCdp(options: {
     const routeHandler = await installSsrfRouteGuard(connected.context, blockPrivateNetworks, appPort);
 
     const id = crypto.randomUUID();
+    const contextId = crypto.randomUUID();
     const now = new Date().toISOString();
     const existingPages = connected.context.pages().filter((p) => !p.isClosed());
     const trackedPages = existingPages.length > 0 ? existingPages : [connected.page];
 
     const session: ManagedBrowserSession = {
       id,
+      contextId,
       taskId: null,
       ownerId: options.ownerId,
       browser: connected.browser,
       context: connected.context,
       pages: trackedPages,
+      pageIds: new WeakMap<Page, string>(),
+      pageById: new Map<string, Page>(),
+      taskTabBindings: new Map<string, TaskTabBinding>(),
+      tabLocks: new Map<string, string>(),
       activePageIndex: Math.max(0, trackedPages.indexOf(connected.page)),
       status: "idle",
       ownership: "external_cdp",
@@ -1302,17 +1565,33 @@ export async function openNewTab(
 export async function switchTab(
   session: ManagedBrowserSession,
   index: number
-): Promise<{ tabIndex: number; url: string; title: string }> {
+): Promise<{ tabIndex: number; pageId: string; url: string; title: string }> {
   touchSession(session);
-  const validPages = session.pages.filter((p) => !p.isClosed());
-  session.pages = validPages;
+  const validPages = syncSessionPages(session);
   if (index < 0 || index >= validPages.length) {
     throw new Error(`Tab index ${index} out of bounds (open tabs: ${validPages.length}).`);
   }
   session.activePageIndex = index;
   const page = validPages[index];
-  await page.bringToFront();
-  return { tabIndex: index, url: page.url(), title: await page.title().catch(() => "") };
+  const pageId = ensurePageId(session, page);
+  await page.bringToFront().catch(() => {});
+  return { tabIndex: index, pageId, url: page.url(), title: await page.title().catch(() => "") };
+}
+
+export async function switchTabByPageId(
+  session: ManagedBrowserSession,
+  pageId: string
+): Promise<{ tabIndex: number; pageId: string; url: string; title: string }> {
+  syncSessionPages(session);
+  const page = session.pageById.get(pageId);
+  if (!page || page.isClosed()) {
+    throw new Error(`Tab ${pageId.slice(0, 8)} is closed or unavailable.`);
+  }
+  const idx = session.pages.indexOf(page);
+  if (idx < 0) {
+    throw new Error(`Tab ${pageId.slice(0, 8)} is not tracked in this session.`);
+  }
+  return switchTab(session, idx);
 }
 
 export async function observePage(
