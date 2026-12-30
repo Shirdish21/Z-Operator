@@ -1,6 +1,10 @@
 import crypto from "node:crypto";
 import { GoogleGenAI } from "@google/genai";
 import * as browserCtrl from "./browserController.ts";
+import {
+  normalizeTaskBrowserType,
+  resolveBrowserRoute,
+} from "./browserExecutionRouter.ts";
 import { describeBrowserError as describeChromiumError } from "./runtimeConfig.ts";
 import {
   DEFAULT_MODEL,
@@ -86,6 +90,7 @@ import {
   type ResearchStats,
   type StepRecord,
   type StepStatus,
+  type TaskBrowserType,
   type TaskRecord,
   type TaskReport,
   type TaskStatus,
@@ -554,6 +559,9 @@ export async function runAutonomousAgentTask(params: {
   attemptNumber?: number;
   initialRecords?: Array<Record<string, unknown>>;
   priorContextNote?: string | null;
+  browserType?: TaskBrowserType;
+  browserProfileId?: string | null;
+  useDedicatedEdgeFallback?: boolean;
 }): Promise<void> {
   const {
     taskId,
@@ -571,7 +579,11 @@ export async function runAutonomousAgentTask(params: {
     attemptNumber = 1,
     initialRecords = [],
     priorContextNote = null,
+    browserType: requestedBrowserTypeRaw,
+    browserProfileId = null,
+    useDedicatedEdgeFallback = false,
   } = params;
+  const selectedBrowserType = normalizeTaskBrowserType(requestedBrowserTypeRaw);
 
   const taskStart = Date.now();
   const modelName = getConfiguredModel(settings);
@@ -1294,11 +1306,63 @@ export async function runAutonomousAgentTask(params: {
 
   let browserLaunchPromise: Promise<browserCtrl.ManagedBrowserSession> | null = null;
   try {
-    // Stage 1 + Stage 2: Launch REAL Chromium in parallel with initial high-level planning
+    // Stage 0: Resolve selected browser environment strictly (zero silent browser switching)
+    const browserRoute = await resolveBrowserRoute({
+      requestedBrowserType: selectedBrowserType,
+      useDedicatedFallback: useDedicatedEdgeFallback,
+      requestedProfileId: browserProfileId,
+    });
+    store.updateTask(taskId, {
+      browser_type: browserRoute.browser_type,
+      execution_mode: browserRoute.execution_mode,
+      browser_profile_id: browserRoute.profile_id,
+      browser_connection_status: browserRoute.status,
+      browser_status_message: browserRoute.message,
+      browser_use_dedicated_fallback: browserRoute.strategy === "dedicated_edge_persistent",
+    });
+
+    if (!browserRoute.allowed) {
+      const recoveryText =
+        browserRoute.recovery_instructions.length > 0
+          ? ` Recovery: ${browserRoute.recovery_instructions.join(" ")}`
+          : "";
+      const errMsg = `${browserRoute.error || browserRoute.message}${recoveryText}`;
+      errors.push(errMsg);
+      await emitStep({
+        action_type: "readonly",
+        tool_name: "launch_browser",
+        description: `Browser selection blocked (${browserRoute.browser_type}): ${browserRoute.error || browserRoute.message}`,
+        reason: browserRoute.recovery_instructions[0] || undefined,
+        status: "error",
+        error: errMsg,
+      });
+      await finalize(
+        "failed",
+        errMsg,
+        { passed: false, summary: errMsg },
+        browserRoute.status,
+        browserRoute.error || browserRoute.message
+      );
+      return;
+    }
+
+    // Stage 1 + Stage 2: Launch selected browser environment in parallel with initial high-level planning
     const initStart = Date.now();
     const browserStart = Date.now();
-    emitTaskUpdate("planning");
-    log(`Planning task with model=${modelName} and starting Chromium in parallel`);
+    emitTaskUpdate("planning", {
+      browser_type: browserRoute.browser_type,
+      execution_mode: browserRoute.execution_mode,
+      browser_profile_id: browserRoute.profile_id,
+      browser_connection_status: browserRoute.status,
+      browser_status_message: browserRoute.message,
+    });
+    const browserEnvLabel =
+      browserRoute.browser_type === "my_edge"
+        ? browserRoute.strategy === "personal_edge_cdp"
+          ? `My Microsoft Edge (loopback CDP ${browserRoute.cdp_url})`
+          : "My Microsoft Edge (dedicated persistent Edge profile)"
+        : "New Managed Browser (isolated Playwright)";
+    log(`Planning task with model=${modelName} using ${browserEnvLabel}`);
 
     browserLaunchPromise = browserCtrl
       .createBrowserSession({
@@ -1312,6 +1376,10 @@ export async function runAutonomousAgentTask(params: {
         reuseTaskTab,
         preferredPageId,
         allowConcurrentTabs,
+        browserType: browserRoute.browser_type,
+        browserProfileId: browserRoute.profile_id,
+        cdpUrlOverride: browserRoute.cdp_url,
+        allowDedicatedFallback: browserRoute.strategy === "dedicated_edge_persistent",
       })
       .then((sess) => {
         session = sess;
@@ -1329,7 +1397,7 @@ export async function runAutonomousAgentTask(params: {
       wants_report: boolean;
       steps: Array<{ id: string; label: string }>;
     }>(
-      `User instruction:\n${instruction}\n\nOptional explicit target URL: ${explicitTargetUrl || "(none)"}\nLocal demo CRM URL (only use if user refers to the local/demo CRM): ${originUrl}/demo/crm.html`,
+      `User instruction:\n${instruction}\n\nOptional explicit target URL: ${explicitTargetUrl || "(none)"}\nSelected browser environment: ${browserEnvLabel} (browser_type=${browserRoute.browser_type}, execution_mode=${browserRoute.execution_mode}).\nNote: Official Google Workspace API tools (Gmail, Drive, Docs, Sheets, Calendar) remain usable independently of browser selection when authorized.\nLocal demo CRM URL (only use if user refers to the local/demo CRM): ${originUrl}/demo/crm.html`,
       {
         type: "object",
         properties: {
@@ -1452,10 +1520,20 @@ export async function runAutonomousAgentTask(params: {
     const assignedTab = browserCtrl.getTaskTabBinding(session.id, taskId);
     store.updateTask(taskId, {
       session_id: session.id,
+      browser_session_id: session.id,
+      browser_type: session.browserType,
+      browser_profile_id: session.browserProfileId ?? browserRoute.profile_id,
+      browser_connection_status: session.browserConnectionStatus,
+      browser_status_message: browserRoute.message,
       assigned_tab: assignedTab ?? undefined,
     });
     emitTaskUpdate("running", {
       session_id: session.id,
+      browser_session_id: session.id,
+      browser_type: session.browserType,
+      browser_profile_id: session.browserProfileId ?? browserRoute.profile_id,
+      browser_connection_status: session.browserConnectionStatus,
+      browser_status_message: browserRoute.message,
       assigned_tab: assignedTab ?? null,
     });
     if (assignedTab) {
@@ -1467,7 +1545,7 @@ export async function runAutonomousAgentTask(params: {
       });
     }
     log(
-      `Launched real Chromium ${session.browserVersion} (session=${session.id}${assignedTab ? `, tab=#${assignedTab.tab_index} page=${assignedTab.page_id.slice(0, 8)}${assignedTab.recovered_from_closed_tab ? " recovered" : ""}` : ""})`
+      `Connected browser ${session.browserVersion} (type=${session.browserType}, status=${session.browserConnectionStatus}, session=${session.id}${assignedTab ? `, tab=#${assignedTab.tab_index} page=${assignedTab.page_id.slice(0, 8)}${assignedTab.recovered_from_closed_tab ? " recovered" : ""}` : ""})`
     );
 
     await emitStep({

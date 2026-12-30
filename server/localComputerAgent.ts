@@ -338,3 +338,59 @@ export async function invokeLocalComputerCapability(
     clearTimeout(timer);
   }
 }
+
+export async function probeLocalEdgeStatus(cdpPort = 9222): Promise<{
+  ok: boolean;
+  data?: {
+    platform: string;
+    edge_installed: boolean;
+    executable_path: string | null;
+    edge_cdp: {
+      reachable: boolean;
+      cdp_url: string;
+      browser?: string | null;
+      protocol_version?: string | null;
+      ws_endpoint_available?: boolean;
+      error?: string | null;
+    };
+    profile_user_data_dir: string | null;
+    profiles: Array<{
+      id: string;
+      name: string;
+      directory: string;
+      locked: boolean;
+      lock_files: string[];
+      is_default: boolean;
+    }>;
+    any_profile_locked: boolean;
+  };
+  error?: string;
+}> {
+  const cfg = getRuntimeConfig();
+  if (cfg.executionMode === "cloud" || !cfg.localAgentEnabled) {
+    return { ok: false, error: "Local Computer Agent is disabled." };
+  }
+  if (!cfg.localAgentConfiguredToken || !isLoopbackUrl(cfg.localAgentUrl)) {
+    return { ok: false, error: "Local Computer Agent token or loopback URL is not configured." };
+  }
+  const safePort = Number.isInteger(cdpPort) && cdpPort >= 1024 && cdpPort <= 65535 ? cdpPort : 9222;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.min(cfg.localAgentTimeoutMs, 4_000));
+  try {
+    const res = await fetch(`${cfg.localAgentUrl}/v1/browser/edge/status?cdp_port=${safePort}`, {
+      method: "GET",
+      headers: buildHeaders(false),
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      return { ok: false, error: `Local agent returned HTTP ${res.status}.` };
+    }
+    const payload = await res.json();
+    return { ok: true, data: payload };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+

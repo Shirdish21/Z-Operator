@@ -12,6 +12,7 @@ import {
 import GlowCard from "../components/GlowCard.jsx";
 import StatusBadge from "../components/StatusBadge.jsx";
 import AuthImage from "../components/AuthImage.jsx";
+import { BrowserTypeBadge } from "../components/BrowserSelector.jsx";
 import { apiFetch } from "../api.js";
 
 export default function HistoryView({ onRerunTask, cloudSyncStatus = "local_only" }) {
@@ -252,7 +253,10 @@ export default function HistoryView({ onRerunTask, cloudSyncStatus = "local_only
                   }`}
                 >
                   <div className="mb-1 flex items-center justify-between gap-2">
-                    <StatusBadge status={t.status} />
+                    <div className="flex items-center gap-1.5">
+                      <StatusBadge status={t.status} />
+                      <BrowserTypeBadge browserType={t.browser_type || "managed"} compact />
+                    </div>
                     <span className="font-mono text-[10px] text-[#A3A3A3]">
                       {new Date(t.created_at).toLocaleDateString()}
                     </span>
@@ -282,6 +286,11 @@ export default function HistoryView({ onRerunTask, cloudSyncStatus = "local_only
                       Recorded Replay
                     </span>
                     <StatusBadge status={detail.status} />
+                    <BrowserTypeBadge
+                      browserType={detail.browser_type || "managed"}
+                      connectionStatus={detail.browser_connection_status}
+                      profileId={detail.browser_profile_id}
+                    />
                     <span className="font-mono text-[10px] text-[#A3A3A3]">
                       {new Date(detail.created_at).toLocaleString()}
                     </span>

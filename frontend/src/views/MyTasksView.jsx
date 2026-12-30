@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import GlowCard from "../components/GlowCard.jsx";
 import StatusBadge from "../components/StatusBadge.jsx";
+import { BrowserTypeBadge } from "../components/BrowserSelector.jsx";
 import { apiFetch } from "../api.js";
 
 function deriveShortTitleFallback(instruction) {
@@ -242,7 +243,10 @@ export default function MyTasksView({ onOpenTask, onRerunTask, onTaskDeleted }) 
                         </div>
                       </td>
                       <td className="px-4 py-3 whitespace-nowrap">
-                        <StatusBadge status={t.status} />
+                        <div className="flex flex-col items-start gap-1">
+                          <StatusBadge status={t.status} />
+                          <BrowserTypeBadge browserType={t.browser_type || "managed"} compact />
+                        </div>
                       </td>
                       <td className="max-w-[220px] truncate px-4 py-3 font-mono text-[11px] text-[#A3A3A3]">
                         {t.current_url || t.target_url || "—"}

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Save, Trash2, Database, CheckCircle2 } from "lucide-react";
+import { Save, Trash2, Database, CheckCircle2, Compass, RefreshCw, AlertTriangle } from "lucide-react";
 import GlowCard from "../components/GlowCard.jsx";
 import { apiFetch } from "../api.js";
 
@@ -11,6 +11,20 @@ export default function SettingsView({ onSettingsSaved }) {
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState("");
   const [error, setError] = useState("");
+  const [browserDiag, setBrowserDiag] = useState(null);
+  const [diagLoading, setDiagLoading] = useState(false);
+
+  const loadBrowserDiagnostics = async () => {
+    setDiagLoading(true);
+    try {
+      const report = await apiFetch("/api/browser/diagnostics");
+      setBrowserDiag(report || null);
+    } catch {
+      setBrowserDiag(null);
+    } finally {
+      setDiagLoading(false);
+    }
+  };
 
   const load = async () => {
     try {
@@ -26,6 +40,7 @@ export default function SettingsView({ onSettingsSaved }) {
 
   useEffect(() => {
     load();
+    void loadBrowserDiagnostics();
   }, []);
 
   const handleSave = async (e) => {
@@ -113,6 +128,147 @@ export default function SettingsView({ onSettingsSaved }) {
             </p>
           </div>
         </div>
+      </GlowCard>
+
+      <GlowCard className="p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <Compass className="h-5 w-5 text-[#8B5CF6]" />
+            <div>
+              <p className="text-xs font-semibold text-white">
+                Browser Environment &amp; Personal Edge Diagnostics
+              </p>
+              <p className="text-[11px] text-[#A3A3A3]">
+                Live status of Microsoft Edge detection, loopback CDP connectivity, profile locks, and session continuity.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadBrowserDiagnostics()}
+            disabled={diagLoading}
+            className="btn-secondary !px-3 !py-1.5 text-[11px] disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3 w-3 ${diagLoading ? "animate-spin" : ""}`} />
+            {diagLoading ? "Checking..." : "Check My Edge"}
+          </button>
+        </div>
+
+        {!browserDiag ? (
+          <p className="text-[11px] text-[#A3A3A3]">
+            {diagLoading ? "Probing browser environment..." : "Browser diagnostics unavailable."}
+          </p>
+        ) : (
+          <div className="space-y-3 text-[11px]">
+            <div className="grid gap-2.5 sm:grid-cols-2">
+              <div className="rounded-xl border border-[#525252]/40 bg-[#000000]/45 p-3 space-y-1">
+                <p className="text-[10px] font-semibold uppercase tracking-wider text-[#A3A3A3]">
+                  Runtime &amp; Edge Install
+                </p>
+                <p className="text-white">
+                  Mode:{" "}
+                  <span className="font-mono text-blue-300">{browserDiag.execution_mode}</span>{" "}
+                  ({browserDiag.platform})
+                </p>
+                <p className="text-white">
+                  Edge Installed:{" "}
+                  <span
+                    className={
+                      browserDiag.edge_installation?.installed
+                        ? "font-semibold text-emerald-400"
+                        : "font-semibold text-amber-300"
+                    }
+                  >
+                    {browserDiag.edge_installation?.installed ? "Detected" : "Not detected"}
+                  </span>
+                </p>
+                {browserDiag.edge_installation?.executable_path && (
+                  <p className="truncate font-mono text-[10px] text-[#A3A3A3]">
+                    {browserDiag.edge_installation.executable_path}
+                  </p>
+                )}
+              </div>
+
+              <div className="rounded-xl border border-[#525252]/40 bg-[#000000]/45 p-3 space-y-1">
+                <p className="text-[10px] font-semibold uppercase tracking-wider text-[#A3A3A3]">
+                  Connection &amp; Continuity
+                </p>
+                <p className="text-white">
+                  Edge CDP:{" "}
+                  <span
+                    className={
+                      browserDiag.edge_cdp?.reachable
+                        ? "font-semibold text-emerald-400"
+                        : "font-semibold text-rose-300"
+                    }
+                  >
+                    {browserDiag.edge_cdp?.reachable ? "Connected" : "Not attached"}
+                  </span>
+                </p>
+                <p className="text-white">
+                  Active Sessions:{" "}
+                  <span className="font-mono text-[#D4D4D4]">
+                    {browserDiag.session_continuity?.active_sessions ?? 0} total •{" "}
+                    {browserDiag.session_continuity?.persistent_sessions ?? 0} persistent •{" "}
+                    {browserDiag.session_continuity?.cdp_attached_sessions ?? 0} CDP
+                  </span>
+                </p>
+                <p className="text-white">
+                  Profiles:{" "}
+                  <span className="font-mono text-[#D4D4D4]">
+                    {browserDiag.profiles?.length ?? 0} found
+                    {browserDiag.any_profile_locked ? " (locked)" : ""}
+                  </span>
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap gap-2 font-mono text-[10px]">
+              <span className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 text-emerald-300">
+                Managed Browser: Ready
+              </span>
+              <span
+                className={`rounded-lg border px-2 py-0.5 ${
+                  browserDiag.available_modes?.my_edge
+                    ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                    : "border-amber-500/40 bg-amber-500/10 text-amber-200"
+                }`}
+              >
+                My Edge (CDP): {browserDiag.available_modes?.my_edge ? "Ready" : "Unavailable"}
+              </span>
+              <span
+                className={`rounded-lg border px-2 py-0.5 ${
+                  browserDiag.available_modes?.my_edge_dedicated_fallback
+                    ? "border-blue-500/40 bg-blue-500/10 text-blue-200"
+                    : "border-[#525252]/50 bg-[#171717] text-[#A3A3A3]"
+                }`}
+              >
+                Dedicated Edge Fallback:{" "}
+                {browserDiag.available_modes?.my_edge_dedicated_fallback ? "Available" : "Local Only"}
+              </span>
+              <span className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 text-emerald-300">
+                Workspace APIs: Independent
+              </span>
+            </div>
+
+            {Array.isArray(browserDiag.warnings) && browserDiag.warnings.length > 0 && (
+              <div className="space-y-1 rounded-xl border border-amber-500/30 bg-amber-950/20 p-3 text-amber-200">
+                {browserDiag.warnings.map((w, idx) => (
+                  <p key={idx} className="flex items-start gap-1.5">
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+                    <span>{w}</span>
+                  </p>
+                ))}
+                {Array.isArray(browserDiag.recovery_instructions) &&
+                  browserDiag.recovery_instructions.slice(0, 2).map((step, idx) => (
+                    <p key={`r-${idx}`} className="pl-5 font-mono text-[10px] text-amber-100/85">
+                      {step}
+                    </p>
+                  ))}
+              </div>
+            )}
+          </div>
+        )}
       </GlowCard>
 
       <GlowCard className="p-5">

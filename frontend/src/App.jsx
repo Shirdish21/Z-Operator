@@ -633,7 +633,7 @@ export default function App() {
     }
   };
 
-  const handleRunTask = async (instruction, targetUrl) => {
+  const handleRunTask = async (instruction, targetUrl, browserOptions = {}) => {
     setWorkspaceError("");
     setIsSubmittingTask(true);
     setPendingApproval(null);
@@ -643,7 +643,13 @@ export default function App() {
     try {
       const task = await apiFetch("/api/tasks", {
         method: "POST",
-        body: { instruction, target_url: targetUrl },
+        body: {
+          instruction,
+          target_url: targetUrl,
+          browser_type: browserOptions?.browser_type || "managed",
+          browser_profile_id: browserOptions?.browser_profile_id || null,
+          use_dedicated_edge_fallback: Boolean(browserOptions?.use_dedicated_edge_fallback),
+        },
       });
       setActiveTask(task);
       setActiveView("workspace");
@@ -658,7 +664,7 @@ export default function App() {
     }
   };
 
-  const handleRerunTask = async (taskId) => {
+  const handleRerunTask = async (taskId, overrides = null) => {
     setWorkspaceError("");
     setPendingApproval(null);
     setPendingApprovalStep(null);
@@ -668,6 +674,7 @@ export default function App() {
     try {
       const task = await apiFetch(`/api/tasks/${encodeURIComponent(taskId)}/rerun`, {
         method: "POST",
+        body: overrides || {},
       });
       setActiveTask(task);
       setActiveView("workspace");

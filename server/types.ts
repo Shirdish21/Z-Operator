@@ -402,6 +402,85 @@ export interface PlaybackDiagnosticsRecord {
   console_errors: string[];
 }
 
+export type TaskBrowserType = "managed" | "my_edge";
+
+export type TaskBrowserConnectionStatus =
+  | "pending"
+  | "connected"
+  | "attached_cdp"
+  | "dedicated_fallback"
+  | "disconnected"
+  | "unavailable"
+  | "profile_locked"
+  | "cloud_mode_blocked"
+  | "error";
+
+export interface EdgeProfileInfo {
+  id: string;
+  name: string;
+  directory: string;
+  locked: boolean;
+  lock_files: string[];
+  is_default: boolean;
+}
+
+export interface EdgeCdpProbeResult {
+  reachable: boolean;
+  cdp_url: string;
+  browser: string | null;
+  protocol_version: string | null;
+  user_agent: string | null;
+  ws_endpoint_available: boolean;
+  error: string | null;
+  checked_at: string;
+}
+
+export interface EdgeInstallationInfo {
+  installed: boolean;
+  executable_path: string | null;
+  platform: string;
+  all_detected_browsers: Array<{ name: string; path: string }>;
+}
+
+export interface BrowserDiagnosticsReport {
+  execution_mode: "cloud" | "local";
+  platform: string;
+  configured_browser_runtime: string;
+  edge_installation: EdgeInstallationInfo;
+  edge_cdp: EdgeCdpProbeResult;
+  profiles: EdgeProfileInfo[];
+  profile_user_data_dir: string | null;
+  any_profile_locked: boolean;
+  local_agent: {
+    enabled: boolean;
+    reachable: boolean;
+    url: string | null;
+    edge_detection_supported: boolean;
+    error: string | null;
+  };
+  available_modes: {
+    managed: boolean;
+    my_edge: boolean;
+    my_edge_dedicated_fallback: boolean;
+  };
+  automation_capabilities: {
+    playwright_managed: boolean;
+    cdp_attachment: boolean;
+    persistent_profile_fallback: boolean;
+    manual_takeover: boolean;
+    screenshots: boolean;
+    workspace_api_independent: boolean;
+  };
+  session_continuity: {
+    active_sessions: number;
+    persistent_sessions: number;
+    cdp_attached_sessions: number;
+  };
+  warnings: string[];
+  recovery_instructions: string[];
+  checked_at: string;
+}
+
 export interface TaskRecord {
   id: string;
   owner_id: string;
@@ -420,6 +499,13 @@ export interface TaskRecord {
   current_step_index: number;
   current_url: string | null;
   session_id: string | null;
+  browser_type?: TaskBrowserType;
+  browser_session_id?: string | null;
+  browser_profile_id?: string | null;
+  execution_mode?: "cloud" | "local";
+  browser_connection_status?: TaskBrowserConnectionStatus;
+  browser_status_message?: string | null;
+  browser_use_dedicated_fallback?: boolean;
   max_steps: number;
   manual_takeover: boolean;
   created_at: string;
@@ -472,6 +558,9 @@ export interface BrowserSessionInfo {
   owner_id: string;
   status: "active" | "idle" | "paused" | "manual_takeover" | "closed" | "expired";
   ownership?: "ephemeral_cloud" | "ephemeral_local" | "managed_persistent" | "external_cdp";
+  browser_type?: TaskBrowserType;
+  browser_profile_id?: string | null;
+  browser_connection_status?: TaskBrowserConnectionStatus;
   persistent?: boolean;
   keep_browser_open?: boolean;
   locked?: boolean;

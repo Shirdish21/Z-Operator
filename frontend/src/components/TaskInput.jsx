@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { Play, Globe, Sparkles, Mic } from "lucide-react";
 import GlowCard from "./GlowCard.jsx";
 import VoiceInputPanel from "./VoiceInputPanel.jsx";
+import BrowserSelector from "./BrowserSelector.jsx";
 
 const PRESETS = [
   {
@@ -25,11 +26,20 @@ export default function TaskInput({ onRun, disabled = false }) {
   const [instruction, setInstruction] = useState("");
   const [targetUrl, setTargetUrl] = useState("");
   const [voiceOpen, setVoiceOpen] = useState(false);
+  const [browserType, setBrowserType] = useState("managed");
+  const [browserProfileId, setBrowserProfileId] = useState(null);
+  const [useDedicatedFallback, setUseDedicatedFallback] = useState(false);
+
+  const buildBrowserOptions = () => ({
+    browser_type: browserType,
+    browser_profile_id: browserType === "my_edge" ? browserProfileId : null,
+    use_dedicated_edge_fallback: browserType === "my_edge" ? useDedicatedFallback : false,
+  });
 
   const handleSubmit = (e) => {
     e.preventDefault();
     if (!instruction.trim() || disabled) return;
-    onRun(instruction.trim(), targetUrl.trim() || null);
+    onRun(instruction.trim(), targetUrl.trim() || null, buildBrowserOptions());
   };
 
   return (
@@ -79,9 +89,21 @@ export default function TaskInput({ onRun, disabled = false }) {
           className="w-full resize-none rounded-xl border border-[#525252]/60 bg-[#000000]/60 px-3.5 py-2.5 text-sm text-white placeholder-[#A3A3A3]/50 outline-none transition focus:border-[#3B82F6]"
         />
 
+        <BrowserSelector
+          value={browserType}
+          onChange={setBrowserType}
+          profileId={browserProfileId}
+          onProfileChange={setBrowserProfileId}
+          useDedicatedFallback={useDedicatedFallback}
+          onDedicatedFallbackChange={setUseDedicatedFallback}
+          disabled={disabled}
+        />
+
         <div className="flex flex-wrap items-center justify-between gap-3">
           <p className="text-[11px] text-[#A3A3A3]">
-            Executes in a real headless Chromium session with automatic approval gating on consequential writes.
+            {browserType === "my_edge"
+              ? "Runs in your selected Microsoft Edge environment with manual MFA/SSO handoff support."
+              : "Executes in an isolated managed Playwright browser with automatic approval gating on consequential writes."}
           </p>
           <div className="flex items-center gap-2">
             <button
@@ -117,10 +139,11 @@ export default function TaskInput({ onRun, disabled = false }) {
         onConfirmLaunch={(prompt, url) => {
           setInstruction(prompt);
           if (url) setTargetUrl(url);
-          onRun(prompt, url || null);
+          onRun(prompt, url || null, buildBrowserOptions());
         }}
       />
     </GlowCard>
   );
 }
+
 

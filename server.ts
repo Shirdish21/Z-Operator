@@ -107,6 +107,14 @@ import {
   isBrowserDiagnosticRunning,
   runBrowserDiagnostic,
 } from "./server/browserDiagnostic.ts";
+import {
+  detectEdgeInstallation,
+  getBrowserDiagnosticsReport,
+  inspectEdgeProfiles,
+  normalizeTaskBrowserType,
+  probeEdgeCdpEndpoint,
+  resolveBrowserRoute,
+} from "./server/browserExecutionRouter.ts";
 import { generateAndStoreReports, regenerateReportBuffer } from "./server/reports.ts";
 import {
   classifyAccessStrategy,
@@ -143,6 +151,7 @@ import {
   type IntegrationConfig,
   type InterventionAction,
   type TaskAttemptRecord,
+  type TaskBrowserType,
   type TaskDetail,
   type VerificationRecord,
 } from "./server/types.ts";
@@ -388,11 +397,16 @@ function launchTaskRun(params: {
   allowConcurrentTabs?: boolean;
   initialRecords?: Array<Record<string, unknown>>;
   priorContextNote?: string | null;
+  browserType?: TaskBrowserType;
+  browserProfileId?: string | null;
+  useDedicatedEdgeFallback?: boolean;
 }) {
   const settings = store.getUserSettings(params.ownerId);
   const taskId = crypto.randomUUID();
   const modelName = getConfiguredModel(settings);
   const effectiveTimeoutMs = resolveEffectiveTaskTimeoutMs(settings);
+  const runtimeCfg = getRuntimeConfig();
+  const selectedBrowserType = normalizeTaskBrowserType(params.browserType);
   const task = store.createTask({
     id: taskId,
     ownerId: params.ownerId,
@@ -405,6 +419,11 @@ function launchTaskRun(params: {
     attemptNumber: params.attemptNumber ?? 1,
     attemptHistory: params.attemptHistory ?? [],
     additionalInstructions: params.additionalInstructions ?? [],
+    browserType: selectedBrowserType,
+    browserProfileId: params.browserProfileId ?? null,
+    executionMode: runtimeCfg.executionMode,
+    browserConnectionStatus: "pending",
+    browserUseDedicatedFallback: Boolean(params.useDedicatedEdgeFallback),
   });
 
   const rt = ensureRuntime(taskId, params.ownerId);
@@ -443,6 +462,9 @@ function launchTaskRun(params: {
     attemptNumber: params.attemptNumber ?? 1,
     initialRecords: params.initialRecords ?? [],
     priorContextNote: params.priorContextNote ?? null,
+    browserType: selectedBrowserType,
+    browserProfileId: params.browserProfileId ?? null,
+    useDedicatedEdgeFallback: Boolean(params.useDedicatedEdgeFallback),
   })
     .catch((err) => {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1293,6 +1315,34 @@ async function startServer() {
       explicitTargetUrl = check.normalizedUrl || rawTargetUrl;
     }
 
+    const requestedBrowserType = normalizeTaskBrowserType(
+      req.body?.browser_type ?? req.body?.browserType
+    );
+    const requestedProfileId =
+      typeof req.body?.browser_profile_id === "string" && req.body.browser_profile_id.trim()
+        ? req.body.browser_profile_id.trim().slice(0, 80)
+        : null;
+    const useDedicatedEdgeFallback = Boolean(
+      req.body?.use_dedicated_edge_fallback ?? req.body?.useDedicatedEdgeFallback
+    );
+
+    if (requestedBrowserType === "my_edge") {
+      const routePreview = await resolveBrowserRoute({
+        requestedBrowserType,
+        requestedProfileId,
+        useDedicatedFallback: useDedicatedEdgeFallback,
+      });
+      if (!routePreview.allowed && routePreview.status === "cloud_mode_blocked") {
+        res.status(400).json({
+          detail: routePreview.error || routePreview.message,
+          browser_connection_status: routePreview.status,
+          recovery_instructions: routePreview.recovery_instructions,
+          can_use_dedicated_fallback: routePreview.can_use_dedicated_fallback,
+        });
+        return;
+      }
+    }
+
     await resolveFirebaseAuthForRequest(req).catch(() => null);
 
     const task = launchTaskRun({
@@ -1300,6 +1350,9 @@ async function startServer() {
       instruction,
       explicitTargetUrl,
       originUrl: getOriginUrl(req),
+      browserType: requestedBrowserType,
+      browserProfileId: requestedProfileId,
+      useDedicatedEdgeFallback,
     });
 
     res.status(201).json(task);
@@ -1639,6 +1692,9 @@ async function startServer() {
       allowConcurrentTabs: true,
       initialRecords: Array.isArray(original.extracted_records) ? original.extracted_records : [],
       priorContextNote,
+      browserType: original.browser_type === "my_edge" ? "my_edge" : "managed",
+      browserProfileId: original.browser_profile_id ?? null,
+      useDedicatedEdgeFallback: Boolean(original.browser_use_dedicated_fallback),
     });
 
     return { continuedTask, followUpItem };
@@ -2400,11 +2456,45 @@ async function startServer() {
       });
       return;
     }
+    const requestedBrowserType =
+      req.body?.browser_type !== undefined || req.body?.browserType !== undefined
+        ? normalizeTaskBrowserType(req.body?.browser_type ?? req.body?.browserType)
+        : source.browser_type === "my_edge"
+          ? "my_edge"
+          : "managed";
+    const requestedProfileId =
+      typeof req.body?.browser_profile_id === "string"
+        ? req.body.browser_profile_id.trim().slice(0, 80) || null
+        : source.browser_profile_id ?? null;
+    const useDedicatedEdgeFallback =
+      req.body?.use_dedicated_edge_fallback !== undefined
+        ? Boolean(req.body.use_dedicated_edge_fallback)
+        : Boolean(source.browser_use_dedicated_fallback);
+
+    if (requestedBrowserType === "my_edge") {
+      const routePreview = await resolveBrowserRoute({
+        requestedBrowserType,
+        requestedProfileId,
+        useDedicatedFallback: useDedicatedEdgeFallback,
+      });
+      if (!routePreview.allowed && routePreview.status === "cloud_mode_blocked") {
+        res.status(400).json({
+          detail: routePreview.error || routePreview.message,
+          browser_connection_status: routePreview.status,
+          recovery_instructions: routePreview.recovery_instructions,
+        });
+        return;
+      }
+    }
+
     const task = launchTaskRun({
       ownerId: req.user!.id,
       instruction: source.instruction,
       explicitTargetUrl: source.target_url,
       originUrl: getOriginUrl(req),
+      browserType: requestedBrowserType,
+      browserProfileId: requestedProfileId,
+      useDedicatedEdgeFallback,
     });
     res.status(201).json(task);
   });
@@ -3651,6 +3741,69 @@ async function startServer() {
       cdp_url: cfg.executionMode === "local" ? cfg.browserCdpUrl : null,
       profile_dir: cfg.executionMode === "local" && cfg.persistentBrowser ? cfg.browserProfileDir : null,
       persistent_session: persistentInfo,
+    });
+  });
+
+  app.get("/api/browser/diagnostics", requireAuth, async (_req: AuthenticatedRequest, res) => {
+    try {
+      const report = await getBrowserDiagnosticsReport();
+      res.json(report);
+    } catch (err) {
+      res.status(500).json({
+        detail: err instanceof Error ? err.message : "Failed to collect browser diagnostics.",
+      });
+    }
+  });
+
+  app.post("/api/browser/edge/check", requireAuth, async (req: AuthenticatedRequest, res) => {
+    const cfg = getRuntimeConfig();
+    if (cfg.executionMode === "cloud") {
+      res.json({
+        execution_mode: "cloud",
+        available: false,
+        status: "cloud_mode_blocked",
+        edge_installation: detectEdgeInstallation(),
+        edge_cdp: {
+          reachable: false,
+          cdp_url: cfg.browserCdpUrl,
+          browser: null,
+          protocol_version: null,
+          user_agent: null,
+          ws_endpoint_available: false,
+          error: "Personal Edge checks require Z-Operator Local Mode.",
+          checked_at: new Date().toISOString(),
+        },
+        profiles: [],
+        any_profile_locked: false,
+        can_use_dedicated_fallback: false,
+        message: "My Microsoft Edge is unavailable in Cloud Mode.",
+      });
+      return;
+    }
+
+    const cdpUrlOverride =
+      typeof req.body?.cdp_url === "string" && req.body.cdp_url.trim()
+        ? req.body.cdp_url.trim()
+        : undefined;
+    const edgeInstall = detectEdgeInstallation();
+    const profileInfo = inspectEdgeProfiles();
+    const cdpProbe = await probeEdgeCdpEndpoint(cdpUrlOverride || cfg.browserCdpUrl, 2_000);
+    const route = await resolveBrowserRoute({
+      requestedBrowserType: "my_edge",
+      cdpUrlOverride,
+      useDedicatedFallback: false,
+    });
+    res.json({
+      execution_mode: cfg.executionMode,
+      available: route.allowed,
+      status: route.status,
+      edge_installation: edgeInstall,
+      edge_cdp: cdpProbe,
+      profiles: profileInfo.profiles,
+      any_profile_locked: profileInfo.any_locked,
+      can_use_dedicated_fallback: route.can_use_dedicated_fallback,
+      message: route.message,
+      recovery_instructions: route.recovery_instructions,
     });
   });
 

@@ -30,6 +30,7 @@ import ReportPanel from "../components/ReportPanel.jsx";
 import StatusBadge from "../components/StatusBadge.jsx";
 import GlowCard from "../components/GlowCard.jsx";
 import VoiceMicButton from "../components/VoiceMicButton.jsx";
+import { BrowserTypeBadge } from "../components/BrowserSelector.jsx";
 
 const DEFAULT_TASK_TIMEOUT_MS = 600_000;
 
@@ -355,6 +356,11 @@ export default function WorkspaceView({
             <div className="min-w-0 flex-1 space-y-1.5">
               <div className="flex flex-wrap items-center gap-2">
                 <StatusBadge status={task.status} />
+                <BrowserTypeBadge
+                  browserType={task.browser_type || "managed"}
+                  connectionStatus={task.browser_connection_status}
+                  profileId={task.browser_profile_id}
+                />
                 {isManual && <StatusBadge status="manual_takeover" />}
                 {accessBadge && (
                   <span className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 font-mono text-[10px] ${accessBadge.cls}`}>

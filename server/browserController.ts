@@ -33,7 +33,13 @@ import {
   type ExpectedTargetFingerprint,
   type ResolvedElementSnapshot,
 } from "./domRefValidation.ts";
-import type { BrowserSessionInfo, BrowserTabInfo, TaskTabBinding } from "./types.ts";
+import type {
+  BrowserSessionInfo,
+  BrowserTabInfo,
+  TaskBrowserConnectionStatus,
+  TaskBrowserType,
+  TaskTabBinding,
+} from "./types.ts";
 
 export {
   DomRefMismatchError,
@@ -139,6 +145,9 @@ export interface ManagedBrowserSession {
   activePageIndex: number;
   status: BrowserSessionInfo["status"];
   ownership: BrowserOwnershipMode;
+  browserType: TaskBrowserType;
+  browserProfileId: string | null;
+  browserConnectionStatus: TaskBrowserConnectionStatus;
   persistent: boolean;
   keepBrowserOpen: boolean;
   profileDir: string | null;
@@ -767,8 +776,259 @@ export async function createBrowserSession(options: {
   reuseTaskTab?: boolean;
   preferredPageId?: string | null;
   allowConcurrentTabs?: boolean;
+  browserType?: TaskBrowserType;
+  browserProfileId?: string | null;
+  cdpUrlOverride?: string | null;
+  allowDedicatedFallback?: boolean;
 }): Promise<ManagedBrowserSession> {
   const cfg = getRuntimeConfig();
+  const requestedBrowserType: TaskBrowserType =
+    options.browserType === "my_edge" ? "my_edge" : "managed";
+
+  // Explicit per-task "My Microsoft Edge" routing (never silently falls back to Managed Browser)
+  if (requestedBrowserType === "my_edge") {
+    if (cfg.executionMode === "cloud") {
+      throw new Error(
+        "My Microsoft Edge is unavailable in Cloud Mode. Switch to Local Mode or explicitly choose New Managed Browser."
+      );
+    }
+
+    return withOwnerLock(options.ownerId, async () => {
+      pruneDisconnectedSessions();
+      const blockPrivateNetworks = options.blockPrivateNetworks ?? true;
+      const appPort = options.appPort ?? Number(process.env.PORT || 3000);
+      const idleTtlMs = Math.max(options.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS, DEFAULT_SESSION_TTL_MS);
+
+      const existing = getPersistentSessionForOwner(options.ownerId);
+      const existingMatches =
+        existing &&
+        existing.browserType === "my_edge" &&
+        (options.allowDedicatedFallback
+          ? existing.ownership === "managed_persistent" || existing.ownership === "external_cdp"
+          : existing.ownership === "external_cdp");
+
+      if (existing && existingMatches) {
+        if (
+          !options.allowConcurrentTabs &&
+          existing.activeTaskId &&
+          existing.activeTaskId !== options.taskId
+        ) {
+          throw new BrowserLockError(
+            `My Microsoft Edge is currently in use by task ${existing.activeTaskId.slice(0, 8)}. Wait for it to finish or cancel it before starting another task.`,
+            existing.id,
+            existing.activeTaskId
+          );
+        }
+
+        const livePages = syncSessionPages(existing);
+        let assignedPage: Page | null = null;
+        let recoveredFromClosedTab = false;
+
+        if (options.taskId && (options.reuseTaskTab || options.preferredPageId)) {
+          const prevBinding = existing.taskTabBindings.get(options.taskId);
+          const targetPageId = options.preferredPageId || prevBinding?.page_id || null;
+          if (targetPageId) {
+            const candidate = existing.pageById.get(targetPageId);
+            if (candidate && !candidate.isClosed()) {
+              const lockHolder = existing.tabLocks.get(targetPageId);
+              if (lockHolder && lockHolder !== options.taskId) {
+                throw new BrowserLockError(
+                  `Tab ${targetPageId.slice(0, 8)} is currently locked by task ${lockHolder.slice(0, 8)}.`,
+                  existing.id,
+                  lockHolder
+                );
+              }
+              assignedPage = candidate;
+            } else {
+              recoveredFromClosedTab = true;
+            }
+          }
+        }
+
+        if (!assignedPage) {
+          if (options.taskId) {
+            existing.suppressAutoTrackCount++;
+            try {
+              assignedPage = await existing.context.newPage();
+            } finally {
+              existing.suppressAutoTrackCount = Math.max(0, existing.suppressAutoTrackCount - 1);
+            }
+            existing.pages.push(assignedPage);
+            ensurePageId(existing, assignedPage);
+            attachPageListeners(existing, assignedPage);
+          } else if (livePages.length === 0) {
+            assignedPage = await existing.context.newPage();
+            existing.pages = [assignedPage];
+            ensurePageId(existing, assignedPage);
+            attachPageListeners(existing, assignedPage);
+          } else {
+            assignedPage = livePages[existing.activePageIndex] || livePages[0];
+          }
+        }
+
+        existing.activePageIndex = Math.max(0, existing.pages.indexOf(assignedPage));
+        existing.blockPrivateNetworks = blockPrivateNetworks;
+        existing.appPort = appPort;
+        existing.idleTtlMs = idleTtlMs;
+        resetPerTaskBuffers(existing, options.taskId);
+        if (options.taskId) {
+          const pageId = ensurePageId(existing, assignedPage);
+          existing.tabLocks.set(pageId, options.taskId);
+          existing.taskTabBindings.set(options.taskId, {
+            task_id: options.taskId,
+            session_id: existing.id,
+            browser_context_id: existing.contextId,
+            page_id: pageId,
+            tab_index: existing.activePageIndex,
+            url: assignedPage.url(),
+            title: await readTitleWithTimeout(assignedPage, 800),
+            status: recoveredFromClosedTab ? "recovered" : "active",
+            recovered_from_closed_tab: recoveredFromClosedTab || undefined,
+            updated_at: new Date().toISOString(),
+          });
+        }
+        touchSession(existing);
+        return existing;
+      }
+
+      let browser: Browser | null = null;
+      let context: BrowserContext;
+      let page: Page;
+      let ownership: BrowserOwnershipMode;
+      let profileDir: string | null = null;
+      let cdpUrl: string | null = null;
+      let routeHandler: ((route: Route) => Promise<void>) | undefined;
+      let connectionStatus: TaskBrowserConnectionStatus = "attached_cdp";
+
+      if (!options.allowDedicatedFallback) {
+        const connected = await connectExternalConfiguredBrowser({
+          cdpUrl: options.cdpUrlOverride || cfg.browserCdpUrl,
+          timeoutMs: options.launchTimeoutMs ?? 15_000,
+        });
+        browser = connected.browser;
+        context = connected.context;
+        page = connected.page;
+        ownership = "external_cdp";
+        cdpUrl = connected.cdpUrl;
+        connectionStatus = "attached_cdp";
+      } else {
+        const launched = await launchPersistentConfiguredContext({
+          profileDir: cfg.browserProfileDir,
+          timeoutMs: options.launchTimeoutMs ?? 30_000,
+        });
+        browser = launched.browser;
+        context = launched.context;
+        page = launched.page;
+        ownership = "managed_persistent";
+        profileDir = launched.profileDir;
+        connectionStatus = "dedicated_fallback";
+      }
+
+      try {
+        routeHandler = await installSsrfRouteGuard(context, blockPrivateNetworks, appPort);
+      } catch (setupErr) {
+        if (ownership === "managed_persistent") {
+          await context.close().catch(() => {});
+        } else if (browser) {
+          await browser.close().catch(() => {});
+        }
+        throw setupErr;
+      }
+
+      const id = crypto.randomUUID();
+      const contextId = crypto.randomUUID();
+      const now = new Date().toISOString();
+      const existingPages = context.pages().filter((p) => !p.isClosed());
+      const trackedPages = existingPages.length > 0 ? existingPages : [page];
+      let activePage = page;
+      if (ownership === "external_cdp" && options.taskId) {
+        try {
+          activePage = await context.newPage();
+          trackedPages.push(activePage);
+        } catch {
+          activePage = page;
+        }
+      }
+
+      const session: ManagedBrowserSession = {
+        id,
+        contextId,
+        taskId: options.taskId,
+        ownerId: options.ownerId,
+        browser,
+        context,
+        pages: trackedPages,
+        pageIds: new WeakMap<Page, string>(),
+        pageById: new Map<string, Page>(),
+        taskTabBindings: new Map<string, TaskTabBinding>(),
+        tabLocks: new Map<string, string>(),
+        activePageIndex: Math.max(0, trackedPages.indexOf(activePage)),
+        status: options.taskId ? "active" : "idle",
+        ownership,
+        browserType: "my_edge",
+        browserProfileId:
+          options.browserProfileId ??
+          (connectionStatus === "dedicated_fallback" ? "zop-dedicated-edge" : null),
+        browserConnectionStatus: connectionStatus,
+        persistent: true,
+        keepBrowserOpen: true,
+        profileDir,
+        cdpUrl,
+        activeTaskId: options.taskId,
+        lockAcquiredAt: options.taskId ? now : null,
+        lastError: null,
+        disconnectedByUser: false,
+        routeHandler,
+        browserVersion: browser
+          ? browser.version()
+          : "Microsoft Edge (persistent dedicated profile)",
+        createdAt: now,
+        lastActivityAt: now,
+        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+        idleTtlMs,
+        blockPrivateNetworks,
+        appPort,
+        visitedUrls: new Set<string>(),
+        suppressAutoTrackCount: 0,
+        consoleErrors: [],
+        networkErrors: [],
+        lastHttpStatus: null,
+        activeDialogs: [],
+        trackedDownloads: [],
+        observationSeq: 0,
+        lastObservation: null,
+        refDebugLogs: [],
+        previewInFlight: null,
+      };
+
+      for (const p of trackedPages) {
+        ensurePageId(session, p);
+        attachPageListeners(session, p);
+      }
+      if (options.taskId) {
+        const assignedPageId = ensurePageId(session, activePage);
+        session.tabLocks.set(assignedPageId, options.taskId);
+        session.taskTabBindings.set(options.taskId, {
+          task_id: options.taskId,
+          session_id: id,
+          browser_context_id: contextId,
+          page_id: assignedPageId,
+          tab_index: session.activePageIndex,
+          url: activePage.url(),
+          title: "",
+          status: "active",
+          updated_at: now,
+        });
+      }
+      wireSessionLifecycleEvents(session);
+      touchSession(session);
+      sessions.set(id, session);
+      persistentSessionByOwner.set(options.ownerId, id);
+      return session;
+    });
+  }
+
+  // ---- Option B: New Managed Browser (isolated Playwright session; never hijacks personal Edge CDP) ----
   const usePersistent =
     cfg.executionMode === "local" && cfg.persistentBrowser && !options.forceEphemeral;
 
@@ -779,7 +1039,11 @@ export async function createBrowserSession(options: {
       const appPort = options.appPort ?? Number(process.env.PORT || 3000);
       const idleTtlMs = Math.max(options.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS, DEFAULT_SESSION_TTL_MS);
 
-      const existing = getPersistentSessionForOwner(options.ownerId);
+      const existingRaw = getPersistentSessionForOwner(options.ownerId);
+      const existing =
+        existingRaw && existingRaw.browserType === "managed" && existingRaw.ownership !== "external_cdp"
+          ? existingRaw
+          : null;
       if (existing) {
         // Default strict single-active-task lock unless explicitly running concurrent tasks in separate tabs
         if (
@@ -880,7 +1144,7 @@ export async function createBrowserSession(options: {
       let cdpUrl: string | null = null;
       let routeHandler: ((route: Route) => Promise<void>) | undefined;
 
-      if (cfg.browserCdpEnabled) {
+      if (cfg.browserCdpEnabled && requestedBrowserType !== "managed") {
         const connected = await connectExternalConfiguredBrowser({
           cdpUrl: cfg.browserCdpUrl,
           timeoutMs: options.launchTimeoutMs ?? 15_000,
@@ -934,6 +1198,9 @@ export async function createBrowserSession(options: {
         activePageIndex: Math.max(0, trackedPages.indexOf(page)),
         status: options.taskId ? "active" : "idle",
         ownership,
+        browserType: "managed",
+        browserProfileId: options.browserProfileId ?? null,
+        browserConnectionStatus: "connected",
         persistent: true,
         keepBrowserOpen: options.keepBrowserOpen ?? true,
         profileDir,
@@ -1050,6 +1317,9 @@ export async function createBrowserSession(options: {
     activePageIndex: 0,
     status: "active",
     ownership: cfg.executionMode === "cloud" ? "ephemeral_cloud" : "ephemeral_local",
+    browserType: "managed",
+    browserProfileId: null,
+    browserConnectionStatus: "connected",
     persistent: false,
     keepBrowserOpen: false,
     profileDir: null,
@@ -1160,6 +1430,9 @@ export async function listBrowserSessionsForOwner(
       owner_id: session.ownerId,
       status: session.status,
       ownership: session.ownership,
+      browser_type: session.browserType,
+      browser_profile_id: session.browserProfileId,
+      browser_connection_status: session.browserConnectionStatus,
       persistent: session.persistent,
       keep_browser_open: session.keepBrowserOpen,
       locked: Boolean(session.activeTaskId),
@@ -1177,6 +1450,29 @@ export async function listBrowserSessionsForOwner(
     });
   }
   return result;
+}
+
+export function listAllActiveBrowserSessionStats(): {
+  active_sessions: number;
+  persistent_sessions: number;
+  cdp_attached_sessions: number;
+} {
+  pruneDisconnectedSessions();
+  let active = 0;
+  let persistent = 0;
+  let cdp = 0;
+  for (const s of sessions.values()) {
+    if (s.status !== "closed" && s.status !== "expired") {
+      active++;
+      if (s.persistent) persistent++;
+      if (s.ownership === "external_cdp") cdp++;
+    }
+  }
+  return {
+    active_sessions: active,
+    persistent_sessions: persistent,
+    cdp_attached_sessions: cdp,
+  };
 }
 
 /**
@@ -1386,6 +1682,9 @@ export async function reconnectPersistentBrowser(options: {
       activePageIndex: Math.max(0, trackedPages.indexOf(launched.page)),
       status: "idle",
       ownership: "managed_persistent",
+      browserType: "managed",
+      browserProfileId: null,
+      browserConnectionStatus: "connected",
       persistent: true,
       keepBrowserOpen: true,
       profileDir: launched.profileDir,
@@ -1482,6 +1781,9 @@ export async function connectExternalEdgeCdp(options: {
       activePageIndex: Math.max(0, trackedPages.indexOf(connected.page)),
       status: "idle",
       ownership: "external_cdp",
+      browserType: "my_edge",
+      browserProfileId: null,
+      browserConnectionStatus: "attached_cdp",
       persistent: true,
       keepBrowserOpen: true,
       profileDir: null,

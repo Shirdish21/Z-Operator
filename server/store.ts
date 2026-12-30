@@ -40,6 +40,8 @@ import {
   type StepRecord,
   type StepStatus,
   type TaskAttemptRecord,
+  type TaskBrowserConnectionStatus,
+  type TaskBrowserType,
   type TaskRecord,
   type TaskScreenshotMeta,
   type TaskStatus,
@@ -168,6 +170,13 @@ db.exec(`
     pending_intervention_json TEXT,
     intervention_history_json TEXT,
     auth_handoff_json TEXT,
+    browser_type TEXT NOT NULL DEFAULT 'managed',
+    browser_session_id TEXT,
+    browser_profile_id TEXT,
+    execution_mode TEXT,
+    browser_connection_status TEXT,
+    browser_status_message TEXT,
+    browser_use_dedicated_fallback INTEGER NOT NULL DEFAULT 0,
     verification_json TEXT
   );
 
@@ -396,6 +405,27 @@ if (!existingTaskCols.includes("assigned_tab_json")) {
 }
 if (!existingTaskCols.includes("playback_diagnostics_json")) {
   db.exec("ALTER TABLE tasks ADD COLUMN playback_diagnostics_json TEXT");
+}
+if (!existingTaskCols.includes("browser_type")) {
+  db.exec("ALTER TABLE tasks ADD COLUMN browser_type TEXT NOT NULL DEFAULT 'managed'");
+}
+if (!existingTaskCols.includes("browser_session_id")) {
+  db.exec("ALTER TABLE tasks ADD COLUMN browser_session_id TEXT");
+}
+if (!existingTaskCols.includes("browser_profile_id")) {
+  db.exec("ALTER TABLE tasks ADD COLUMN browser_profile_id TEXT");
+}
+if (!existingTaskCols.includes("execution_mode")) {
+  db.exec("ALTER TABLE tasks ADD COLUMN execution_mode TEXT");
+}
+if (!existingTaskCols.includes("browser_connection_status")) {
+  db.exec("ALTER TABLE tasks ADD COLUMN browser_connection_status TEXT");
+}
+if (!existingTaskCols.includes("browser_status_message")) {
+  db.exec("ALTER TABLE tasks ADD COLUMN browser_status_message TEXT");
+}
+if (!existingTaskCols.includes("browser_use_dedicated_fallback")) {
+  db.exec("ALTER TABLE tasks ADD COLUMN browser_use_dedicated_fallback INTEGER NOT NULL DEFAULT 0");
 }
 
 const existingUserCols = (
@@ -1310,6 +1340,15 @@ function deserializeTask(row: Record<string, unknown>): TaskRecord {
     current_step_index: Number(row.current_step_index ?? 0),
     current_url: row.current_url ? String(row.current_url) : null,
     session_id: row.session_id ? String(row.session_id) : null,
+    browser_type: row.browser_type === "my_edge" ? ("my_edge" as TaskBrowserType) : ("managed" as TaskBrowserType),
+    browser_session_id: row.browser_session_id ? String(row.browser_session_id) : null,
+    browser_profile_id: row.browser_profile_id ? String(row.browser_profile_id) : null,
+    execution_mode: row.execution_mode === "local" ? "local" : row.execution_mode === "cloud" ? "cloud" : undefined,
+    browser_connection_status: row.browser_connection_status
+      ? (String(row.browser_connection_status) as TaskBrowserConnectionStatus)
+      : undefined,
+    browser_status_message: row.browser_status_message ? String(row.browser_status_message) : null,
+    browser_use_dedicated_fallback: Boolean(row.browser_use_dedicated_fallback),
     max_steps: Number(row.max_steps ?? 15),
     manual_takeover: Boolean(row.manual_takeover),
     created_at: String(row.created_at),
@@ -1367,6 +1406,12 @@ export function createTask(params: {
   attemptHistory?: TaskRecord["attempt_history"];
   additionalInstructions?: AdditionalInstructionItem[];
   assignedTab?: TaskRecord["assigned_tab"];
+  browserType?: TaskBrowserType;
+  browserProfileId?: string | null;
+  executionMode?: "cloud" | "local";
+  browserConnectionStatus?: TaskBrowserConnectionStatus;
+  browserStatusMessage?: string | null;
+  browserUseDedicatedFallback?: boolean;
 }): TaskRecord {
   const now = utcNowIso();
   const task: TaskRecord = {
@@ -1412,27 +1457,32 @@ export function createTask(params: {
     attempt_history: params.attemptHistory ?? [],
     assigned_tab: params.assignedTab ?? null,
     playback_diagnostics: null,
+    browser_type: params.browserType === "my_edge" ? "my_edge" : "managed",
+    browser_session_id: null,
+    browser_profile_id: params.browserProfileId ?? null,
+    execution_mode: params.executionMode,
+    browser_connection_status: params.browserConnectionStatus ?? "pending",
+    browser_status_message: params.browserStatusMessage ?? null,
+    browser_use_dedicated_fallback: Boolean(params.browserUseDedicatedFallback),
   };
 
   createOrMigrateTask(task);
-  if (
-    params.parentTaskId ||
-    (params.attemptNumber && params.attemptNumber > 1) ||
-    (params.attemptHistory && params.attemptHistory.length > 0) ||
-    params.assignedTab
-  ) {
-    return updateTask(
-      task.id,
-      {
-        parent_task_id: params.parentTaskId ?? null,
-        attempt_number: params.attemptNumber ?? 1,
-        attempt_history: params.attemptHistory ?? [],
-        assigned_tab: params.assignedTab ?? null,
-      },
-      true
-    );
-  }
-  return task;
+  return updateTask(
+    task.id,
+    {
+      parent_task_id: params.parentTaskId ?? null,
+      attempt_number: params.attemptNumber ?? 1,
+      attempt_history: params.attemptHistory ?? [],
+      assigned_tab: params.assignedTab ?? null,
+      browser_type: task.browser_type,
+      browser_profile_id: task.browser_profile_id,
+      execution_mode: task.execution_mode,
+      browser_connection_status: task.browser_connection_status,
+      browser_status_message: task.browser_status_message,
+      browser_use_dedicated_fallback: task.browser_use_dedicated_fallback,
+    },
+    true
+  );
 }
 
 export function updateTask(
@@ -1515,7 +1565,14 @@ export function updateTask(
       attempt_history_json = ?,
       assigned_tab_json = ?,
       playback_diagnostics_json = ?,
-      auth_handoff_json = ?
+      auth_handoff_json = ?,
+      browser_type = ?,
+      browser_session_id = ?,
+      browser_profile_id = ?,
+      execution_mode = ?,
+      browser_connection_status = ?,
+      browser_status_message = ?,
+      browser_use_dedicated_fallback = ?
     WHERE id = ?
   `);
 
@@ -1558,6 +1615,13 @@ export function updateTask(
     updated.assigned_tab ? JSON.stringify(updated.assigned_tab) : null,
     updated.playback_diagnostics ? JSON.stringify(updated.playback_diagnostics) : null,
     updated.auth_handoff ? JSON.stringify(updated.auth_handoff) : null,
+    updated.browser_type === "my_edge" ? "my_edge" : "managed",
+    updated.browser_session_id ?? null,
+    updated.browser_profile_id ?? null,
+    updated.execution_mode ?? null,
+    updated.browser_connection_status ?? null,
+    updated.browser_status_message ?? null,
+    updated.browser_use_dedicated_fallback ? 1 : 0,
     taskId
   );
 
