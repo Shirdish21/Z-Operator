@@ -79,7 +79,13 @@ export default function App() {
   const [workspaceError, setWorkspaceError] = useState("");
   const [accessNotice, setAccessNotice] = useState(null);
   const [preferredSessionId, setPreferredSessionId] = useState(null);
+  const [screenshotSyncSummary, setScreenshotSyncSummary] = useState(null);
   const wsRef = useRef(null);
+  const wsReconnectTimerRef = useRef(null);
+  const wsReconnectAttemptRef = useRef(0);
+  const wsManualCloseRef = useRef(false);
+  const activeTaskIdRef = useRef(null);
+  const activeTaskStatusRef = useRef(null);
   const firebaseUidRef = useRef(null);
   const isManualAuthRef = useRef(false);
 
@@ -87,7 +93,17 @@ export default function App() {
     firebaseUidRef.current = firebaseUser?.uid || null;
   }, [firebaseUser]);
 
+  useEffect(() => {
+    activeTaskIdRef.current = activeTask?.id || null;
+    activeTaskStatusRef.current = activeTask?.status || null;
+  }, [activeTask?.id, activeTask?.status]);
+
   const resetAccountWorkspaceState = useCallback(() => {
+    wsManualCloseRef.current = true;
+    if (wsReconnectTimerRef.current) {
+      clearTimeout(wsReconnectTimerRef.current);
+      wsReconnectTimerRef.current = null;
+    }
     if (wsRef.current) {
       try {
         wsRef.current.close();
@@ -103,6 +119,7 @@ export default function App() {
     setPendingApproval(null);
     setPendingApprovalStep(null);
     setPreferredSessionId(null);
+    setScreenshotSyncSummary(null);
     setWorkspaceError("");
   }, []);
 
@@ -120,6 +137,11 @@ export default function App() {
   }, []);
 
   const closeSocket = useCallback(() => {
+    wsManualCloseRef.current = true;
+    if (wsReconnectTimerRef.current) {
+      clearTimeout(wsReconnectTimerRef.current);
+      wsReconnectTimerRef.current = null;
+    }
     if (wsRef.current) {
       try {
         wsRef.current.close();
@@ -131,16 +153,40 @@ export default function App() {
   }, []);
 
   const connectWebSocket = useCallback(
-    (taskId) => {
+    (taskId, isReconnect = false) => {
       closeSocket();
       const token = getAuthToken();
       if (!taskId || !token) return;
 
+      wsManualCloseRef.current = false;
       const ws = new WebSocket(buildTaskWsUrl(taskId));
       wsRef.current = ws;
 
       ws.onopen = () => {
+        wsReconnectAttemptRef.current = 0;
         ws.send(JSON.stringify({ type: "auth", token }));
+        if (isReconnect) {
+          ws.send(JSON.stringify({ type: "sync_state" }));
+        }
+      };
+
+      ws.onclose = (evt) => {
+        if (wsRef.current !== ws) return;
+        wsRef.current = null;
+        if (wsManualCloseRef.current) return;
+        if (evt.code === 4001 || evt.code === 4003) return;
+        const st = activeTaskStatusRef.current;
+        if (["completed", "partial", "blocked", "failed", "cancelled"].includes(st || "")) return;
+        if (activeTaskIdRef.current !== taskId) return;
+        const attempt = wsReconnectAttemptRef.current;
+        wsReconnectAttemptRef.current = Math.min(attempt + 1, 6);
+        const delayMs = Math.min(15_000, 1_000 * Math.pow(2, attempt));
+        wsReconnectTimerRef.current = setTimeout(() => {
+          wsReconnectTimerRef.current = null;
+          if (!wsManualCloseRef.current && activeTaskIdRef.current === taskId) {
+            connectWebSocket(taskId, true);
+          }
+        }, delayMs);
       };
 
       const syncTaskFromServer = async () => {
@@ -256,7 +302,17 @@ export default function App() {
                 prev ? { ...prev, additional_instructions: msg.additional_instructions } : prev
               );
             }
-            void pushTaskSnapshotToCloud(taskId);
+            // Conserve Firestore write quota: only snapshot on terminal instruction states
+            const itemStatus = msg.item?.status;
+            if (itemStatus === "applied" || itemStatus === "blocked") {
+              void pushTaskSnapshotToCloud(taskId);
+            }
+          } else if (msg.type === "screenshot_sync_status" && msg.summary) {
+            setScreenshotSyncSummary(msg.summary);
+          } else if (msg.type === "instruction_ack") {
+            if (msg.task) {
+              setActiveTask(msg.task);
+            }
           } else if (msg.type === "task_tab_updated" && msg.assigned_tab) {
             setActiveTask((prev) =>
               prev && prev.id === (msg.task_id || taskId)
@@ -698,13 +754,18 @@ export default function App() {
     }
   };
 
-  const handleSendAdditionalInstruction = async (text) => {
+  const handleSendAdditionalInstruction = async (text, clientRequestId = null) => {
     if (!activeTask) return null;
+    const reqId =
+      clientRequestId ||
+      (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
     const res = await apiFetch(
       `/api/tasks/${encodeURIComponent(activeTask.id)}/additional-instructions`,
       {
         method: "POST",
-        body: { instruction: text },
+        body: { instruction: text, client_request_id: reqId },
       }
     );
     if (res?.continued && res?.task) {
@@ -713,15 +774,15 @@ export default function App() {
       setTaskReports([]);
       setWorkspaceError("");
       connectTaskSocket(res.task.id);
+      if (firebaseUidRef.current) {
+        void pushTaskSnapshotToCloud(res.task.id);
+      }
     } else if (res?.task) {
       setActiveTask(res.task);
     } else if (Array.isArray(res?.additional_instructions)) {
       setActiveTask((prev) =>
         prev ? { ...prev, additional_instructions: res.additional_instructions } : prev
       );
-    }
-    if (firebaseUidRef.current) {
-      void pushTaskSnapshotToCloud(res?.task?.id || activeTask.id);
     }
     return res;
   };
@@ -1030,6 +1091,7 @@ export default function App() {
               onRunPlaybackCheck={handleRunPlaybackCheck}
               accessNotice={accessNotice}
               cloudSyncStatus={cloudSyncStatus}
+              screenshotSyncSummary={screenshotSyncSummary}
               onStartGoogleHandoff={async () => {
                 await signInWithGoogle();
               }}

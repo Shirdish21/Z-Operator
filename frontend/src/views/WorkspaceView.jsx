@@ -75,6 +75,7 @@ export default function WorkspaceView({
   onRunPlaybackCheck,
   accessNotice = null,
   cloudSyncStatus = "local_only",
+  screenshotSyncSummary = null,
   onStartGoogleHandoff,
 }) {
   const isTerminal = Boolean(
@@ -157,22 +158,22 @@ export default function WorkspaceView({
     setExtraError("");
     setExtraFeedback("");
     try {
-      const res = await onSendAdditionalInstruction(cleaned);
+      const reqId =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID()
+          : `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      const res = await onSendAdditionalInstruction(cleaned, reqId);
       setExtraInstruction("");
       if (res?.continued) {
         setExtraFeedback(
-          `Created continuation attempt #${res.task?.attempt_number || 2} preserving previous task history.`
+          `Executing immediately in continuation attempt #${res.task?.attempt_number || 2}.`
         );
-      } else if (res?.blocked_by_security) {
-        setExtraError(
-          `Instruction saved, but auto-resume stayed blocked: ${res.reason || "Complete required security/human check first."}`
-        );
-      } else if (res?.auto_resumed) {
-        setExtraFeedback("Instruction received → Agent resuming automatically.");
-      } else if (res?.reconnection_required) {
-        setExtraFeedback("Instruction saved. Task session is inactive — use Continue Task or Rerun to run it.");
+      } else if (res?.duplicate) {
+        setExtraFeedback("Instruction already received.");
+      } else if (res?.auto_resumed || res?.instant_execution) {
+        setExtraFeedback("Instruction received → Executing immediately.");
       } else {
-        setExtraFeedback("Instruction received and queued for the active agent.");
+        setExtraFeedback("Instruction received and processing immediately.");
       }
       setTimeout(() => setExtraFeedback(""), 4500);
     } catch (err) {
@@ -208,10 +209,7 @@ export default function WorkspaceView({
     }
   };
 
-  const canAcceptAdditional = Boolean(
-    task &&
-      (isInFlight || task.status === "completed" || task.status === "partial")
-  );
+  const canAcceptAdditional = Boolean(task);
   const showsPlaybackButton = Boolean(
     task &&
       (task.playback_diagnostics ||
@@ -219,6 +217,7 @@ export default function WorkspaceView({
   );
   const INSTRUCTION_STATUS_META = {
     received: { label: "Received", cls: "border-[#525252]/70 bg-[#171717] text-[#D4D4D4]" },
+    queued: { label: "Queued", cls: "border-indigo-500/50 bg-indigo-500/15 text-indigo-200" },
     resuming: { label: "Resuming", cls: "border-blue-500/50 bg-blue-500/15 text-blue-200" },
     processing: { label: "Processing", cls: "border-sky-500/50 bg-sky-500/15 text-sky-200" },
     executing: { label: "Executing", cls: "border-amber-500/50 bg-amber-500/15 text-amber-200" },
@@ -249,23 +248,53 @@ export default function WorkspaceView({
     return () => {
       cancelled = true;
     };
-  }, [task?.id, task?.status, steps.length, cloudSyncStatus]);
+  }, [
+    task?.id,
+    task?.status,
+    steps.length,
+    cloudSyncStatus,
+    screenshotSyncSummary?.synced,
+    screenshotSyncSummary?.quota_exceeded,
+    screenshotSyncSummary?.failed,
+  ]);
 
-  const handleSyncTaskScreenshots = async () => {
+  const effectiveQueueState =
+    screenshotSyncSummary?.queue_state || taskShotsMeta?.queue_state || null;
+  const isDailyQuotaPaused = Boolean(
+    effectiveQueueState?.paused &&
+      effectiveQueueState?.error_category === "daily_quota_exhausted"
+  );
+
+  const handleSyncTaskScreenshots = async (probe = false) => {
     if (!task?.id || shotSyncBusy) return;
+    if (isDailyQuotaPaused && !probe) {
+      setShotSyncMessage("");
+      setShotSyncError(
+        "Cloud synchronization paused — Firestore daily quota exhausted. All screenshots are safely retained locally."
+      );
+      return;
+    }
     setShotSyncBusy(true);
     setShotSyncError("");
     setShotSyncMessage("");
     try {
       const res = await apiFetch("/api/screenshots/migrate", {
         method: "POST",
-        body: { force: false },
+        body: { force: false, probe },
       });
       const refreshed = await apiFetch(`/api/tasks/${encodeURIComponent(task.id)}/screenshots`);
       setTaskShotsMeta(refreshed);
-      if (res?.halted_reason || (res?.failed || 0) > 0) {
+      if (res?.blocked_by_quota || (res?.paused && res?.error_category === "daily_quota_exhausted")) {
+        setShotSyncError(
+          "Cloud synchronization paused — Firestore daily quota exhausted. All screenshots are safely retained locally."
+        );
+      } else if (res?.halted_reason || (res?.failed || 0) > 0) {
         setShotSyncError(
           res?.halted_reason || `${res.failed} screenshot(s) failed to sync to Cloud Firestore.`
+        );
+      } else if ((res?.deferred_backoff || 0) > 0 && (res?.migrated || 0) === 0) {
+        setShotSyncMessage(
+          `Sync paused briefly due to backoff for ${res.deferred_backoff} screenshot(s). All images are safely saved locally.`
         );
       } else {
         setShotSyncMessage(
@@ -856,60 +885,100 @@ export default function WorkspaceView({
         const items = taskShotsMeta?.screenshots || [];
         const totalShots = items.length || steps.filter((s) => s.screenshot_path).length;
         const syncedShots = items.filter((i) => i.cloud_status === "synced").length;
-        const failedShots = items.filter(
-          (i) => i.cloud_status === "failed" || i.cloud_status === "quota_exceeded"
-        );
-        const pendingShots = items.filter(
-          (i) => i.cloud_status === "pending" || i.cloud_status === "local_only" || i.cloud_status === "uploading"
-        ).length;
+        const quotaShots = items.filter((i) => i.cloud_status === "quota_exceeded");
+        const failedShots = items.filter((i) => i.cloud_status === "failed");
+        const pendingShots = items.filter((i) => i.cloud_status === "pending").length;
+        const uploadingShots = items.filter((i) => i.cloud_status === "uploading").length;
+        const localOnlyShots = items.filter((i) => i.cloud_status === "local_only").length;
         const totalChunks = items.reduce((acc, i) => acc + (i.cloud_chunk_count || 0), 0);
-        const allSynced = totalShots > 0 && syncedShots === totalShots && failedShots.length === 0;
+        const allSynced =
+          totalShots > 0 &&
+          syncedShots === totalShots &&
+          failedShots.length === 0 &&
+          quotaShots.length === 0;
+        const hasIssue = failedShots.length > 0 || quotaShots.length > 0 || isDailyQuotaPaused;
+        const resetLabel = effectiveQueueState?.resume_after
+          ? new Date(effectiveQueueState.resume_after).toLocaleString()
+          : "midnight Pacific";
 
         return (
           <GlowCard className="px-4 py-3">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <div className="flex flex-wrap items-center gap-2">
-                {failedShots.length > 0 ? (
-                  <CloudOff className="h-4 w-4 text-rose-400" />
+                {hasIssue ? (
+                  <CloudOff className={`h-4 w-4 ${isDailyQuotaPaused || quotaShots.length > 0 ? "text-amber-400" : "text-rose-400"}`} />
                 ) : (
                   <Cloud className={`h-4 w-4 ${allSynced ? "text-emerald-400" : "text-[#93C5FD]"}`} />
                 )}
                 <span className="font-semibold text-white">Cloud Screenshot Storage</span>
                 <span className="font-mono text-[11px] text-[#A3A3A3]">
-                  {syncedShots}/{totalShots} synced to Firestore
+                  {syncedShots}/{totalShots} synced
                   {totalChunks > 0 ? ` (${totalChunks} chunk${totalChunks === 1 ? "" : "s"})` : ""}
                 </span>
+                {uploadingShots > 0 && (
+                  <span className="font-mono text-[11px] text-sky-300">
+                    • {uploadingShots} uploading
+                  </span>
+                )}
+                {pendingShots > 0 && (
+                  <span className="font-mono text-[11px] text-indigo-300">
+                    • {pendingShots} pending
+                  </span>
+                )}
+                {localOnlyShots > 0 && (
+                  <span className="font-mono text-[11px] text-[#D4D4D4]">
+                    • {localOnlyShots} locally saved
+                  </span>
+                )}
+                {quotaShots.length > 0 && (
+                  <span className="font-mono text-[11px] text-amber-300">
+                    • {quotaShots.length} quota exceeded
+                  </span>
+                )}
                 {failedShots.length > 0 && (
                   <span className="font-mono text-[11px] text-rose-300">
                     • {failedShots.length} failed
                   </span>
                 )}
-                {pendingShots > 0 && (
-                  <span className="font-mono text-[11px] text-amber-300">
-                    • {pendingShots} pending/local
-                  </span>
+              </div>
+              <div className="flex items-center gap-2">
+                {isDailyQuotaPaused && (
+                  <button
+                    type="button"
+                    disabled={shotSyncBusy}
+                    onClick={() => handleSyncTaskScreenshots(true)}
+                    className="btn-secondary px-3 py-1 text-[11px] font-medium disabled:opacity-50"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${shotSyncBusy ? "animate-spin" : ""}`} />
+                    {shotSyncBusy ? "Checking..." : "Check Quota"}
+                  </button>
+                )}
+                {(!allSynced || !taskShotsMeta?.firebase_session_active) && !isDailyQuotaPaused && (
+                  <button
+                    type="button"
+                    disabled={shotSyncBusy}
+                    onClick={() => handleSyncTaskScreenshots(false)}
+                    className="btn-secondary px-3 py-1 text-[11px] font-medium disabled:opacity-50"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${shotSyncBusy ? "animate-spin" : ""}`} />
+                    {shotSyncBusy
+                      ? "Syncing..."
+                      : failedShots.length > 0 || quotaShots.length > 0
+                        ? "Retry Failed Sync"
+                        : "Sync to Firestore"}
+                  </button>
                 )}
               </div>
-              {(!allSynced || !taskShotsMeta?.firebase_session_active) && (
-                <button
-                  type="button"
-                  disabled={shotSyncBusy}
-                  onClick={handleSyncTaskScreenshots}
-                  className="btn-secondary px-3 py-1 text-[11px] font-medium disabled:opacity-50"
-                >
-                  <RefreshCw className={`h-3 w-3 ${shotSyncBusy ? "animate-spin" : ""}`} />
-                  {shotSyncBusy
-                    ? "Syncing..."
-                    : failedShots.length > 0
-                      ? "Retry Failed Sync"
-                      : "Sync to Firestore"}
-                </button>
-              )}
             </div>
-            {shotSyncError && (
+            {isDailyQuotaPaused && (
+              <p className="mt-1.5 text-[11px] text-amber-300">
+                Cloud synchronization paused — Firestore daily quota exhausted. All screenshots are safely retained locally. (Resets after {resetLabel})
+              </p>
+            )}
+            {!isDailyQuotaPaused && shotSyncError && (
               <p className="mt-1.5 text-[11px] text-rose-300">{shotSyncError}</p>
             )}
-            {!shotSyncError && failedShots.length > 0 && failedShots[0]?.cloud_error && (
+            {!isDailyQuotaPaused && !shotSyncError && failedShots.length > 0 && failedShots[0]?.cloud_error && (
               <p className="mt-1.5 text-[11px] text-rose-300">
                 Last error: {failedShots[0].cloud_error}
               </p>
@@ -1049,6 +1118,11 @@ export default function WorkspaceView({
                     {item.status_note && (
                       <p className="text-[11px] text-[#A3A3A3]">{item.status_note}</p>
                     )}
+                    {item.blocked_reason && (
+                      <p className="text-[11px] text-amber-300">
+                        Waiting reason: {item.blocked_reason}
+                      </p>
+                    )}
                   </div>
                 );
               })}
@@ -1068,11 +1142,13 @@ export default function WorkspaceView({
                 Additional Instructions
               </label>
               <span className="text-[11px] text-[#A3A3A3]">
-                {task.status === "paused"
-                  ? "Automatically resumes paused task (unless blocked by CAPTCHA/login/approval)"
-                  : task.status === "completed" || task.status === "partial"
-                    ? "Starts a linked continuation attempt while preserving this completed result"
-                    : "Guides the running agent without replacing your original task"}
+                {task.status === "completed" ||
+                task.status === "partial" ||
+                task.status === "blocked" ||
+                task.status === "failed" ||
+                task.status === "cancelled"
+                  ? "Executes immediately in a linked continuation attempt preserving prior context"
+                  : "Wakes the agent and executes immediately from any state"}
               </span>
             </div>
             <div className="flex items-center gap-2">
@@ -1084,11 +1160,13 @@ export default function WorkspaceView({
                 disabled={extraSending}
                 maxLength={2000}
                 placeholder={
-                  task.status === "completed" || task.status === "partial"
-                    ? "Send a follow-up instruction to continue this task..."
-                    : task.status === "paused"
-                      ? "Type or speak an instruction to auto-resume the paused agent..."
-                      : "Type or speak extra guidance while the task is running (Tamil / English / Tanglish)..."
+                  task.status === "completed" ||
+                  task.status === "partial" ||
+                  task.status === "blocked" ||
+                  task.status === "failed" ||
+                  task.status === "cancelled"
+                    ? "Send a follow-up instruction to execute immediately..."
+                    : "Type or speak an instruction — agent executes it immediately..."
                 }
                 className="min-w-0 flex-1 rounded-xl border border-[#525252]/60 bg-[#000000]/70 px-3.5 py-2 text-xs text-white placeholder-[#A3A3A3]/60 outline-none transition focus:border-[#3B82F6]"
               />
@@ -1117,12 +1195,10 @@ export default function WorkspaceView({
               >
                 <Send className="h-3.5 w-3.5" />
                 {extraSending
-                  ? "Sending..."
-                  : task.status === "completed" || task.status === "partial"
-                    ? "Continue"
-                    : task.status === "paused"
-                      ? "Send & Resume"
-                      : "Send"}
+                  ? "Executing..."
+                  : isRunning
+                    ? "Send Now"
+                    : "Send & Execute"}
               </button>
             </div>
             {extraError && (

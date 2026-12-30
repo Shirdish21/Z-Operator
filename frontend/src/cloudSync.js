@@ -874,14 +874,14 @@ export async function hydrateAndSyncUserData(firebaseUser, backendUserId = "") {
   }
 
   // 4. Automatically migrate un-synced SQLite screenshots into Cloud Firestore chunks
+  // (backend short-circuits immediately with zero Firestore calls if daily quota is paused)
   let screenshotsMigration = null;
   try {
     screenshotsMigration = await migrateScreenshotsToCloud(false);
   } catch (err) {
-    console.warn("Automatic screenshot cloud migration warning:", err);
     screenshotsMigration = {
       ok: false,
-      error: err instanceof Error ? err.message : "Screenshot migration failed.",
+      error: err instanceof Error ? err.message : "Screenshot migration deferred.",
     };
   }
 

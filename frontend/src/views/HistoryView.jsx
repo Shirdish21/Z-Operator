@@ -65,15 +65,27 @@ export default function HistoryView({ onRerunTask, cloudSyncStatus = "local_only
       .catch(() => setTaskShotList([]));
   }, [selectedId, cloudSyncStatus]);
 
-  const handleMigrateNow = async () => {
+  const isGlobalQuotaPaused = Boolean(
+    globalShotSummary?.queue_state?.paused &&
+      globalShotSummary?.queue_state?.error_category === "daily_quota_exhausted"
+  );
+
+  const handleMigrateNow = async (probe = false) => {
     if (migrating) return;
+    if (isGlobalQuotaPaused && !probe) {
+      setMigrationMsg("");
+      setMigrationErr(
+        "Cloud synchronization paused — Firestore daily quota exhausted. All screenshots are safely retained locally."
+      );
+      return;
+    }
     setMigrating(true);
     setMigrationMsg("");
     setMigrationErr("");
     try {
       const res = await apiFetch("/api/screenshots/migrate", {
         method: "POST",
-        body: { force: false },
+        body: { force: false, probe },
       });
       if (res?.summary) {
         setGlobalShotSummary((prev) => ({ ...(prev || {}), ...res.summary }));
@@ -88,7 +100,11 @@ export default function HistoryView({ onRerunTask, cloudSyncStatus = "local_only
           .then((d) => setDetail(d))
           .catch(() => {});
       }
-      if (res?.halted_reason || (res?.failed || 0) > 0) {
+      if (res?.blocked_by_quota || (res?.paused && res?.error_category === "daily_quota_exhausted")) {
+        setMigrationErr(
+          "Cloud synchronization paused — Firestore daily quota exhausted. All screenshots are safely retained locally."
+        );
+      } else if (res?.halted_reason || (res?.failed || 0) > 0) {
         setMigrationErr(
           res?.halted_reason || `${res.failed} screenshot(s) failed to upload to Cloud Firestore.`
         );
@@ -124,42 +140,78 @@ export default function HistoryView({ onRerunTask, cloudSyncStatus = "local_only
         <GlowCard className="px-4 py-3">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex flex-wrap items-center gap-2">
-              {globalShotSummary.failed > 0 || globalShotSummary.quota_exceeded > 0 ? (
+              {isGlobalQuotaPaused || globalShotSummary.quota_exceeded > 0 ? (
+                <CloudOff className="h-4 w-4 text-amber-400" />
+              ) : globalShotSummary.failed > 0 ? (
                 <CloudOff className="h-4 w-4 text-rose-400" />
               ) : (
                 <Cloud className="h-4 w-4 text-emerald-400" />
               )}
               <span className="font-semibold text-white">Cloud Firestore Screenshots</span>
               <span className="font-mono text-[11px] text-[#A3A3A3]">
-                {globalShotSummary.synced || 0}/{globalShotSummary.total || 0} cached synced
+                {globalShotSummary.synced || 0}/{globalShotSummary.total || 0} synced
               </span>
-              {(globalShotSummary.pending || 0) + (globalShotSummary.local_only || 0) > 0 && (
-                <span className="font-mono text-[11px] text-amber-300">
-                  • {(globalShotSummary.pending || 0) + (globalShotSummary.local_only || 0)} awaiting sync
+              {(globalShotSummary.uploading || 0) > 0 && (
+                <span className="font-mono text-[11px] text-sky-300">
+                  • {globalShotSummary.uploading} uploading
                 </span>
               )}
-              {(globalShotSummary.failed || 0) + (globalShotSummary.quota_exceeded || 0) > 0 && (
+              {(globalShotSummary.pending || 0) > 0 && (
+                <span className="font-mono text-[11px] text-indigo-300">
+                  • {globalShotSummary.pending} pending
+                </span>
+              )}
+              {(globalShotSummary.local_only || 0) > 0 && (
+                <span className="font-mono text-[11px] text-[#D4D4D4]">
+                  • {globalShotSummary.local_only} locally saved
+                </span>
+              )}
+              {(globalShotSummary.quota_exceeded || 0) > 0 && (
+                <span className="font-mono text-[11px] text-amber-300">
+                  • {globalShotSummary.quota_exceeded} quota exceeded
+                </span>
+              )}
+              {(globalShotSummary.failed || 0) > 0 && (
                 <span className="font-mono text-[11px] text-rose-300">
-                  • {(globalShotSummary.failed || 0) + (globalShotSummary.quota_exceeded || 0)} failed
+                  • {globalShotSummary.failed} failed
                 </span>
               )}
             </div>
             {(globalShotSummary.synced < globalShotSummary.total || migrating) && (
-              <button
-                type="button"
-                disabled={migrating}
-                onClick={handleMigrateNow}
-                className="btn-secondary px-3 py-1 text-[11px] font-medium disabled:opacity-50"
-              >
-                <RefreshCw className={`h-3 w-3 ${migrating ? "animate-spin" : ""}`} />
-                {migrating ? "Migrating..." : "Migrate to Firestore"}
-              </button>
+              <div className="flex items-center gap-2">
+                {isGlobalQuotaPaused ? (
+                  <button
+                    type="button"
+                    disabled={migrating}
+                    onClick={() => handleMigrateNow(true)}
+                    className="btn-secondary px-3 py-1 text-[11px] font-medium disabled:opacity-50"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${migrating ? "animate-spin" : ""}`} />
+                    {migrating ? "Checking..." : "Check Quota"}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={migrating}
+                    onClick={() => handleMigrateNow(false)}
+                    className="btn-secondary px-3 py-1 text-[11px] font-medium disabled:opacity-50"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${migrating ? "animate-spin" : ""}`} />
+                    {migrating ? "Migrating..." : "Migrate to Firestore"}
+                  </button>
+                )}
+              </div>
             )}
           </div>
-          {migrationErr && (
+          {isGlobalQuotaPaused && (
+            <p className="mt-1.5 text-[11px] text-amber-300">
+              Cloud synchronization paused — Firestore daily quota exhausted. All screenshots are safely retained locally.
+            </p>
+          )}
+          {!isGlobalQuotaPaused && migrationErr && (
             <p className="mt-1.5 text-[11px] text-rose-300">{migrationErr}</p>
           )}
-          {!migrationErr && globalShotSummary.recent_errors?.[0]?.cloud_error && (
+          {!isGlobalQuotaPaused && !migrationErr && globalShotSummary.recent_errors?.[0]?.cloud_error && (
             <p className="mt-1.5 text-[11px] text-rose-300">
               Latest sync issue ({globalShotSummary.recent_errors[0].filename}):{" "}
               {globalShotSummary.recent_errors[0].cloud_error}
@@ -370,13 +422,17 @@ export default function HistoryView({ onRerunTask, cloudSyncStatus = "local_only
                                   ? `Retrieved & SHA-256 verified from Cloud Firestore${chunks ? ` (${chunks} chunks)` : ""}`
                                   : cloudStatus === "synced"
                                     ? `Backed up in Cloud Firestore${chunks ? ` (${chunks} chunks)` : ""}`
-                                    : cloudStatus === "failed" || cloudStatus === "quota_exceeded"
-                                      ? `Cloud backup failed: ${fileMeta?.cloud_error || activeStep.screenshot_cloud_error || "error"}`
-                                      : cloudStatus === "pending"
-                                        ? "Awaiting Cloud Firestore migration"
-                                        : cloudStatus === "local_only"
-                                          ? "Local cache only (sign in with Google for Cloud Firestore)"
-                                          : "Screenshot preview"}
+                                    : cloudStatus === "quota_exceeded"
+                                      ? "Displayed from local cache — Cloud sync paused (daily quota exhausted)"
+                                      : cloudStatus === "failed"
+                                        ? `Displayed from local cache — Cloud backup failed: ${fileMeta?.cloud_error || activeStep.screenshot_cloud_error || "error"}`
+                                        : cloudStatus === "uploading"
+                                          ? "Displayed from local cache — Uploading to Cloud Firestore"
+                                          : cloudStatus === "pending"
+                                            ? "Displayed from local cache — Pending Cloud Firestore sync"
+                                            : cloudStatus === "local_only"
+                                              ? "Locally saved (sign in with Google for Cloud Firestore)"
+                                              : "Screenshot preview"}
                               </span>
                               {activeShotMeta?.sha256 && (
                                 <span>SHA-256: {activeShotMeta.sha256.slice(0, 14)}…</span>
@@ -413,12 +469,24 @@ export default function HistoryView({ onRerunTask, cloudSyncStatus = "local_only
                       {detail.additional_instructions.map((item) => (
                         <div
                           key={item.id}
-                          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#525252]/40 bg-[#000000]/40 px-3.5 py-2 text-xs"
+                          className="space-y-1 rounded-xl border border-[#525252]/40 bg-[#000000]/40 px-3.5 py-2 text-xs"
                         >
-                          <span className="text-white">{item.text}</span>
-                          <span className="font-mono text-[10px] text-[#A3A3A3]">
-                            {new Date(item.created_at).toLocaleString()}
-                          </span>
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-white">{item.text}</span>
+                            <div className="flex items-center gap-2">
+                              <span className="rounded-md border border-[#525252]/60 bg-[#171717] px-1.5 py-0.5 font-mono text-[10px] uppercase text-[#D4D4D4]">
+                                {item.status || "received"}
+                              </span>
+                              <span className="font-mono text-[10px] text-[#A3A3A3]">
+                                {new Date(item.created_at).toLocaleString()}
+                              </span>
+                            </div>
+                          </div>
+                          {item.blocked_reason && (
+                            <p className="text-[11px] text-amber-300">
+                              Waiting reason: {item.blocked_reason}
+                            </p>
+                          )}
                         </div>
                       ))}
                     </div>

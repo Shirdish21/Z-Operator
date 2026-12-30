@@ -38,7 +38,7 @@ import {
 } from "./downloads.ts";
 import { validateNavigationUrl } from "./urlSafety.ts";
 import { getValidUserFirebaseToken } from "./firebaseContext.ts";
-import { uploadScreenshotToFirestore } from "./firestoreScreenshots.ts";
+import { enqueueLocalScreenshotForSync } from "./screenshotSyncQueue.ts";
 import {
   isMediaPlaybackRequest,
   isVideoPlaybackUrl,
@@ -101,6 +101,7 @@ export interface AgentControlSignal {
   manualTakeover: boolean;
   awaitingDecision: boolean;
   instructionWakePending?: boolean;
+  instructionRevision?: number;
   resumeWaiters: Array<() => void>;
   pendingDecisionResolver?: ((action: DiscoveryDecisionAction) => void) | null;
   pendingInterventionResolver?:
@@ -110,7 +111,8 @@ export interface AgentControlSignal {
   onInstructionStatusChange?: (
     itemId: string,
     status: AdditionalInstructionStatus,
-    note?: string | null
+    note?: string | null,
+    blockedReason?: string | null
   ) => void;
 }
 
@@ -854,74 +856,30 @@ export async function runAutonomousAgentTask(params: {
           idx,
           10_000
         );
-        const sha256 = store.computeBufferSha256(snap.buffer);
         const createdIso = store.utcNowIso();
         const fbAuth = getValidUserFirebaseToken(ownerId);
-
-        store.saveTaskScreenshot(taskId, snap.filename, snap.buffer, snap.mimeType, {
-          stepIndex: idx,
-          sha256,
-          cloudStatus: fbAuth ? "uploading" : "local_only",
-          createdAt: createdIso,
-        });
 
         shotPath = snap.publicPath;
         shotBase64 = snap.base64;
         if (!screenshots.includes(shotPath)) screenshots.push(shotPath);
 
-        if (fbAuth) {
-          shotCloudStatus = "uploading";
-          try {
-            const up = await uploadScreenshotToFirestore({
-              idToken: fbAuth.idToken,
-              firebaseUid: fbAuth.firebaseUid,
-              taskId,
-              filename: snap.filename,
-              buffer: snap.buffer,
-              mimeType: snap.mimeType,
-              stepIndex: idx,
-              createdAtIso: createdIso,
-            });
-            if (up.ok) {
-              shotCloudStatus = "synced";
-              shotChunkCount = up.chunkCount;
-              store.updateTaskScreenshotCloudState(taskId, snap.filename, {
-                cloudStatus: "synced",
-                cloudProvider: "firestore",
-                cloudScreenshotId: up.screenshotId,
-                cloudChunkCount: up.chunkCount,
-                cloudUploadedAt: store.utcNowIso(),
-                cloudError: null,
-                sha256: up.sha256,
-              });
-            } else {
-              const failedStatus = up.errorKind === "quota_exceeded" ? "quota_exceeded" : "failed";
-              shotCloudStatus = failedStatus;
-              shotCloudError = up.errorMessage || "Cloud Firestore screenshot upload failed.";
-              store.updateTaskScreenshotCloudState(taskId, snap.filename, {
-                cloudStatus: failedStatus,
-                cloudProvider: "firestore",
-                cloudScreenshotId: up.screenshotId,
-                cloudChunkCount: up.chunkCount || null,
-                cloudError: shotCloudError,
-                sha256: up.sha256 || sha256,
-              });
-              log(`Firestore screenshot upload incomplete at step ${idx}: ${shotCloudError}`);
-            }
-          } catch (cloudErr) {
-            shotCloudStatus = "failed";
-            shotCloudError = cloudErr instanceof Error ? cloudErr.message : String(cloudErr);
-            store.updateTaskScreenshotCloudState(taskId, snap.filename, {
-              cloudStatus: "failed",
-              cloudProvider: "firestore",
-              cloudError: shotCloudError,
-              sha256,
-            });
-            log(`Firestore screenshot sync failed at step ${idx}: ${shotCloudError}`);
-          }
-        } else {
-          shotCloudStatus = "local_only";
-          shotCloudError = "Google sign-in required for Cloud Firestore screenshot backup.";
+        // Save locally first, deduplicate by SHA-256, and enqueue non-blocking cloud sync.
+        // Firestore failures or daily quota exhaustion never block or abort task execution.
+        const enrolled = enqueueLocalScreenshotForSync({
+          ownerId,
+          taskId,
+          filename: snap.filename,
+          buffer: snap.buffer,
+          mimeType: snap.mimeType,
+          stepIndex: idx,
+          createdAtIso: createdIso,
+          fbAuth,
+        });
+        shotCloudStatus = enrolled.cloudStatus;
+        shotChunkCount = enrolled.cloudChunkCount;
+        shotCloudError = enrolled.cloudError;
+        if (enrolled.cloudStatus === "quota_exceeded") {
+          log(`Screenshot saved locally at step ${idx} (cloud sync paused: daily quota exhausted).`);
         }
       } catch (shotErr) {
         log(`Screenshot skipped at step ${idx}: ${shotErr instanceof Error ? shotErr.message : shotErr}`);
@@ -1740,21 +1698,40 @@ export async function runAutonomousAgentTask(params: {
     const markInstructionStatus = (
       itemId: string,
       status: AdditionalInstructionStatus,
-      note?: string | null
+      note?: string | null,
+      blockedReason?: string | null
     ) => {
+      const nowIso = store.utcNowIso();
       if (Array.isArray(control.additionalInstructions)) {
         const target = control.additionalInstructions.find((a) => a.id === itemId);
         if (target) {
           target.status = status;
           if (note !== undefined) target.status_note = note;
-          if (status === "applied" || status === "blocked") {
-            target.processed_at = store.utcNowIso();
+          if (blockedReason !== undefined) {
+            target.blocked_reason = blockedReason;
+          } else if (
+            status === "applied" ||
+            status === "processing" ||
+            status === "executing" ||
+            status === "resuming"
+          ) {
+            target.blocked_reason = null;
           }
+          if (status === "queued" && !target.queued_at) target.queued_at = nowIso;
+          if (
+            status === "processing" ||
+            status === "executing" ||
+            status === "applied" ||
+            status === "blocked"
+          ) {
+            target.processed_at = nowIso;
+          }
+          if (status === "applied") target.applied_at = nowIso;
         }
       }
-      store.updateAdditionalInstructionStatus(taskId, ownerId, itemId, status, note);
+      store.updateAdditionalInstructionStatus(taskId, ownerId, itemId, status, note, blockedReason);
       if (control.onInstructionStatusChange) {
-        control.onInstructionStatusChange(itemId, status, note);
+        control.onInstructionStatusChange(itemId, status, note, blockedReason);
       } else {
         const updatedTask = store.getTask(taskId);
         const item = (updatedTask?.additional_instructions || []).find((a) => a.id === itemId);
@@ -1770,23 +1747,43 @@ export async function runAutonomousAgentTask(params: {
         control.additionalInstructions = [];
       }
       for (const item of fromStore) {
-        if (!control.additionalInstructions.some((a) => a.id === item.id)) {
+        const existingIdx = control.additionalInstructions.findIndex((a) => a.id === item.id);
+        if (existingIdx === -1) {
           control.additionalInstructions.push(item);
+        } else if (item.status === "applied" || item.status === "blocked") {
+          control.additionalInstructions[existingIdx] = {
+            ...control.additionalInstructions[existingIdx],
+            ...item,
+          };
         }
       }
+      control.additionalInstructions.sort((a, b) => {
+        if (typeof a.seq === "number" && typeof b.seq === "number" && a.seq !== b.seq) {
+          return a.seq - b.seq;
+        }
+        return String(a.created_at || "").localeCompare(String(b.created_at || ""));
+      });
       return control.additionalInstructions;
     };
 
-    const settleAndReobserve = async (): Promise<browserCtrl.PageObservation> => {
+    const settleAndReobserve = async (settleTimeoutMs = 5_000): Promise<browserCtrl.PageObservation> => {
       const fresh = await browserCtrl.observePage(session!, {
         waitForSettle: true,
-        settleTimeoutMs: 5_000,
+        settleTimeoutMs,
       });
       currentObservation = fresh;
       currentUrl = fresh.url;
       store.updateTask(taskId, { current_url: currentUrl });
       return fresh;
     };
+
+    const hasPendingAdditionalInstruction = (): boolean =>
+      getLatestAdditionalInstructions().some(
+        (item) =>
+          !processedInstructionIds.has(item.id) &&
+          item.status !== "applied" &&
+          item.status !== "blocked"
+      );
 
     const waitForTakeoverCompletion = async (reason: "manual_pause" | "auth_challenge"): Promise<boolean> => {
       let hadAuthChallenge = reason === "auth_challenge";
@@ -1873,14 +1870,14 @@ export async function runAutonomousAgentTask(params: {
           return false;
         }
 
-        const wokenByInstruction = Boolean(control.instructionWakePending);
+        const wokenByInstruction = Boolean(control.instructionWakePending) || hasPendingAdditionalInstruction();
         if (wokenByInstruction) {
           control.instructionWakePending = false;
         }
 
-        // Wait for any pending navigation/redirect and capture fresh live URL + DOM
+        // Wait for any pending navigation/redirect (fast settle when woken by user instruction)
         emitTaskUpdate("resuming", { manual_takeover: false });
-        const fresh = await settleAndReobserve();
+        const fresh = await settleAndReobserve(wokenByInstruction ? 1_000 : 5_000);
 
         // Re-evaluate live page instead of trusting cached challenge/obstacle state
         const blockingObstacleAfterTakeover = detectRuntimeObstacle({
@@ -1900,24 +1897,12 @@ export async function runAutonomousAgentTask(params: {
               blockingObstacleAfterTakeover.kind === "permission_request" ||
               blockingObstacleAfterTakeover.kind === "bot_protection"));
 
-        if (stillBlockedByHumanStep) {
+        if (stillBlockedByHumanStep && !wokenByInstruction) {
           hadAuthChallenge = true;
           const remainingChallenge =
             fresh.authChallengeDetected ||
             blockingObstacleAfterTakeover.explanation ||
             "Verification or obstacle is still active on this page.";
-          if (wokenByInstruction) {
-            const queued = getLatestAdditionalInstructions().filter(
-              (a) => !processedInstructionIds.has(a.id) && a.status !== "applied"
-            );
-            for (const q of queued) {
-              markInstructionStatus(
-                q.id,
-                "blocked",
-                `Cannot auto-resume while security/human check is active: ${remainingChallenge}`
-              );
-            }
-          }
           log(`Obstacle still active after Return Control on ${fresh.url}: ${remainingChallenge}`);
           control.manualTakeover = true;
           control.paused = true;
@@ -1963,7 +1948,16 @@ export async function runAutonomousAgentTask(params: {
         if (wokenByInstruction) {
           control.paused = false;
           control.manualTakeover = false;
-          log(`Auto-resumed from pause on live page ${fresh.url} after receiving additional instruction.`);
+          if (stillBlockedByHumanStep) {
+            const challengeNote =
+              fresh.authChallengeDetected ||
+              blockingObstacleAfterTakeover.explanation ||
+              "Page obstacle active.";
+            historyForModel.push(
+              `USER SUBMITTED NEW INSTRUCTION WHILE PAUSED (current page note: "${challengeNote}" on ${fresh.url}). Immediately read and execute the user's new instruction. Do NOT auto-fill passwords, OTP/MFA, CAPTCHAs, or payment details; if the new instruction redirects you to another site or approach, proceed directly.`
+            );
+          }
+          log(`Instantly woke from pause on live page ${fresh.url} to execute new additional instruction.`);
         }
 
         // Genuine verification cleared (or normal manual pause ended on an accessible page)
@@ -2103,6 +2097,19 @@ export async function runAutonomousAgentTask(params: {
       interventionHistory.push(evt);
       if (interventionHistory.length > 50) interventionHistory.shift();
 
+      // Ensure any pending instructions remain queued with a clear explanation while awaiting human intervention.
+      const queuedDuringIntervention = getLatestAdditionalInstructions().filter(
+        (a) => !processedInstructionIds.has(a.id) && a.status !== "applied" && a.status !== "blocked"
+      );
+      for (const q of queuedDuringIntervention) {
+        markInstructionStatus(
+          q.id,
+          "queued",
+          "Queued until required user action is completed.",
+          `${promptObj.title}: ${promptObj.explanation}`
+        );
+      }
+
       emitTaskUpdate("needs_user_action");
       emit({
         type: "intervention_required",
@@ -2239,7 +2246,13 @@ export async function runAutonomousAgentTask(params: {
         if (session) browserCtrl.setSessionStatus(session.id, "active");
         actionSignatureCounts.clear();
         consecutiveErrors = 0;
-        needsFreshObserve = true;
+        const wokenByNewInstruction = Boolean(control.instructionWakePending) || hasPendingAdditionalInstruction();
+        if (wokenByNewInstruction) {
+          control.instructionWakePending = false;
+          needsFreshObserve = false;
+        } else {
+          needsFreshObserve = true;
+        }
         await emitStep({
           stepIndex: provisionalStep.step_index,
           action_type: "consequential",
@@ -2658,7 +2671,9 @@ export async function runAutonomousAgentTask(params: {
               runtimeObstacle.kind === "payment_confirmation" ||
               runtimeObstacle.kind === "permission_request";
 
-            if (isHardHumanBlocker || !acknowledgedObstacles.has(obsKey)) {
+            // Never intercept or re-pause before the agent has read and executed a newly arrived user instruction.
+            const skipPauseForNewInstruction = hasPendingAdditionalInstruction();
+            if (!skipPauseForNewInstruction && (isHardHumanBlocker || !acknowledgedObstacles.has(obsKey))) {
               if (
                 runtimeObstacle.kind === "bot_protection" ||
                 runtimeObstacle.kind === "website_error"
@@ -2687,28 +2702,29 @@ export async function runAutonomousAgentTask(params: {
         }
       }
 
-      // Consume all newly arrived additional user instructions in FIFO submission order
+      // Consume all newly arrived additional user instructions in strict FIFO submission order.
+      // Only mark them "applied" AFTER the planner call succeeds and genuinely incorporates them.
       const latestAdditional = getLatestAdditionalInstructions();
       const pendingExtras = latestAdditional.filter(
-        (item) => !processedInstructionIds.has(item.id) && item.status !== "applied" && item.status !== "blocked"
+        (item) =>
+          !processedInstructionIds.has(item.id) &&
+          item.status !== "applied" &&
+          item.status !== "blocked"
       );
+      const inFlightInstructions: AdditionalInstructionItem[] = [];
       if (pendingExtras.length > 0) {
         for (const extra of pendingExtras) {
-          processedInstructionIds.add(extra.id);
-          markInstructionStatus(extra.id, "processing", "Incorporating into active task plan.");
+          inFlightInstructions.push(extra);
+          markInstructionStatus(
+            extra.id,
+            "processing",
+            "Incorporating into active task plan.",
+            null
+          );
           historyForModel.push(
             `ADDITIONAL USER INSTRUCTION RECEIVED (${extra.created_at}): "${extra.text}". Re-plan your remaining steps to incorporate this guidance alongside ALL unfinished objectives from the original task.`
           );
           log(`Processing additional user instruction: ${extra.text}`);
-          markInstructionStatus(extra.id, "executing", "Applying instruction to remaining browser steps.");
-          await emitStep({
-            action_type: "readonly",
-            tool_name: "additional_instruction",
-            description: `Additional instruction: ${extra.text}`,
-            reason: "Auto-queued in FIFO order and incorporated into the active objective.",
-            status: "done",
-          });
-          markInstructionStatus(extra.id, "applied", "Incorporated into execution plan.");
         }
       }
 
@@ -2805,132 +2821,161 @@ export async function runAutonomousAgentTask(params: {
         .filter(Boolean)
         .join("\n\n");
 
-      const decision = await callGeminiJson<AgentToolDecision>(
-        prompt,
-        {
-          type: "object",
-          properties: {
-            thought_summary: { type: "string" },
-            plan_update: {
-              type: "array",
-              items: {
+      let decision: AgentToolDecision;
+      try {
+        decision = await callGeminiJson<AgentToolDecision>(
+          prompt,
+          {
+            type: "object",
+            properties: {
+              thought_summary: { type: "string" },
+              plan_update: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    id: { type: "string" },
+                    label: { type: "string" },
+                    status: {
+                      type: "string",
+                      enum: ["pending", "in_progress", "completed", "skipped", "failed"],
+                    },
+                  },
+                  required: ["id", "label", "status"],
+                },
+              },
+              tool: {
+                type: "string",
+                enum: [
+                  "navigate",
+                  "official_api_fetch",
+                  "download_file",
+                  "web_search",
+                  "open_tab",
+                  "switch_tab",
+                  "click",
+                  "fill",
+                  "select",
+                  "check",
+                  "press_key",
+                  "scroll",
+                  "scroll_collect",
+                  "wait",
+                  "extract_data",
+                  "register_candidates",
+                  "inspect_candidates_batch",
+                  "mark_candidate",
+                  "save_record",
+                  "request_human_approval",
+                  "finish",
+                ],
+              },
+              args: {
                 type: "object",
                 properties: {
-                  id: { type: "string" },
+                  url: { type: "string" },
+                  urls: { type: "array", items: { type: "string" } },
+                  max_items: { type: "number" },
+                  query: { type: "string" },
+                  engine: { type: "string", enum: ["yahoo", "bing", "duckduckgo", "google"] },
+                  tab_index: { type: "number" },
+                  ref: { type: "string" },
+                  text: { type: "string" },
+                  role: { type: "string" },
                   label: { type: "string" },
-                  status: {
-                    type: "string",
-                    enum: ["pending", "in_progress", "completed", "skipped", "failed"],
+                  value: { type: "string" },
+                  checked: { type: "boolean" },
+                  key: { type: "string" },
+                  direction: { type: "string", enum: ["down", "up", "top", "bottom"] },
+                  amount: { type: "number" },
+                  max_scrolls: { type: "number" },
+                  ms: { type: "number" },
+                  mode: { type: "string", enum: ["auto", "tables", "lists", "text"] },
+                  candidates: {
+                    type: "array",
+                    items: {
+                      type: "object",
+                      properties: {
+                        name: { type: "string" },
+                        url: { type: "string" },
+                        note: { type: "string" },
+                      },
+                      required: ["name", "url"],
+                    },
                   },
-                },
-                required: ["id", "label", "status"],
-              },
-            },
-            tool: {
-              type: "string",
-              enum: [
-                "navigate",
-                "official_api_fetch",
-                "download_file",
-                "web_search",
-                "open_tab",
-                "switch_tab",
-                "click",
-                "fill",
-                "select",
-                "check",
-                "press_key",
-                "scroll",
-                "scroll_collect",
-                "wait",
-                "extract_data",
-                "register_candidates",
-                "inspect_candidates_batch",
-                "mark_candidate",
-                "save_record",
-                "request_human_approval",
-                "finish",
-              ],
-            },
-            args: {
-              type: "object",
-              properties: {
-                url: { type: "string" },
-                urls: { type: "array", items: { type: "string" } },
-                max_items: { type: "number" },
-                query: { type: "string" },
-                engine: { type: "string", enum: ["yahoo", "bing", "duckduckgo", "google"] },
-                tab_index: { type: "number" },
-                ref: { type: "string" },
-                text: { type: "string" },
-                role: { type: "string" },
-                label: { type: "string" },
-                value: { type: "string" },
-                checked: { type: "boolean" },
-                key: { type: "string" },
-                direction: { type: "string", enum: ["down", "up", "top", "bottom"] },
-                amount: { type: "number" },
-                max_scrolls: { type: "number" },
-                ms: { type: "number" },
-                mode: { type: "string", enum: ["auto", "tables", "lists", "text"] },
-                candidates: {
-                  type: "array",
-                  items: {
+                  candidate_status: {
+                    type: "string",
+                    enum: ["discovered", "inspected", "verified", "unavailable", "skipped"],
+                  },
+                  candidate_name: { type: "string" },
+                  candidate_url: { type: "string" },
+                  candidate_note: { type: "string" },
+                  record: {
                     type: "object",
                     properties: {
                       name: { type: "string" },
-                      url: { type: "string" },
-                      note: { type: "string" },
+                      edition: { type: "string" },
+                      platform: { type: "string" },
+                      current_price: { type: "string" },
+                      currency: { type: "string" },
+                      original_price: { type: "string" },
+                      discount: { type: "string" },
+                      availability: { type: "string" },
+                      rating: { type: "string" },
+                      review_count: { type: "string" },
+                      description: { type: "string" },
+                      specifications: { type: "string" },
+                      product_url: { type: "string" },
+                      source_url: { type: "string" },
+                      missing_fields_reason: { type: "string" },
+                      evidence_snippet: { type: "string" },
+                      explicitly_unavailable: { type: "boolean" },
                     },
-                    required: ["name", "url"],
+                    required: ["name"],
                   },
+                  approval_description: { type: "string" },
+                  approval_reason: { type: "string" },
+                  action_type: { type: "string", enum: ["readonly", "write", "consequential"] },
+                  summary: { type: "string" },
+                  verification_notes: { type: "string" },
+                  filename: { type: "string" },
+                  destination_folder: { type: "string" },
+                  duplicate_policy: { type: "string", enum: ["rename", "overwrite", "skip"] },
                 },
-                candidate_status: {
-                  type: "string",
-                  enum: ["discovered", "inspected", "verified", "unavailable", "skipped"],
-                },
-                candidate_name: { type: "string" },
-                candidate_url: { type: "string" },
-                candidate_note: { type: "string" },
-                record: {
-                  type: "object",
-                  properties: {
-                    name: { type: "string" },
-                    edition: { type: "string" },
-                    platform: { type: "string" },
-                    current_price: { type: "string" },
-                    currency: { type: "string" },
-                    original_price: { type: "string" },
-                    discount: { type: "string" },
-                    availability: { type: "string" },
-                    rating: { type: "string" },
-                    review_count: { type: "string" },
-                    description: { type: "string" },
-                    specifications: { type: "string" },
-                    product_url: { type: "string" },
-                    source_url: { type: "string" },
-                    missing_fields_reason: { type: "string" },
-                    evidence_snippet: { type: "string" },
-                    explicitly_unavailable: { type: "boolean" },
-                  },
-                  required: ["name"],
-                },
-                approval_description: { type: "string" },
-                approval_reason: { type: "string" },
-                action_type: { type: "string", enum: ["readonly", "write", "consequential"] },
-                summary: { type: "string" },
-                verification_notes: { type: "string" },
-                filename: { type: "string" },
-                destination_folder: { type: "string" },
-                duplicate_policy: { type: "string", enum: ["rename", "overwrite", "skip"] },
               },
+              requires_approval: { type: "boolean" },
             },
-            requires_approval: { type: "boolean" },
+            required: ["thought_summary", "tool", "args"],
           },
-          required: ["thought_summary", "tool", "args"],
-        },
-        systemInstruction
-      );
+          systemInstruction
+        );
+      } catch (planErr) {
+        // Planning failed: revert in-flight instructions back to queued so recovery incorporates them.
+        for (const extra of inFlightInstructions) {
+          markInstructionStatus(
+            extra.id,
+            "queued",
+            "Waiting for planner retry after temporary error.",
+            null
+          );
+        }
+        throw planErr;
+      }
+
+      if (inFlightInstructions.length > 0) {
+        for (const extra of inFlightInstructions) {
+          processedInstructionIds.add(extra.id);
+          markInstructionStatus(extra.id, "executing", "Applying instruction to remaining browser steps.");
+          await emitStep({
+            action_type: "readonly",
+            tool_name: "additional_instruction",
+            description: `Additional instruction: ${extra.text}`,
+            reason: "Auto-queued in FIFO order and incorporated into the active objective.",
+            status: "done",
+          });
+          markInstructionStatus(extra.id, "applied", "Incorporated into execution plan.");
+        }
+      }
 
       if (control.cancelled) {
         await finalize("cancelled", "Task cancelled by user during execution.", {
@@ -3075,6 +3120,23 @@ export async function runAutonomousAgentTask(params: {
           continue;
         }
 
+        // Pre-finish safe checkpoint: never drop additional instructions that arrived during the final step.
+        const arrivedBeforeFinish = getLatestAdditionalInstructions().filter(
+          (item) =>
+            !processedInstructionIds.has(item.id) &&
+            item.status !== "applied" &&
+            item.status !== "blocked"
+        );
+        if (arrivedBeforeFinish.length > 0 && iter < dynamicMaxSteps) {
+          log(
+            `Deferring finish to process ${arrivedBeforeFinish.length} newly arrived additional instruction(s).`
+          );
+          historyForModel.push(
+            `PRE-FINISH CHECKPOINT: ${arrivedBeforeFinish.length} new additional instruction(s) arrived before task completion. Process them before calling finish.`
+          );
+          continue;
+        }
+
         finishedSummary = args.summary?.trim() || decision.thought_summary;
         finishedVerificationNotes = args.verification_notes?.trim() || "";
         await emitStep({
@@ -3176,6 +3238,31 @@ export async function runAutonomousAgentTask(params: {
             summary: "Cancelled by user.",
           });
           return;
+        }
+
+        if (reason === "__SUPERSEDED_BY_INSTRUCTION__") {
+          const updatedAppr = store.updateApproval(approvalId, {
+            status: "rejected",
+            reason: "Superseded by new user instruction.",
+            decided_at: store.utcNowIso(),
+            wait_ms: waitMs,
+          });
+          if (updatedAppr) emit({ type: "approval_updated", approval: updatedAppr });
+          browserCtrl.setSessionStatus(session.id, "active");
+          emitTaskUpdate("running");
+          historyForModel.push(
+            `Step ${idx}: Pending approval for "${humanDesc}" was superseded by a new user instruction. Do NOT execute the previous unapproved action; immediately read and execute the new user instruction.`
+          );
+          await emitStep({
+            stepIndex: idx,
+            action_type: "consequential",
+            tool_name: decision.tool,
+            description: `${humanDesc} — Skipped to execute new user instruction immediately`,
+            status: "recovered",
+            duration_ms: waitMs,
+          });
+          needsFreshObserve = false;
+          continue;
         }
 
         if (control.manualTakeover || reason === "__MANUAL_TAKEOVER__") {

@@ -1,11 +1,12 @@
 import crypto from "node:crypto";
 import { getFirebaseProjectConfig } from "./firebaseAuth.ts";
 import * as store from "./store.ts";
-import type { TaskRecord } from "./types.ts";
+import type { ScreenshotErrorCategory, TaskRecord } from "./types.ts";
 
 export const SCREENSHOT_CHUNK_BYTES = 400 * 1024; // 409,600 bytes per Firestore chunk doc
 export const MAX_SCREENSHOT_CHUNKS = 64;
 export const MAX_SCREENSHOT_BYTES = 20_000_000;
+const CHUNK_COMMIT_BATCH_SIZE = 4; // 4 x 400 KB raw (~2.13 MB base64) stays far below Firestore 10 MiB request limit
 
 export type FirestoreErrorKind =
   | "quota_exceeded"
@@ -23,10 +24,53 @@ export interface FirestoreUploadResult {
   screenshotId: string;
   chunkCount: number;
   uploadedChunks: number;
+  skippedChunks?: number;
   sha256: string;
   skippedDuplicate?: boolean;
+  verified?: boolean;
   errorKind?: FirestoreErrorKind;
+  errorCategory?: ScreenshotErrorCategory;
   errorMessage?: string;
+  quotaResetAt?: string | null;
+}
+
+const confirmedTaskPaths = new Set<string>();
+
+export function clearConfirmedTaskCache(): void {
+  confirmedTaskPaths.clear();
+}
+
+/**
+ * Computes the next midnight America/Los_Angeles (Pacific) reset instant as ISO-8601 UTC.
+ * Firestore free-tier daily read/write quotas reset at midnight Pacific time.
+ */
+export function computeNextPacificMidnightIso(nowMs = Date.now()): string {
+  const base = new Date(nowMs);
+  const fmt = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Los_Angeles",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
+  const parts = Object.fromEntries(fmt.formatToParts(base).map((p) => [p.type, p.value]));
+  const y = Number(parts.year);
+  const m = Number(parts.month);
+  const d = Number(parts.day);
+  const h = Number(parts.hour === "24" ? "0" : parts.hour);
+  const min = Number(parts.minute);
+  const sec = Number(parts.second);
+  const secondsElapsedToday = h * 3600 + min * 60 + sec;
+  const secondsUntilNextMidnight = Math.max(60, 86400 - secondsElapsedToday + 300); // +5 min buffer
+  const approx = new Date(base.getTime() + secondsUntilNextMidnight * 1000);
+  // Sanity-check year/month/day rolled cleanly without DST edge issues
+  if (!Number.isFinite(approx.getTime()) || Number.isNaN(y + m + d)) {
+    return new Date(nowMs + 24 * 60 * 60 * 1000).toISOString();
+  }
+  return approx.toISOString();
 }
 
 export interface FirestoreDownloadResult {
@@ -188,10 +232,12 @@ interface FirestoreHttpError extends Error {
   httpStatus: number;
   firestoreStatus?: string;
   kind: FirestoreErrorKind;
+  category: ScreenshotErrorCategory;
 }
 
-function classifyError(httpStatus: number, bodyText: string): {
+export function classifyFirestoreError(httpStatus: number, bodyText: string): {
   kind: FirestoreErrorKind;
+  category: ScreenshotErrorCategory;
   firestoreStatus?: string;
   message: string;
 } {
@@ -211,58 +257,104 @@ function classifyError(httpStatus: number, bodyText: string): {
   }
 
   const combined = `${parsedStatus} ${parsedMessage} ${bodyText}`.toLowerCase();
-  if (
-    httpStatus === 429 ||
-    parsedStatus === "RESOURCE_EXHAUSTED" ||
-    /quota|resource_exhausted|rate limit/i.test(combined)
-  ) {
+
+  // Distinguish HARD daily free-tier quota exhaustion from temporary rate limiting
+  const isDailyQuota =
+    /free daily (write|read|delete) units/i.test(combined) ||
+    /free tier database/i.test(combined) ||
+    /quota exceeded for quota metric/i.test(combined) ||
+    /daily.*quota/i.test(combined) ||
+    /quota.*per day/i.test(combined) ||
+    /write units per project/i.test(combined) ||
+    /read units per project/i.test(combined);
+
+  if (isDailyQuota) {
     return {
       kind: "quota_exceeded",
+      category: "daily_quota_exhausted",
       firestoreStatus: parsedStatus || "RESOURCE_EXHAUSTED",
       message:
         parsedMessage ||
-        "Firestore free-tier quota or rate limit exceeded. Local SQLite cache remains intact; retry sync shortly.",
+        "Free daily write units per project (free tier database) quota exceeded.",
     };
   }
-  if (httpStatus === 401 || httpStatus === 403 || parsedStatus === "PERMISSION_DENIED" || parsedStatus === "UNAUTHENTICATED") {
+
+  if (
+    httpStatus === 429 ||
+    parsedStatus === "RESOURCE_EXHAUSTED" ||
+    /quota|resource_exhausted|rate limit|too many requests/i.test(combined)
+  ) {
+    return {
+      kind: "quota_exceeded",
+      category: "rate_limited",
+      firestoreStatus: parsedStatus || "RESOURCE_EXHAUSTED",
+      message:
+        parsedMessage ||
+        "Firestore rate limit reached temporarily. Will retry automatically with backoff.",
+    };
+  }
+
+  if (httpStatus === 403 || parsedStatus === "PERMISSION_DENIED") {
     return {
       kind: "auth_error",
+      category: "permission_denied",
       firestoreStatus: parsedStatus || "PERMISSION_DENIED",
       message:
         parsedMessage ||
-        "Firestore authorization failed or Google sign-in token expired. Please refresh your Google sign-in.",
+        "Firestore permission denied. Verify account ownership and Firestore security rules.",
     };
   }
+
+  if (httpStatus === 401 || parsedStatus === "UNAUTHENTICATED") {
+    return {
+      kind: "auth_error",
+      category: "auth_error",
+      firestoreStatus: parsedStatus || "UNAUTHENTICATED",
+      message:
+        parsedMessage ||
+        "Firestore authentication failed or Google sign-in token expired. Please refresh your Google sign-in.",
+    };
+  }
+
   if (httpStatus === 404 || parsedStatus === "NOT_FOUND") {
     return {
       kind: "not_found",
+      category: "unknown",
       firestoreStatus: parsedStatus || "NOT_FOUND",
       message: parsedMessage || "Requested document was not found in Cloud Firestore.",
     };
   }
+
   if (httpStatus === 409 || parsedStatus === "ALREADY_EXISTS" || parsedStatus === "ABORTED") {
     return {
       kind: "conflict",
+      category: "unknown",
       firestoreStatus: parsedStatus || "ALREADY_EXISTS",
       message: parsedMessage || "Document conflict in Cloud Firestore.",
     };
   }
+
   if (httpStatus === 400 || parsedStatus === "INVALID_ARGUMENT" || parsedStatus === "FAILED_PRECONDITION") {
     return {
       kind: "validation_error",
+      category: "validation_error",
       firestoreStatus: parsedStatus || "INVALID_ARGUMENT",
       message: parsedMessage || "Firestore rejected document schema or query.",
     };
   }
+
   if (httpStatus === 0 || httpStatus >= 500 || parsedStatus === "UNAVAILABLE" || parsedStatus === "DEADLINE_EXCEEDED") {
     return {
       kind: "transient",
+      category: "network_transient",
       firestoreStatus: parsedStatus || `HTTP_${httpStatus}`,
       message: parsedMessage || `Temporary Firestore service error (HTTP ${httpStatus}).`,
     };
   }
+
   return {
     kind: "unknown",
+    category: "unknown",
     firestoreStatus: parsedStatus || `HTTP_${httpStatus}`,
     message: parsedMessage || `Firestore request failed (HTTP ${httpStatus}).`,
   };
@@ -272,12 +364,13 @@ function makeFirestoreError(
   httpStatus: number,
   bodyText: string
 ): FirestoreHttpError {
-  const info = classifyError(httpStatus, bodyText);
+  const info = classifyFirestoreError(httpStatus, bodyText);
   const err = new Error(info.message) as FirestoreHttpError;
   err.name = "FirestoreHttpError";
   err.httpStatus = httpStatus;
   err.firestoreStatus = info.firestoreStatus;
   err.kind = info.kind;
+  err.category = info.category;
   return err;
 }
 
@@ -329,6 +422,7 @@ async function fetchFirestoreJson<T>(
         ) as FirestoreHttpError;
         transientErr.httpStatus = 0;
         transientErr.kind = "transient";
+        transientErr.category = "network_transient";
         if (attempt + 1 >= maxAttempts) {
           throw transientErr;
         }
@@ -338,8 +432,10 @@ async function fetchFirestoreJson<T>(
       clearTimeout(timer);
     }
 
-    const delayMs = 300 * Math.pow(3, attempt);
-    await new Promise((r) => setTimeout(r, delayMs));
+    // Exponential backoff with jitter for transient errors only
+    const baseDelay = 300 * Math.pow(3, attempt);
+    const jitter = Math.floor(Math.random() * 150);
+    await new Promise((r) => setTimeout(r, baseDelay + jitter));
   }
 
   throw lastErr instanceof Error
@@ -368,21 +464,29 @@ async function getFirestoreDoc(
   }
 }
 
-async function commitWrite(
+async function commitWrites(
   idToken: string,
-  write: Record<string, unknown>
+  writes: Array<Record<string, unknown>>
 ): Promise<void> {
+  if (writes.length === 0) return;
   const { commitUrl } = getFirestoreBasePaths();
   await fetchFirestoreJson(
     commitUrl,
     idToken,
     {
       method: "POST",
-      body: { writes: [write] },
-      timeoutMs: 30_000,
+      body: { writes },
+      timeoutMs: 35_000,
     },
     3
   );
+}
+
+async function commitWrite(
+  idToken: string,
+  write: Record<string, unknown>
+): Promise<void> {
+  await commitWrites(idToken, [write]);
 }
 
 function sanitizeJsonValueForTask(val: unknown, depth = 0): unknown {
@@ -490,8 +594,13 @@ export async function ensureTaskExistsInFirestore(params: {
   taskId: string;
 }): Promise<void> {
   const relPath = `users/${params.firebaseUid}/tasks/${params.taskId}`;
+  if (confirmedTaskPaths.has(relPath)) return;
+
   const existing = await getFirestoreDoc(relPath, params.idToken);
-  if (existing) return;
+  if (existing) {
+    confirmedTaskPaths.add(relPath);
+    return;
+  }
 
   const task = store.getTask(params.taskId);
   if (!task) {
@@ -512,9 +621,11 @@ export async function ensureTaskExistsInFirestore(params: {
         { fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" },
       ],
     });
+    confirmedTaskPaths.add(relPath);
   } catch (err) {
     // Another concurrent sync may have created the parent task right before us
     if (err && typeof err === "object" && "kind" in err && (err as FirestoreHttpError).kind === "conflict") {
+      confirmedTaskPaths.add(relPath);
       return;
     }
     throw err;
@@ -650,6 +761,7 @@ export async function uploadScreenshotToFirestore(params: {
   const { docPrefix } = getFirestoreBasePaths();
   const relScreenshotPath = `users/${params.firebaseUid}/tasks/${params.taskId}/screenshots/${screenshotId}`;
   const screenshotDocName = `${docPrefix}/${relScreenshotPath}`;
+  let existingChunkHashes = new Map<number, { sha256: string; byteLength: number }>();
 
   try {
     await ensureTaskExistsInFirestore({
@@ -673,9 +785,73 @@ export async function uploadScreenshotToFirestore(params: {
         screenshotId,
         chunkCount,
         uploadedChunks: chunkCount,
+        skippedChunks: chunkCount,
         sha256,
         skippedDuplicate: true,
+        verified: true,
       };
+    }
+
+    // If resuming an incomplete upload with the same SHA-256, inspect existing chunks once
+    // to skip already-uploaded chunks and conserve Firestore write units.
+    if (
+      existingMeta &&
+      !params.forceReupload &&
+      existingMeta.sha256 === sha256 &&
+      Number(existingMeta.chunkCount) === chunkCount
+    ) {
+      try {
+        const existingChunks = await runOwnerScopedQuery(params.idToken, relScreenshotPath, {
+          from: [{ collectionId: "chunks" }],
+          select: {
+            fields: [
+              { fieldPath: "chunkIndex" },
+              { fieldPath: "sha256" },
+              { fieldPath: "byteLength" },
+            ],
+          },
+          where: {
+            compositeFilter: {
+              op: "AND",
+              filters: [
+                {
+                  fieldFilter: {
+                    field: { fieldPath: "ownerId" },
+                    op: "EQUAL",
+                    value: { stringValue: params.firebaseUid },
+                  },
+                },
+                {
+                  fieldFilter: {
+                    field: { fieldPath: "taskId" },
+                    op: "EQUAL",
+                    value: { stringValue: params.taskId },
+                  },
+                },
+                {
+                  fieldFilter: {
+                    field: { fieldPath: "screenshotId" },
+                    op: "EQUAL",
+                    value: { stringValue: screenshotId },
+                  },
+                },
+              ],
+            },
+          },
+          limit: chunkCount + 2,
+        });
+        for (const ch of existingChunks) {
+          const ci = Number(ch.chunkIndex);
+          if (Number.isInteger(ci) && ci >= 0 && ci < chunkCount) {
+            existingChunkHashes.set(ci, {
+              sha256: String(ch.sha256 || ""),
+              byteLength: Number(ch.byteLength || 0),
+            });
+          }
+        }
+      } catch {
+        // Non-fatal: proceed to upload chunks normally
+      }
     }
 
     if (!existingMeta) {
@@ -704,7 +880,7 @@ export async function uploadScreenshotToFirestore(params: {
           { fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" },
         ],
       });
-    } else {
+    } else if (existingMeta.uploadStatus !== "uploading" || existingMeta.sha256 !== sha256) {
       await commitWrite(params.idToken, {
         update: {
           name: screenshotDocName,
@@ -737,6 +913,7 @@ export async function uploadScreenshotToFirestore(params: {
     }
   } catch (err) {
     const fsErr = err as Partial<FirestoreHttpError>;
+    const category: ScreenshotErrorCategory = fsErr.category || "unknown";
     return {
       ok: false,
       screenshotId,
@@ -744,36 +921,109 @@ export async function uploadScreenshotToFirestore(params: {
       uploadedChunks: 0,
       sha256,
       errorKind: fsErr.kind || "unknown",
+      errorCategory: category,
       errorMessage: err instanceof Error ? err.message : "Failed preparing screenshot metadata in Firestore.",
+      quotaResetAt: category === "daily_quota_exhausted" ? computeNextPacificMidnightIso() : null,
     };
   }
 
   let uploadedChunks = 0;
+  let skippedChunks = 0;
   try {
+    const pendingWrites: Array<{
+      index: number;
+      chunkId: string;
+      docName: string;
+      chunkBuf: Buffer;
+      chunkSha: string;
+    }> = [];
+
     for (let i = 0; i < chunkCount; i++) {
       const start = i * SCREENSHOT_CHUNK_BYTES;
       const end = Math.min(start + SCREENSHOT_CHUNK_BYTES, totalBytes);
       const chunkBuf = params.buffer.subarray(start, end);
       const chunkSha = crypto.createHash("sha256").update(chunkBuf).digest("hex");
+      const prevChunk = existingChunkHashes.get(i);
+      if (
+        !params.forceReupload &&
+        prevChunk &&
+        prevChunk.sha256 === chunkSha &&
+        prevChunk.byteLength === chunkBuf.length
+      ) {
+        uploadedChunks++;
+        skippedChunks++;
+        continue;
+      }
       const chunkId = chunkIndexToId(i);
-      const chunkDocName = `${screenshotDocName}/chunks/${chunkId}`;
-
-      await upsertChunkDoc({
-        idToken: params.idToken,
-        docName: chunkDocName,
-        firebaseUid: params.firebaseUid,
-        taskId: params.taskId,
-        screenshotId,
+      pendingWrites.push({
+        index: i,
         chunkId,
-        chunkIndex: i,
-        chunkCount,
-        chunkBuffer: chunkBuf,
-        chunkSha256: chunkSha,
+        docName: `${screenshotDocName}/chunks/${chunkId}`,
+        chunkBuf,
+        chunkSha,
       });
-      uploadedChunks++;
     }
 
-    // All chunks uploaded cleanly; now atomically mark the screenshot complete
+    // Batch chunk creates where possible to reduce round-trips while staying well under 10 MiB commit limit
+    for (let i = 0; i < pendingWrites.length; i += CHUNK_COMMIT_BATCH_SIZE) {
+      const slice = pendingWrites.slice(i, i + CHUNK_COMMIT_BATCH_SIZE);
+      const writes = slice.map((item) => ({
+        update: {
+          name: item.docName,
+          fields: toFirestoreFields({
+            id: item.chunkId,
+            screenshotId,
+            taskId: params.taskId,
+            ownerId: params.firebaseUid,
+            chunkIndex: item.index,
+            chunkCount,
+            byteLength: item.chunkBuf.length,
+            sha256: item.chunkSha,
+            data: item.chunkBuf,
+          }),
+        },
+        currentDocument: { exists: false },
+        updateTransforms: [
+          { fieldPath: "createdAt", setToServerValue: "REQUEST_TIME" },
+          { fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" },
+        ],
+      }));
+      try {
+        await commitWrites(params.idToken, writes);
+        uploadedChunks += slice.length;
+      } catch (batchErr) {
+        const bFsErr = batchErr as Partial<FirestoreHttpError>;
+        // If batch failed because one or more chunks already existed, fall back to individual upsert for this slice only.
+        if (bFsErr.kind === "conflict") {
+          for (const item of slice) {
+            await upsertChunkDoc({
+              idToken: params.idToken,
+              docName: item.docName,
+              firebaseUid: params.firebaseUid,
+              taskId: params.taskId,
+              screenshotId,
+              chunkId: item.chunkId,
+              chunkIndex: item.index,
+              chunkCount,
+              chunkBuffer: item.chunkBuf,
+              chunkSha256: item.chunkSha,
+            });
+            uploadedChunks++;
+          }
+        } else {
+          throw batchErr;
+        }
+      }
+    }
+
+    if (uploadedChunks !== chunkCount) {
+      throw Object.assign(
+        new Error(`Chunk count verification failed (${uploadedChunks}/${chunkCount}).`),
+        { kind: "incomplete" as FirestoreErrorKind, category: "incomplete" as ScreenshotErrorCategory }
+      );
+    }
+
+    // All chunks uploaded and counted; atomically mark the screenshot complete
     await commitWrite(params.idToken, {
       update: {
         name: screenshotDocName,
@@ -794,28 +1044,40 @@ export async function uploadScreenshotToFirestore(params: {
       screenshotId,
       chunkCount,
       uploadedChunks: chunkCount,
+      skippedChunks,
       sha256,
+      verified: true,
     };
   } catch (err) {
     const fsErr = err as Partial<FirestoreHttpError>;
-    // Mark incomplete/failed in metadata so partial uploads are never treated as complete
-    try {
-      await commitWrite(params.idToken, {
-        update: {
-          name: screenshotDocName,
-          fields: toFirestoreFields({
-            uploadStatus: "failed",
-            uploadedChunks,
-          }),
-        },
-        updateMask: {
-          fieldPaths: ["uploadStatus", "uploadedChunks"],
-        },
-        currentDocument: { exists: true },
-        updateTransforms: [{ fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" }],
-      });
-    } catch {
-      // Best-effort failure status marker
+    const kind: FirestoreErrorKind = fsErr.kind || "unknown";
+    const category: ScreenshotErrorCategory = fsErr.category || "unknown";
+
+    // CRITICAL QUOTA OPTIMIZATION: Never issue an extra failure-status write when quota or auth failed!
+    if (
+      kind !== "quota_exceeded" &&
+      kind !== "auth_error" &&
+      category !== "daily_quota_exhausted" &&
+      category !== "rate_limited"
+    ) {
+      try {
+        await commitWrite(params.idToken, {
+          update: {
+            name: screenshotDocName,
+            fields: toFirestoreFields({
+              uploadStatus: "failed",
+              uploadedChunks,
+            }),
+          },
+          updateMask: {
+            fieldPaths: ["uploadStatus", "uploadedChunks"],
+          },
+          currentDocument: { exists: true },
+          updateTransforms: [{ fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" }],
+        });
+      } catch {
+        // Best-effort failure status marker
+      }
     }
 
     return {
@@ -823,12 +1085,15 @@ export async function uploadScreenshotToFirestore(params: {
       screenshotId,
       chunkCount,
       uploadedChunks,
+      skippedChunks,
       sha256,
-      errorKind: fsErr.kind || "unknown",
+      errorKind: kind,
+      errorCategory: category,
       errorMessage:
         err instanceof Error
           ? err.message
           : `Screenshot chunk upload failed after ${uploadedChunks}/${chunkCount} chunks.`,
+      quotaResetAt: category === "daily_quota_exhausted" ? computeNextPacificMidnightIso() : null,
     };
   }
 }

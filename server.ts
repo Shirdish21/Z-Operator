@@ -36,8 +36,14 @@ import {
   deleteTaskScreenshotsFromFirestore,
   downloadScreenshotFromFirestore,
   listTaskScreenshotsInFirestore,
-  uploadScreenshotToFirestore,
 } from "./server/firestoreScreenshots.ts";
+import {
+  getEffectiveQueueState,
+  processOwnerScreenshotQueue,
+  setScreenshotSyncStatusListener,
+  startScreenshotSyncScheduler,
+  stopScreenshotSyncScheduler,
+} from "./server/screenshotSyncQueue.ts";
 import {
   type AgentControlSignal,
   getConfiguredModel,
@@ -461,6 +467,17 @@ function sendReplayState(ws: WebSocket, taskId: string): void {
   if (!task || ws.readyState !== WebSocket.OPEN) return;
 
   ws.send(JSON.stringify({ type: "task_status", task }));
+  try {
+    ws.send(
+      JSON.stringify({
+        type: "screenshot_sync_status",
+        task_id: taskId,
+        summary: store.getScreenshotSyncSummaryForOwner(task.owner_id),
+      })
+    );
+  } catch {
+    // Non-fatal replay enrichment error
+  }
 
   for (const step of store.listSteps(taskId)) {
     if (ws.readyState === WebSocket.OPEN) {
@@ -526,6 +543,20 @@ function sendReplayState(ws: WebSocket, taskId: string): void {
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: "2mb" }));
+
+  // Recover any interrupted screenshot uploads and broadcast live queue updates to WS clients
+  startScreenshotSyncScheduler();
+  setScreenshotSyncStatusListener(({ ownerId, taskId, summary }) => {
+    for (const [rtTaskId, rt] of taskRuntimes.entries()) {
+      if (rt.ownerId === ownerId && (!taskId || rtTaskId === taskId) && rt.wsClients.size > 0) {
+        broadcast(rtTaskId, {
+          type: "screenshot_sync_status",
+          task_id: rtTaskId,
+          summary,
+        });
+      }
+    }
+  });
 
   // Public demo CRM surface (preserved for testing real Playwright form/table automation)
   app.use("/demo", express.static(DEMO_DIR));
@@ -1630,180 +1661,247 @@ async function startServer() {
     }
   );
 
+  async function submitAdditionalInstructionForTask(params: {
+    task: NonNullable<ReturnType<typeof store.getTask>>;
+    ownerId: string;
+    text: string;
+    clientRequestId?: string | null;
+    originUrl: string;
+  }): Promise<{
+    httpStatus: number;
+    payload: Record<string, unknown>;
+  }> {
+    const { task, ownerId, originUrl } = params;
+    const cleaned = params.text.trim();
+    if (!cleaned) {
+      return {
+        httpStatus: 400,
+        payload: { detail: "Please enter an additional instruction." },
+      };
+    }
+    if (cleaned.length > 2000) {
+      return {
+        httpStatus: 400,
+        payload: { detail: "Additional instruction must be 2000 characters or less." },
+      };
+    }
+
+    const clientRequestId =
+      typeof params.clientRequestId === "string" && params.clientRequestId.trim()
+        ? params.clientRequestId.trim().slice(0, 128)
+        : null;
+
+    const launchContinuationNow = () => {
+      const { continuedTask, followUpItem } = continueCompletedTask({
+        original: task,
+        ownerId,
+        followUpInstruction: cleaned,
+        originUrl,
+      });
+      return {
+        httpStatus: 201,
+        payload: {
+          ok: true,
+          continued: true,
+          auto_resumed: true,
+          instant_execution: true,
+          duplicate: false,
+          parent_task_id: task.id,
+          item: followUpItem,
+          additional_instructions: continuedTask.additional_instructions || [],
+          task: continuedTask,
+        },
+      };
+    };
+
+    // Terminal / blocked states immediately launch a linked continuation run preserving prior context
+    if (
+      task.status === "completed" ||
+      task.status === "partial" ||
+      task.status === "blocked" ||
+      task.status === "failed" ||
+      task.status === "cancelled"
+    ) {
+      return launchContinuationNow();
+    }
+
+    const rt = taskRuntimes.get(task.id);
+    // If the live execution loop is no longer running (e.g. after a backend restart),
+    // immediately spin up a linked continuation attempt so the instruction executes right away.
+    if (!rt || rt.control.cancelled) {
+      return launchContinuationNow();
+    }
+
+    const isActivelyRunning =
+      task.status === "running" || task.status === "planning" || task.status === "resuming";
+    const initialStatus = isActivelyRunning ? "processing" : "resuming";
+
+    const saved = store.appendAdditionalInstruction(task.id, ownerId, cleaned, {
+      status: initialStatus,
+      statusNote: isActivelyRunning
+        ? "Delivered instantly to the active agent."
+        : "Waking agent immediately to execute instruction.",
+      clientRequestId,
+    });
+    if (!saved) {
+      return {
+        httpStatus: 404,
+        payload: { detail: "Task not found or access denied." },
+      };
+    }
+
+    // Deduplicated submission: return existing item immediately without double-waking
+    if (saved.duplicate) {
+      return {
+        httpStatus: 200,
+        payload: {
+          ok: true,
+          duplicate: true,
+          auto_resumed: false,
+          instant_execution: false,
+          blocked_by_security: false,
+          reconnection_required: false,
+          reason: saved.item.blocked_reason || null,
+          item: saved.item,
+          additional_instructions: saved.task.additional_instructions || [],
+          task: saved.task,
+        },
+      };
+    }
+
+    if (!Array.isArray(rt.control.additionalInstructions)) {
+      rt.control.additionalInstructions = [];
+    }
+    const existingRuntimeIdx = rt.control.additionalInstructions.findIndex(
+      (item) => item.id === saved.item.id
+    );
+    if (existingRuntimeIdx >= 0) {
+      rt.control.additionalInstructions[existingRuntimeIdx] = saved.item;
+    } else {
+      rt.control.additionalInstructions.push(saved.item);
+    }
+    rt.control.instructionRevision = (rt.control.instructionRevision || 0) + 1;
+    rt.control.instructionWakePending = true;
+
+    let autoResumed = false;
+    let responseTask = saved.task;
+    let responseItem = saved.item;
+
+    // Wake ANY waiting/paused/blocked execution state immediately so the agent reads and executes the new instruction right away.
+    // Safety: For waiting_for_approval, we REJECT (never auto-approve) the pending consequential action so the agent skips it and acts on the new user instruction.
+    if (task.status === "waiting_for_approval") {
+      resolvePendingApproval(task.id, {
+        decision: "reject",
+        reason: "__SUPERSEDED_BY_INSTRUCTION__",
+      });
+      rt.control.paused = false;
+      rt.control.manualTakeover = false;
+      wakeResumeWaiters(rt.control);
+      autoResumed = true;
+    } else if (task.status === "needs_user_action" && rt.control.pendingInterventionResolver) {
+      const iResolver = rt.control.pendingInterventionResolver;
+      rt.control.pendingInterventionResolver = null;
+      rt.control.paused = false;
+      rt.control.manualTakeover = false;
+      wakeResumeWaiters(rt.control);
+      iResolver({ action: "continue_automatically", note: cleaned });
+      autoResumed = true;
+    } else if (task.status === "awaiting_decision" && rt.control.pendingDecisionResolver) {
+      const dResolver = rt.control.pendingDecisionResolver;
+      rt.control.pendingDecisionResolver = null;
+      rt.control.awaitingDecision = false;
+      rt.control.paused = false;
+      wakeResumeWaiters(rt.control);
+      dResolver("continue_searching");
+      autoResumed = true;
+    } else if (
+      task.status === "paused" ||
+      rt.control.paused ||
+      rt.control.manualTakeover ||
+      rt.control.resumeWaiters.length > 0
+    ) {
+      rt.control.paused = false;
+      rt.control.manualTakeover = false;
+      wakeResumeWaiters(rt.control);
+      autoResumed = true;
+    } else {
+      // Defensive wake in case a loop entered a wait between status read and persist
+      wakeResumeWaiters(rt.control);
+    }
+
+    if (autoResumed) {
+      const liveSession = await findLiveSessionForTask(ownerId, task);
+      if (liveSession) {
+        setSessionStatus(liveSession.id, "active");
+      }
+      responseTask = store.updateTask(
+        task.id,
+        {
+          status: "running",
+          manual_takeover: false,
+          ...(liveSession ? { session_id: liveSession.id } : {}),
+        },
+        true
+      );
+      broadcast(task.id, { type: "task_status", status: "running", task: responseTask });
+    }
+
+    broadcast(task.id, {
+      type: "additional_instruction",
+      item: responseItem,
+      additional_instructions: responseTask.additional_instructions || [],
+      auto_resumed: autoResumed,
+      instant_execution: true,
+      blocked_by_security: false,
+      reconnection_required: false,
+      reason: null,
+      task: responseTask,
+    });
+
+    return {
+      httpStatus: 201,
+      payload: {
+        ok: true,
+        duplicate: false,
+        auto_resumed: autoResumed,
+        instant_execution: true,
+        blocked_by_security: false,
+        reconnection_required: false,
+        reason: null,
+        item: responseItem,
+        additional_instructions: responseTask.additional_instructions || [],
+        task: responseTask,
+      },
+    };
+  }
+
   app.post(
     "/api/tasks/:taskId/additional-instructions",
     requireAuth,
     async (req: AuthenticatedRequest, res) => {
       const task = getOwnedTask(req.params.taskId, req.user!.id, res);
       if (!task) return;
-      if (
-        TERMINAL_TASK_STATUSES.has(task.status) &&
-        task.status !== "completed" &&
-        task.status !== "partial"
-      ) {
-        res.status(409).json({
-          detail: `Task is already ${task.status} and cannot accept additional instructions.`,
-        });
-        return;
-      }
       const rawText =
         typeof req.body?.instruction === "string"
           ? req.body.instruction
           : typeof req.body?.text === "string"
             ? req.body.text
             : "";
-      const cleaned = rawText.trim();
-      if (!cleaned) {
-        res.status(400).json({ detail: "Please enter an additional instruction." });
-        return;
-      }
-      if (cleaned.length > 2000) {
-        res.status(400).json({ detail: "Additional instruction must be 2000 characters or less." });
-        return;
-      }
-
-      // Completed / partial tasks spin up a linked continuation attempt while keeping the prior attempt immutable
-      if (task.status === "completed" || task.status === "partial") {
-        const originUrl = `${req.protocol}://${req.get("host")}`;
-        const { continuedTask, followUpItem } = continueCompletedTask({
-          original: task,
-          ownerId: req.user!.id,
-          followUpInstruction: cleaned,
-          originUrl,
-        });
-        res.status(201).json({
-          ok: true,
-          continued: true,
-          auto_resumed: true,
-          parent_task_id: task.id,
-          item: followUpItem,
-          additional_instructions: continuedTask.additional_instructions || [],
-          task: continuedTask,
-        });
-        return;
-      }
-
-      const saved = store.appendAdditionalInstruction(task.id, req.user!.id, cleaned, {
-        status: "received",
-        statusNote: "Instruction received and persisted.",
+      const clientRequestId =
+        typeof req.body?.client_request_id === "string"
+          ? req.body.client_request_id
+          : typeof req.body?.clientRequestId === "string"
+            ? req.body.clientRequestId
+            : null;
+      const originUrl = `${req.protocol}://${req.get("host")}`;
+      const result = await submitAdditionalInstructionForTask({
+        task,
+        ownerId: req.user!.id,
+        text: rawText,
+        clientRequestId,
+        originUrl,
       });
-      if (!saved) {
-        res.status(404).json({ detail: "Task not found or access denied." });
-        return;
-      }
-
-      const rt = taskRuntimes.get(task.id);
-      if (rt) {
-        if (!Array.isArray(rt.control.additionalInstructions)) {
-          rt.control.additionalInstructions = [];
-        }
-        if (!rt.control.additionalInstructions.some((item) => item.id === saved.item.id)) {
-          rt.control.additionalInstructions.push(saved.item);
-        }
-      }
-
-      let autoResumed = false;
-      let blockedBySecurity = false;
-      let blockReason: string | null = null;
-      let reconnectionRequired = false;
-      let responseTask = saved.task;
-      let responseItem = saved.item;
-
-      if (task.status === "paused" || task.status === "needs_user_action") {
-        const securityReason = getPauseSecurityBlockReason(task);
-        if (securityReason) {
-          blockedBySecurity = true;
-          blockReason = securityReason;
-          const marked = store.updateAdditionalInstructionStatus(
-            task.id,
-            req.user!.id,
-            saved.item.id,
-            "blocked",
-            `Auto-resume skipped: ${securityReason}`
-          );
-          if (marked) {
-            responseTask = marked;
-            responseItem =
-              (marked.additional_instructions || []).find((a) => a.id === saved.item.id) || saved.item;
-            if (rt && Array.isArray(rt.control.additionalInstructions)) {
-              const idx = rt.control.additionalInstructions.findIndex((a) => a.id === saved.item.id);
-              if (idx >= 0) rt.control.additionalInstructions[idx] = responseItem;
-            }
-          }
-        } else if (!rt || rt.control.cancelled) {
-          reconnectionRequired = true;
-          const marked = store.updateAdditionalInstructionStatus(
-            task.id,
-            req.user!.id,
-            saved.item.id,
-            "received",
-            "Live execution context is inactive after restart. Use Continue Task or Rerun to execute."
-          );
-          if (marked) {
-            responseTask = marked;
-            responseItem =
-              (marked.additional_instructions || []).find((a) => a.id === saved.item.id) || saved.item;
-          }
-        } else {
-          // Genuine auto-resume from ordinary pause
-          const marked = store.updateAdditionalInstructionStatus(
-            task.id,
-            req.user!.id,
-            saved.item.id,
-            "resuming",
-            "Waking paused agent automatically to incorporate instruction."
-          );
-          if (marked) {
-            responseTask = marked;
-            responseItem =
-              (marked.additional_instructions || []).find((a) => a.id === saved.item.id) || saved.item;
-            if (rt && Array.isArray(rt.control.additionalInstructions)) {
-              const idx = rt.control.additionalInstructions.findIndex((a) => a.id === saved.item.id);
-              if (idx >= 0) rt.control.additionalInstructions[idx] = responseItem;
-            }
-          }
-          rt.control.paused = false;
-          rt.control.manualTakeover = false;
-          rt.control.instructionWakePending = true;
-          wakeResumeWaiters(rt.control);
-          const liveSession = await findLiveSessionForTask(req.user!.id, task);
-          if (liveSession) {
-            setSessionStatus(liveSession.id, "active");
-          }
-          responseTask = store.updateTask(
-            task.id,
-            {
-              status: "running",
-              manual_takeover: false,
-              ...(liveSession ? { session_id: liveSession.id } : {}),
-            },
-            true
-          );
-          autoResumed = true;
-          broadcast(task.id, { type: "task_status", status: "running", task: responseTask });
-        }
-      }
-
-      broadcast(task.id, {
-        type: "additional_instruction",
-        item: responseItem,
-        additional_instructions: responseTask.additional_instructions || [],
-        auto_resumed: autoResumed,
-        blocked_by_security: blockedBySecurity,
-        reason: blockReason,
-        task: responseTask,
-      });
-
-      res.status(201).json({
-        ok: true,
-        auto_resumed: autoResumed,
-        blocked_by_security: blockedBySecurity,
-        reconnection_required: reconnectionRequired,
-        reason: blockReason,
-        item: responseItem,
-        additional_instructions: responseTask.additional_instructions || [],
-        task: responseTask,
-      });
+      res.status(result.httpStatus).json(result.payload);
     }
   );
 
@@ -2244,96 +2342,14 @@ async function startServer() {
     }
 
     const force = Boolean(req.body?.force);
-    const candidates = store.listOwnerScreenshotsForMigration(req.user!.id, force);
-    const results: Array<{
-      task_id: string;
-      filename: string;
-      status: string;
-      chunk_count?: number;
-      sha256?: string;
-      error?: string;
-    }> = [];
-    let migrated = 0;
-    let skipped = 0;
-    let failed = 0;
-    let haltedReason: string | null = null;
-
-    for (const item of candidates) {
-      store.updateTaskScreenshotCloudState(item.task_id, item.filename, {
-        cloudStatus: "uploading",
-        cloudProvider: "firestore",
-        cloudError: null,
-        sha256: item.sha256,
-      });
-
-      const up = await uploadScreenshotToFirestore({
-        idToken: fbAuth.idToken,
-        firebaseUid: fbAuth.firebaseUid,
-        taskId: item.task_id,
-        filename: item.filename,
-        buffer: item.data,
-        mimeType: item.mime_type,
-        stepIndex: item.step_index,
-        createdAtIso: item.created_at,
-        forceReupload: force,
-      });
-
-      if (up.ok) {
-        store.updateTaskScreenshotCloudState(item.task_id, item.filename, {
-          cloudStatus: "synced",
-          cloudProvider: "firestore",
-          cloudScreenshotId: up.screenshotId,
-          cloudChunkCount: up.chunkCount,
-          cloudUploadedAt: store.utcNowIso(),
-          cloudError: null,
-          sha256: up.sha256,
-        });
-        if (up.skippedDuplicate) {
-          skipped++;
-        } else {
-          migrated++;
-        }
-        results.push({
-          task_id: item.task_id,
-          filename: item.filename,
-          status: up.skippedDuplicate ? "already_synced" : "synced",
-          chunk_count: up.chunkCount,
-          sha256: up.sha256,
-        });
-      } else {
-        const nextStatus = up.errorKind === "quota_exceeded" ? "quota_exceeded" : "failed";
-        store.updateTaskScreenshotCloudState(item.task_id, item.filename, {
-          cloudStatus: nextStatus,
-          cloudProvider: "firestore",
-          cloudScreenshotId: up.screenshotId,
-          cloudChunkCount: up.chunkCount || null,
-          cloudError: up.errorMessage || "Upload failed.",
-          sha256: up.sha256 || item.sha256,
-        });
-        failed++;
-        results.push({
-          task_id: item.task_id,
-          filename: item.filename,
-          status: nextStatus,
-          error: up.errorMessage,
-        });
-        if (up.errorKind === "quota_exceeded" || up.errorKind === "auth_error") {
-          haltedReason = up.errorMessage || up.errorKind;
-          break;
-        }
-      }
-    }
-
-    res.json({
-      ok: failed === 0 && !haltedReason,
-      total_checked: candidates.length,
-      migrated,
-      skipped,
-      failed,
-      halted_reason: haltedReason,
-      summary: store.getScreenshotSyncSummaryForOwner(req.user!.id),
-      results,
+    const probe = Boolean(req.body?.probe);
+    const result = await processOwnerScreenshotQueue({
+      ownerId: req.user!.id,
+      fbAuth,
+      force,
+      probe,
     });
+    res.json(result);
   });
 
   app.get("/api/tasks/:taskId/screenshots", requireAuth, async (req: AuthenticatedRequest, res) => {
@@ -2341,10 +2357,11 @@ async function startServer() {
     if (!task) return;
     const localList = store.listTaskScreenshotsForTask(task.id);
     const byFilename = new Map(localList.map((s) => [s.filename, { ...s }]));
+    const queueState = getEffectiveQueueState(req.user!.id);
 
     const fbAuth = await resolveFirebaseAuthForRequest(req).catch(() => null);
     let cloudError: string | null = null;
-    if (fbAuth) {
+    if (fbAuth && !(queueState.paused && queueState.error_category === "daily_quota_exhausted")) {
       try {
         const cloudShots = await listTaskScreenshotsInFirestore({
           idToken: fbAuth.idToken,
@@ -2360,7 +2377,10 @@ async function startServer() {
                 ? "failed"
                 : "uploading";
           if (existing) {
-            existing.cloud_status = mappedStatus;
+            // Never overwrite local quota_exceeded status with generic failed/uploading from Firestore
+            if (existing.cloud_status !== "quota_exceeded" || mappedStatus === "synced") {
+              existing.cloud_status = mappedStatus;
+            }
             existing.cloud_provider = "firestore";
             existing.cloud_screenshot_id = cs.id;
             existing.cloud_chunk_count = cs.chunkCount;
@@ -2378,6 +2398,11 @@ async function startServer() {
               cloud_chunk_count: cs.chunkCount,
               cloud_uploaded_at: null,
               cloud_error: null,
+              error_category: null,
+              retry_count: 0,
+              next_retry_at: null,
+              duplicate_of: null,
+              verified_at: null,
               created_at: cs.createdAtIso,
               has_local_cache: false,
             });
@@ -2386,6 +2411,8 @@ async function startServer() {
       } catch (err) {
         cloudError = err instanceof Error ? err.message : "Failed listing cloud screenshots.";
       }
+    } else if (queueState.paused && queueState.error_category === "daily_quota_exhausted") {
+      cloudError = queueState.paused_message || store.QUOTA_PAUSED_BANNER_MESSAGE;
     }
 
     const items = Array.from(byFilename.values()).sort(
@@ -2395,6 +2422,7 @@ async function startServer() {
       task_id: task.id,
       firebase_session_active: Boolean(fbAuth),
       cloud_error: cloudError,
+      queue_state: queueState,
       screenshots: items,
     });
   });
@@ -2434,60 +2462,58 @@ async function startServer() {
         return;
       }
 
-      store.updateTaskScreenshotCloudState(task.id, safeName, {
-        cloudStatus: "uploading",
-        cloudProvider: "firestore",
-        cloudError: null,
-        sha256: storedShot.sha256,
-      });
-
-      const up = await uploadScreenshotToFirestore({
-        idToken: fbAuth.idToken,
-        firebaseUid: fbAuth.firebaseUid,
-        taskId: task.id,
-        filename: safeName,
-        buffer: storedShot.data,
-        mimeType: storedShot.mime_type,
-        stepIndex: storedShot.step_index,
-        createdAtIso: storedShot.created_at,
-        forceReupload: Boolean(req.body?.force),
-      });
-
-      if (up.ok) {
-        const uploadedAt = store.utcNowIso();
-        store.updateTaskScreenshotCloudState(task.id, safeName, {
-          cloudStatus: "synced",
-          cloudProvider: "firestore",
-          cloudScreenshotId: up.screenshotId,
-          cloudChunkCount: up.chunkCount,
-          cloudUploadedAt: uploadedAt,
-          cloudError: null,
-          sha256: up.sha256,
-        });
-        res.json({
-          ok: true,
-          screenshot_id: up.screenshotId,
-          chunk_count: up.chunkCount,
-          sha256: up.sha256,
-          cloud_status: "synced",
-          skipped_duplicate: Boolean(up.skippedDuplicate),
+      const force = Boolean(req.body?.force);
+      const probe = Boolean(req.body?.probe);
+      const qState = getEffectiveQueueState(req.user!.id);
+      if (qState.paused && qState.error_category === "daily_quota_exhausted" && !probe) {
+        res.status(429).json({
+          detail: qState.paused_message || store.QUOTA_PAUSED_BANNER_MESSAGE,
+          cloud_status: "quota_exceeded",
+          blocked_by_quota: true,
+          error_category: "daily_quota_exhausted",
+          resume_after: qState.resume_after,
+          queue_state: qState,
         });
         return;
       }
 
-      const failedStatus = up.errorKind === "quota_exceeded" ? "quota_exceeded" : "failed";
-      store.updateTaskScreenshotCloudState(task.id, safeName, {
-        cloudStatus: failedStatus,
-        cloudProvider: "firestore",
-        cloudScreenshotId: up.screenshotId,
-        cloudChunkCount: up.chunkCount || null,
-        cloudError: up.errorMessage || "Upload failed.",
-        sha256: up.sha256 || storedShot.sha256,
+      const queueResult = await processOwnerScreenshotQueue({
+        ownerId: req.user!.id,
+        fbAuth,
+        taskIdFilter: task.id,
+        force,
+        probe,
       });
-      res.status(up.errorKind === "quota_exceeded" ? 429 : 502).json({
-        detail: up.errorMessage || "Cloud Firestore screenshot upload failed.",
-        cloud_status: failedStatus,
-        errorKind: up.errorKind || "unknown",
+      const itemResult = queueResult.results.find(
+        (r) => r.task_id === task.id && r.filename === safeName
+      );
+      const refreshed = store.getTaskScreenshot(task.id, safeName);
+
+      if (refreshed?.cloud_status === "synced") {
+        res.json({
+          ok: true,
+          screenshot_id: refreshed.cloud_screenshot_id,
+          chunk_count: refreshed.cloud_chunk_count,
+          sha256: refreshed.sha256,
+          cloud_status: "synced",
+          skipped_duplicate: itemResult?.status === "already_synced",
+        });
+        return;
+      }
+
+      const status = refreshed?.cloud_status || itemResult?.status || "failed";
+      const errCat = refreshed?.error_category || itemResult?.error_category || queueResult.error_category || "unknown";
+      res.status(status === "quota_exceeded" || queueResult.blocked_by_quota ? 429 : 502).json({
+        detail:
+          refreshed?.cloud_error ||
+          itemResult?.error ||
+          queueResult.halted_reason ||
+          "Cloud Firestore screenshot upload failed.",
+        cloud_status: status,
+        blocked_by_quota: queueResult.blocked_by_quota,
+        error_category: errCat,
+        resume_after: queueResult.resume_after,
+        queue_state: queueResult.summary.queue_state,
       });
     }
   );
@@ -2540,6 +2566,9 @@ async function startServer() {
           res.setHeader("X-Content-Type-Options", "nosniff");
           res.setHeader("X-Screenshot-Source", "local_cache");
           res.setHeader("X-Screenshot-Cloud-Status", storedShot.cloud_status || "pending");
+          if (storedShot.error_category) {
+            res.setHeader("X-Screenshot-Error-Category", storedShot.error_category);
+          }
           res.setHeader("X-Screenshot-Sha256", storedShot.sha256 || "");
           res.setHeader("X-Screenshot-Chunks", String(storedShot.cloud_chunk_count ?? ""));
           res.setHeader("Cache-Control", "private, max-age=300");
@@ -4062,9 +4091,11 @@ async function startServer() {
     });
   });
 
-  wss.on("connection", (ws: WebSocket, _req: http.IncomingMessage, taskId: string) => {
+  wss.on("connection", (ws: WebSocket, req: http.IncomingMessage, taskId: string) => {
     let authenticated = false;
+    let attachedUserId: string | null = null;
     let attachedRuntime: TaskRuntime | null = null;
+    const reqOriginUrl = `http://${req.headers.host || `${HOST}:${PORT}`}`;
 
     const authTimeout = setTimeout(() => {
       if (!authenticated && ws.readyState === WebSocket.OPEN) {
@@ -4073,31 +4104,98 @@ async function startServer() {
     }, 5_000);
 
     ws.on("message", (raw) => {
-      if (authenticated) return;
-      try {
-        const msg = JSON.parse(String(raw)) as { type?: string; token?: string };
-        if (msg.type !== "auth" || typeof msg.token !== "string") {
-          ws.close(4001, "Expected auth handshake");
-          return;
+      if (!authenticated) {
+        try {
+          const msg = JSON.parse(String(raw)) as { type?: string; token?: string };
+          if (msg.type !== "auth" || typeof msg.token !== "string") {
+            ws.close(4001, "Expected auth handshake");
+            return;
+          }
+          const user = resolveUserFromToken(msg.token);
+          if (!user) {
+            ws.close(4001, "Invalid token");
+            return;
+          }
+          const task = store.getTask(taskId);
+          if (!task || task.owner_id !== user.id) {
+            ws.close(4003, "Forbidden");
+            return;
+          }
+          authenticated = true;
+          attachedUserId = user.id;
+          clearTimeout(authTimeout);
+          attachedRuntime = ensureRuntime(taskId, user.id);
+          attachedRuntime.wsClients.add(ws);
+          sendReplayState(ws, taskId);
+        } catch {
+          ws.close(4001, "Invalid handshake payload");
         }
-        const user = resolveUserFromToken(msg.token);
-        if (!user) {
-          ws.close(4001, "Invalid token");
-          return;
-        }
-        const task = store.getTask(taskId);
-        if (!task || task.owner_id !== user.id) {
-          ws.close(4003, "Forbidden");
-          return;
-        }
-        authenticated = true;
-        clearTimeout(authTimeout);
-        attachedRuntime = ensureRuntime(taskId, user.id);
-        attachedRuntime.wsClients.add(ws);
-        sendReplayState(ws, taskId);
-      } catch {
-        ws.close(4001, "Invalid handshake payload");
+        return;
       }
+
+      // Post-authentication real-time instruction & state-sync channel
+      void (async () => {
+        try {
+          const msg = JSON.parse(String(raw)) as {
+            type?: string;
+            text?: string;
+            instruction?: string;
+            client_request_id?: string;
+            clientRequestId?: string;
+          };
+          if (msg.type === "sync_state") {
+            sendReplayState(ws, taskId);
+            return;
+          }
+          if (msg.type === "submit_instruction" && attachedUserId) {
+            const task = store.getTask(taskId);
+            if (!task || task.owner_id !== attachedUserId) {
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(
+                  JSON.stringify({
+                    type: "instruction_ack",
+                    ok: false,
+                    client_request_id: msg.client_request_id || msg.clientRequestId || null,
+                    detail: "Task not found or access denied.",
+                  })
+                );
+              }
+              return;
+            }
+            const text =
+              typeof msg.instruction === "string"
+                ? msg.instruction
+                : typeof msg.text === "string"
+                  ? msg.text
+                  : "";
+            const clientRequestId =
+              typeof msg.client_request_id === "string"
+                ? msg.client_request_id
+                : typeof msg.clientRequestId === "string"
+                  ? msg.clientRequestId
+                  : null;
+            const result = await submitAdditionalInstructionForTask({
+              task,
+              ownerId: attachedUserId,
+              text,
+              clientRequestId,
+              originUrl: reqOriginUrl,
+            });
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(
+                JSON.stringify({
+                  type: "instruction_ack",
+                  client_request_id: clientRequestId,
+                  status_code: result.httpStatus,
+                  ...result.payload,
+                })
+              );
+            }
+          }
+        } catch {
+          // Ignore malformed post-auth frames safely
+        }
+      })();
     });
 
     const cleanup = () => {
@@ -4159,6 +4257,7 @@ async function startServer() {
   const gracefulShutdown = () => {
     if (shuttingDown) return;
     shuttingDown = true;
+    stopScreenshotSyncScheduler();
     void (async () => {
       try {
         await closeAllManagedBrowsersOnShutdown();

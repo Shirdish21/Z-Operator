@@ -33,6 +33,8 @@ import {
   type ResearchMode,
   type ResearchStats,
   type ScreenshotCloudStatus,
+  type ScreenshotErrorCategory,
+  type ScreenshotSyncQueueState,
   type SessionTokenRecord,
   type StepRecord,
   type StepStatus,
@@ -307,6 +309,39 @@ db.exec(`
     PRIMARY KEY (task_id, filename)
   );
 
+  CREATE TABLE IF NOT EXISTS screenshot_sync_state (
+    owner_id TEXT PRIMARY KEY,
+    paused INTEGER NOT NULL DEFAULT 0,
+    error_category TEXT,
+    pause_reason TEXT,
+    paused_at TEXT,
+    resume_after TEXT,
+    last_error TEXT,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS task_instructions (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    owner_id TEXT NOT NULL,
+    client_request_id TEXT,
+    text TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'received',
+    status_note TEXT,
+    blocked_reason TEXT,
+    attempt_number INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    queued_at TEXT,
+    processed_at TEXT,
+    applied_at TEXT
+  );
+
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_task_instructions_dedupe
+    ON task_instructions(task_id, client_request_id)
+    WHERE client_request_id IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS idx_task_instructions_task_seq
+    ON task_instructions(task_id, seq ASC);
   CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(owner_id, created_at DESC);
   CREATE INDEX IF NOT EXISTS idx_task_steps_task ON task_steps(task_id, step_index);
   CREATE INDEX IF NOT EXISTS idx_task_screenshots_task ON task_screenshots(task_id);
@@ -377,12 +412,21 @@ const shotColumnMigrations: Array<[string, string]> = [
   ["cloud_chunk_count", "INTEGER"],
   ["cloud_uploaded_at", "TEXT"],
   ["cloud_error", "TEXT"],
+  ["error_category", "TEXT"],
+  ["retry_count", "INTEGER NOT NULL DEFAULT 0"],
+  ["next_retry_at", "TEXT"],
+  ["last_attempt_at", "TEXT"],
+  ["duplicate_of", "TEXT"],
+  ["verified_at", "TEXT"],
 ];
 for (const [col, def] of shotColumnMigrations) {
   if (!existingShotCols.includes(col)) {
     db.exec(`ALTER TABLE task_screenshots ADD COLUMN ${col} ${def}`);
   }
 }
+
+db.exec("CREATE INDEX IF NOT EXISTS idx_task_screenshots_sha ON task_screenshots(sha256)");
+db.exec("CREATE INDEX IF NOT EXISTS idx_task_screenshots_status ON task_screenshots(cloud_status)");
 
 export function deriveShortTaskTitle(instruction: string): string {
   const cleaned = String(instruction || "")
@@ -423,6 +467,7 @@ function parseAdditionalInstructions(raw: unknown): AdditionalInstructionItem[] 
     if (!Array.isArray(parsed)) return [];
     const validStatuses = new Set<string>([
       "received",
+      "queued",
       "resuming",
       "processing",
       "executing",
@@ -446,8 +491,23 @@ function parseAdditionalInstructions(raw: unknown): AdditionalInstructionItem[] 
         if (typeof item.status_note === "string" && item.status_note.trim()) {
           entry.status_note = item.status_note.trim().slice(0, 400);
         }
+        if (typeof item.blocked_reason === "string" && item.blocked_reason.trim()) {
+          entry.blocked_reason = item.blocked_reason.trim().slice(0, 400);
+        }
+        if (typeof item.client_request_id === "string" && item.client_request_id.trim()) {
+          entry.client_request_id = item.client_request_id.trim().slice(0, 128);
+        }
+        if (typeof item.seq === "number" && Number.isFinite(item.seq)) {
+          entry.seq = Math.floor(item.seq);
+        }
+        if (typeof item.queued_at === "string" && item.queued_at.trim()) {
+          entry.queued_at = item.queued_at.trim();
+        }
         if (typeof item.processed_at === "string" && item.processed_at.trim()) {
           entry.processed_at = item.processed_at.trim();
+        }
+        if (typeof item.applied_at === "string" && item.applied_at.trim()) {
+          entry.applied_at = item.applied_at.trim();
         }
         if (typeof item.attempt_number === "number" && Number.isFinite(item.attempt_number)) {
           entry.attempt_number = Math.max(1, Math.floor(item.attempt_number));
@@ -459,6 +519,92 @@ function parseAdditionalInstructions(raw: unknown): AdditionalInstructionItem[] 
     return [];
   }
 }
+
+function rowToInstructionItem(r: Record<string, unknown>): AdditionalInstructionItem {
+  return {
+    id: String(r.id),
+    text: String(r.text),
+    created_at: String(r.created_at),
+    status: (r.status ? String(r.status) : "received") as AdditionalInstructionStatus,
+    status_note: r.status_note ? String(r.status_note) : null,
+    blocked_reason: r.blocked_reason ? String(r.blocked_reason) : null,
+    client_request_id: r.client_request_id ? String(r.client_request_id) : null,
+    seq: r.seq !== null && r.seq !== undefined ? Number(r.seq) : null,
+    queued_at: r.queued_at ? String(r.queued_at) : null,
+    processed_at: r.processed_at ? String(r.processed_at) : null,
+    applied_at: r.applied_at ? String(r.applied_at) : null,
+    attempt_number:
+      r.attempt_number !== null && r.attempt_number !== undefined
+        ? Number(r.attempt_number)
+        : 1,
+  };
+}
+
+function syncTaskInstructionsJson(taskId: string, ownerId: string): AdditionalInstructionItem[] {
+  const rows = db
+    .prepare(
+      `SELECT seq, id, text, status, status_note, blocked_reason, client_request_id,
+              attempt_number, created_at, queued_at, processed_at, applied_at
+       FROM task_instructions
+       WHERE task_id = ? AND owner_id = ?
+       ORDER BY seq ASC`
+    )
+    .all(taskId, ownerId) as Array<Record<string, unknown>>;
+  const items = rows.map(rowToInstructionItem).slice(-100);
+  db.prepare(
+    "UPDATE tasks SET additional_instructions_json = ? WHERE id = ? AND owner_id = ?"
+  ).run(JSON.stringify(items), taskId, ownerId);
+  return items;
+}
+
+function backfillTaskInstructionsTable(): void {
+  try {
+    const taskRows = db
+      .prepare(
+        "SELECT id, owner_id, attempt_number, additional_instructions_json FROM tasks WHERE additional_instructions_json IS NOT NULL"
+      )
+      .all() as Array<{
+      id: string;
+      owner_id: string;
+      attempt_number: number | null;
+      additional_instructions_json: string;
+    }>;
+    const insertStmt = db.prepare(`
+      INSERT OR IGNORE INTO task_instructions (
+        id, task_id, owner_id, client_request_id, text, status, status_note,
+        blocked_reason, attempt_number, created_at, queued_at, processed_at, applied_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const row of taskRows) {
+      const items = parseAdditionalInstructions(row.additional_instructions_json);
+      for (const item of items) {
+        insertStmt.run(
+          item.id,
+          row.id,
+          row.owner_id,
+          item.client_request_id ?? null,
+          item.text,
+          item.status ?? "received",
+          item.status_note ?? null,
+          item.blocked_reason ?? null,
+          item.attempt_number ?? row.attempt_number ?? 1,
+          item.created_at,
+          item.queued_at ?? item.created_at,
+          item.processed_at ?? null,
+          item.applied_at ?? (item.status === "applied" ? item.processed_at ?? item.created_at : null)
+        );
+      }
+    }
+  } catch (err) {
+    console.warn(
+      "[store] task_instructions backfill skipped:",
+      err instanceof Error ? err.message : err
+    );
+  }
+}
+
+backfillTaskInstructionsTable();
 
 // Seed default CRM records if empty
 const crmCountRow = db.prepare("SELECT COUNT(*) as count FROM crm_records").get() as { count: number };
@@ -1407,34 +1553,140 @@ export function updateTask(
   return updated;
 }
 
+export function listTaskInstructions(
+  taskId: string,
+  ownerId: string
+): AdditionalInstructionItem[] {
+  const existing = getTask(taskId);
+  if (!existing || existing.owner_id !== ownerId) return [];
+  const rows = db
+    .prepare(
+      `SELECT seq, id, text, status, status_note, blocked_reason, client_request_id,
+              attempt_number, created_at, queued_at, processed_at, applied_at
+       FROM task_instructions
+       WHERE task_id = ? AND owner_id = ?
+       ORDER BY seq ASC`
+    )
+    .all(taskId, ownerId) as Array<Record<string, unknown>>;
+  if (rows.length === 0 && Array.isArray(existing.additional_instructions) && existing.additional_instructions.length > 0) {
+    return existing.additional_instructions;
+  }
+  return rows.map(rowToInstructionItem);
+}
+
 export function appendAdditionalInstruction(
   taskId: string,
   ownerId: string,
   text: string,
-  options?: { status?: AdditionalInstructionStatus; statusNote?: string | null }
-): { item: AdditionalInstructionItem; task: TaskRecord } | null {
+  options?: {
+    status?: AdditionalInstructionStatus;
+    statusNote?: string | null;
+    blockedReason?: string | null;
+    clientRequestId?: string | null;
+  }
+): { item: AdditionalInstructionItem; task: TaskRecord; duplicate?: boolean } | null {
   const existing = getTask(taskId);
   if (!existing || existing.owner_id !== ownerId) return null;
   const cleaned = String(text || "").trim().slice(0, 2000);
   if (!cleaned) return null;
-  const item: AdditionalInstructionItem = {
-    id: crypto.randomUUID(),
+
+  const clientReqId =
+    typeof options?.clientRequestId === "string" && options.clientRequestId.trim()
+      ? options.clientRequestId.trim().slice(0, 128)
+      : null;
+
+  // Idempotency guard against duplicate clicks, HTTP retries, and WS reconnects
+  if (clientReqId) {
+    const dupRow = db
+      .prepare(
+        `SELECT seq, id, text, status, status_note, blocked_reason, client_request_id,
+                attempt_number, created_at, queued_at, processed_at, applied_at
+         FROM task_instructions
+         WHERE task_id = ? AND owner_id = ? AND client_request_id = ?`
+      )
+      .get(taskId, ownerId, clientReqId) as Record<string, unknown> | undefined;
+    if (dupRow) {
+      return {
+        item: rowToInstructionItem(dupRow),
+        task: existing,
+        duplicate: true,
+      };
+    }
+  }
+
+  const now = utcNowIso();
+  const id = crypto.randomUUID();
+  const status: AdditionalInstructionStatus = options?.status ?? "received";
+  const queuedAt = status === "queued" || status === "resuming" ? now : null;
+  const attemptNumber = existing.attempt_number ?? 1;
+
+  try {
+    db.prepare(`
+      INSERT INTO task_instructions (
+        id, task_id, owner_id, client_request_id, text, status, status_note,
+        blocked_reason, attempt_number, created_at, queued_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      id,
+      taskId,
+      ownerId,
+      clientReqId,
+      cleaned,
+      status,
+      options?.statusNote ?? null,
+      options?.blockedReason ?? null,
+      attemptNumber,
+      now,
+      queuedAt
+    );
+  } catch (err) {
+    // Handle race condition where duplicate client_request_id arrived concurrently
+    if (clientReqId) {
+      const dupRow = db
+        .prepare(
+          `SELECT seq, id, text, status, status_note, blocked_reason, client_request_id,
+                  attempt_number, created_at, queued_at, processed_at, applied_at
+           FROM task_instructions
+           WHERE task_id = ? AND owner_id = ? AND client_request_id = ?`
+        )
+        .get(taskId, ownerId, clientReqId) as Record<string, unknown> | undefined;
+      if (dupRow) {
+        return {
+          item: rowToInstructionItem(dupRow),
+          task: getTask(taskId) || existing,
+          duplicate: true,
+        };
+      }
+    }
+    throw err;
+  }
+
+  const items = syncTaskInstructionsJson(taskId, ownerId);
+  const insertedItem = items.find((i) => i.id === id) || {
+    id,
     text: cleaned,
-    created_at: utcNowIso(),
-    status: options?.status ?? "received",
+    created_at: now,
+    status,
     status_note: options?.statusNote ?? null,
-    attempt_number: existing.attempt_number ?? 1,
+    blocked_reason: options?.blockedReason ?? null,
+    client_request_id: clientReqId,
+    queued_at: queuedAt,
+    attempt_number: attemptNumber,
   };
-  const nextList = [...(existing.additional_instructions || []), item].slice(-100);
-  const nextLogs = [...(existing.logs || []), `[${item.created_at}] Additional user instruction: ${cleaned}`];
+
+  const nextLogs = [...(existing.logs || []), `[${now}] Additional user instruction: ${cleaned}`];
   if (nextLogs.length > 200) {
     nextLogs.splice(0, nextLogs.length - 200);
   }
-  db.prepare(
-    "UPDATE tasks SET additional_instructions_json = ?, logs_json = ? WHERE id = ? AND owner_id = ?"
-  ).run(JSON.stringify(nextList), JSON.stringify(nextLogs), taskId, ownerId);
+  db.prepare("UPDATE tasks SET logs_json = ? WHERE id = ? AND owner_id = ?").run(
+    JSON.stringify(nextLogs),
+    taskId,
+    ownerId
+  );
+
   const updated = getTask(taskId)!;
-  return { item, task: updated };
+  return { item: insertedItem, task: updated, duplicate: false };
 }
 
 export function updateAdditionalInstructionStatus(
@@ -1442,18 +1694,77 @@ export function updateAdditionalInstructionStatus(
   ownerId: string,
   itemId: string,
   status: AdditionalInstructionStatus,
-  statusNote?: string | null
+  statusNote?: string | null,
+  blockedReason?: string | null
 ): TaskRecord | null {
   const existing = getTask(taskId);
   if (!existing || existing.owner_id !== ownerId) return null;
   const now = utcNowIso();
+
+  const row = db
+    .prepare(
+      "SELECT id, status_note, blocked_reason, queued_at, processed_at, applied_at FROM task_instructions WHERE id = ? AND task_id = ? AND owner_id = ?"
+    )
+    .get(itemId, taskId, ownerId) as Record<string, unknown> | undefined;
+
+  if (row) {
+    const nextNote = statusNote !== undefined ? statusNote : (row.status_note ? String(row.status_note) : null);
+    const nextBlocked =
+      blockedReason !== undefined
+        ? blockedReason
+        : status === "applied" || status === "processing" || status === "executing" || status === "resuming"
+          ? null
+          : row.blocked_reason
+            ? String(row.blocked_reason)
+            : null;
+    const nextQueuedAt = row.queued_at ? String(row.queued_at) : status === "queued" ? now : null;
+    const nextProcessedAt =
+      status === "processing" || status === "executing" || status === "applied" || status === "blocked"
+        ? now
+        : row.processed_at
+          ? String(row.processed_at)
+          : null;
+    const nextAppliedAt =
+      status === "applied" ? now : row.applied_at ? String(row.applied_at) : null;
+
+    db.prepare(`
+      UPDATE task_instructions
+      SET status = ?, status_note = ?, blocked_reason = ?, queued_at = ?, processed_at = ?, applied_at = ?
+      WHERE id = ? AND task_id = ? AND owner_id = ?
+    `).run(
+      status,
+      nextNote,
+      nextBlocked,
+      nextQueuedAt,
+      nextProcessedAt,
+      nextAppliedAt,
+      itemId,
+      taskId,
+      ownerId
+    );
+    syncTaskInstructionsJson(taskId, ownerId);
+    return getTask(taskId);
+  }
+
+  // Fallback for legacy instructions that only lived inside tasks.additional_instructions_json
   const nextList = (existing.additional_instructions || []).map((entry) =>
     entry.id === itemId
       ? {
           ...entry,
           status,
           status_note: statusNote !== undefined ? statusNote : entry.status_note ?? null,
-          processed_at: status === "applied" || status === "blocked" ? now : entry.processed_at ?? null,
+          blocked_reason:
+            blockedReason !== undefined
+              ? blockedReason
+              : status === "applied"
+                ? null
+                : entry.blocked_reason ?? null,
+          queued_at: entry.queued_at ?? (status === "queued" ? now : null),
+          processed_at:
+            status === "processing" || status === "executing" || status === "applied" || status === "blocked"
+              ? now
+              : entry.processed_at ?? null,
+          applied_at: status === "applied" ? now : entry.applied_at ?? null,
         }
       : entry
   );
@@ -1755,6 +2066,145 @@ export function saveTaskScreenshot(
   }
 }
 
+export const QUOTA_PAUSED_BANNER_MESSAGE =
+  "Cloud synchronization paused — Firestore daily quota exhausted. All screenshots are safely retained locally.";
+
+export function getScreenshotSyncState(ownerId: string): ScreenshotSyncQueueState {
+  const row = db
+    .prepare(
+      `SELECT paused, error_category, pause_reason, paused_at, resume_after, last_error
+       FROM screenshot_sync_state WHERE owner_id = ?`
+    )
+    .get(ownerId) as Record<string, unknown> | undefined;
+  if (!row) {
+    return {
+      paused: false,
+      error_category: null,
+      pause_reason: null,
+      paused_at: null,
+      resume_after: null,
+      last_error: null,
+      paused_message: null,
+    };
+  }
+  const paused = Boolean(row.paused);
+  const errorCategory = row.error_category ? (String(row.error_category) as ScreenshotErrorCategory) : null;
+  const pauseReason = row.pause_reason ? String(row.pause_reason) : null;
+  return {
+    paused,
+    error_category: errorCategory,
+    pause_reason: pauseReason,
+    paused_at: row.paused_at ? String(row.paused_at) : null,
+    resume_after: row.resume_after ? String(row.resume_after) : null,
+    last_error: row.last_error ? String(row.last_error) : null,
+    paused_message:
+      paused && errorCategory === "daily_quota_exhausted"
+        ? QUOTA_PAUSED_BANNER_MESSAGE
+        : paused
+          ? pauseReason || "Cloud synchronization paused. All screenshots are safely retained locally."
+          : null,
+  };
+}
+
+export function setScreenshotSyncState(
+  ownerId: string,
+  patch: {
+    paused: boolean;
+    errorCategory?: ScreenshotErrorCategory | null;
+    pauseReason?: string | null;
+    pausedAt?: string | null;
+    resumeAfter?: string | null;
+    lastError?: string | null;
+  }
+): ScreenshotSyncQueueState {
+  const now = utcNowIso();
+  db.prepare(`
+    INSERT INTO screenshot_sync_state (
+      owner_id, paused, error_category, pause_reason, paused_at, resume_after, last_error, updated_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(owner_id) DO UPDATE SET
+      paused = excluded.paused,
+      error_category = excluded.error_category,
+      pause_reason = excluded.pause_reason,
+      paused_at = excluded.paused_at,
+      resume_after = excluded.resume_after,
+      last_error = excluded.last_error,
+      updated_at = excluded.updated_at
+  `).run(
+    ownerId,
+    patch.paused ? 1 : 0,
+    patch.errorCategory ?? null,
+    patch.pauseReason ?? null,
+    patch.paused ? patch.pausedAt ?? now : null,
+    patch.paused ? patch.resumeAfter ?? null : null,
+    patch.lastError ?? null,
+    now
+  );
+  return getScreenshotSyncState(ownerId);
+}
+
+export function clearScreenshotSyncState(ownerId: string): ScreenshotSyncQueueState {
+  return setScreenshotSyncState(ownerId, {
+    paused: false,
+    errorCategory: null,
+    pauseReason: null,
+    pausedAt: null,
+    resumeAfter: null,
+    lastError: null,
+  });
+}
+
+export function resetStuckUploadingScreenshots(): number {
+  const res = db
+    .prepare(
+      "UPDATE task_screenshots SET cloud_status = 'pending' WHERE cloud_status = 'uploading'"
+    )
+    .run();
+  return Number(res.changes || 0);
+}
+
+export function findSyncedScreenshotBySha256(
+  ownerId: string,
+  sha256: string,
+  excludeTaskId?: string,
+  excludeFilename?: string
+): {
+  task_id: string;
+  filename: string;
+  cloud_screenshot_id: string | null;
+  cloud_chunk_count: number | null;
+  cloud_uploaded_at: string | null;
+} | null {
+  if (!ownerId || !sha256) return null;
+  const row = db
+    .prepare(
+      `SELECT ts.task_id, ts.filename, ts.cloud_screenshot_id, ts.cloud_chunk_count, ts.cloud_uploaded_at
+       FROM task_screenshots ts
+       JOIN tasks t ON t.id = ts.task_id
+       WHERE t.owner_id = ?
+         AND ts.sha256 = ?
+         AND ts.cloud_status = 'synced'
+         AND NOT (ts.task_id = ? AND ts.filename = ?)
+       ORDER BY ts.cloud_uploaded_at DESC
+       LIMIT 1`
+    )
+    .get(ownerId, sha256, excludeTaskId || "", excludeFilename || "") as
+    | Record<string, unknown>
+    | undefined;
+  if (!row) return null;
+  return {
+    task_id: String(row.task_id),
+    filename: String(row.filename),
+    cloud_screenshot_id: row.cloud_screenshot_id ? String(row.cloud_screenshot_id) : null,
+    cloud_chunk_count:
+      row.cloud_chunk_count !== null && row.cloud_chunk_count !== undefined
+        ? Number(row.cloud_chunk_count)
+        : null,
+    cloud_uploaded_at: row.cloud_uploaded_at ? String(row.cloud_uploaded_at) : null,
+  };
+}
+
 export function updateTaskScreenshotCloudState(
   taskId: string,
   filename: string,
@@ -1766,6 +2216,12 @@ export function updateTaskScreenshotCloudState(
     cloudUploadedAt?: string | null;
     cloudError?: string | null;
     sha256?: string | null;
+    errorCategory?: ScreenshotErrorCategory | null;
+    retryCount?: number | null;
+    nextRetryAt?: string | null;
+    lastAttemptAt?: string | null;
+    duplicateOf?: string | null;
+    verifiedAt?: string | null;
   }
 ): void {
   if (!taskId || !isValidScreenshotFilename(filename)) return;
@@ -1777,7 +2233,13 @@ export function updateTaskScreenshotCloudState(
         cloud_chunk_count = coalesce(?, cloud_chunk_count),
         cloud_uploaded_at = coalesce(?, cloud_uploaded_at),
         cloud_error = ?,
-        sha256 = coalesce(?, sha256)
+        sha256 = coalesce(?, sha256),
+        error_category = ?,
+        retry_count = coalesce(?, retry_count),
+        next_retry_at = ?,
+        last_attempt_at = coalesce(?, last_attempt_at),
+        duplicate_of = coalesce(?, duplicate_of),
+        verified_at = coalesce(?, verified_at)
     WHERE task_id = ? AND filename = ?
   `).run(
     patch.cloudStatus,
@@ -1787,6 +2249,12 @@ export function updateTaskScreenshotCloudState(
     patch.cloudUploadedAt ?? null,
     patch.cloudError ?? null,
     patch.sha256 ?? null,
+    patch.errorCategory ?? null,
+    patch.retryCount ?? null,
+    patch.nextRetryAt ?? null,
+    patch.lastAttemptAt ?? null,
+    patch.duplicateOf ?? null,
+    patch.verifiedAt ?? null,
     taskId,
     filename
   );
@@ -1806,6 +2274,11 @@ export function getTaskScreenshot(
   cloud_chunk_count: number | null;
   cloud_uploaded_at: string | null;
   cloud_error: string | null;
+  error_category: ScreenshotErrorCategory | null;
+  retry_count: number;
+  next_retry_at: string | null;
+  duplicate_of: string | null;
+  verified_at: string | null;
   created_at: string;
 } | null {
   if (!isValidScreenshotFilename(filename)) {
@@ -1814,7 +2287,8 @@ export function getTaskScreenshot(
   const row = db
     .prepare(
       `SELECT data, mime_type, size_bytes, sha256, step_index, cloud_status,
-              cloud_screenshot_id, cloud_chunk_count, cloud_uploaded_at, cloud_error, created_at
+              cloud_screenshot_id, cloud_chunk_count, cloud_uploaded_at, cloud_error,
+              error_category, retry_count, next_retry_at, duplicate_of, verified_at, created_at
        FROM task_screenshots WHERE task_id = ? AND filename = ?`
     )
     .get(taskId, filename) as Record<string, unknown> | undefined;
@@ -1839,6 +2313,11 @@ export function getTaskScreenshot(
         : null,
     cloud_uploaded_at: row.cloud_uploaded_at ? String(row.cloud_uploaded_at) : null,
     cloud_error: row.cloud_error ? String(row.cloud_error) : null,
+    error_category: row.error_category ? (String(row.error_category) as ScreenshotErrorCategory) : null,
+    retry_count: Number(row.retry_count || 0),
+    next_retry_at: row.next_retry_at ? String(row.next_retry_at) : null,
+    duplicate_of: row.duplicate_of ? String(row.duplicate_of) : null,
+    verified_at: row.verified_at ? String(row.verified_at) : null,
     created_at: String(row.created_at),
   };
 }
@@ -1848,7 +2327,8 @@ export function listTaskScreenshotsForTask(taskId: string): TaskScreenshotMeta[]
     .prepare(
       `SELECT task_id, filename, step_index, mime_type, size_bytes, sha256,
               cloud_status, cloud_provider, cloud_screenshot_id, cloud_chunk_count,
-              cloud_uploaded_at, cloud_error, created_at
+              cloud_uploaded_at, cloud_error, error_category, retry_count,
+              next_retry_at, duplicate_of, verified_at, created_at
        FROM task_screenshots WHERE task_id = ? ORDER BY COALESCE(step_index, 999999) ASC, created_at ASC`
     )
     .all(taskId) as Array<Record<string, unknown>>;
@@ -1870,6 +2350,11 @@ export function listTaskScreenshotsForTask(taskId: string): TaskScreenshotMeta[]
         : null,
     cloud_uploaded_at: r.cloud_uploaded_at ? String(r.cloud_uploaded_at) : null,
     cloud_error: r.cloud_error ? String(r.cloud_error) : null,
+    error_category: r.error_category ? (String(r.error_category) as ScreenshotErrorCategory) : null,
+    retry_count: Number(r.retry_count || 0),
+    next_retry_at: r.next_retry_at ? String(r.next_retry_at) : null,
+    duplicate_of: r.duplicate_of ? String(r.duplicate_of) : null,
+    verified_at: r.verified_at ? String(r.verified_at) : null,
     created_at: String(r.created_at),
     has_local_cache: true,
   }));
@@ -1887,15 +2372,20 @@ export function listOwnerScreenshotsForMigration(
   size_bytes: number;
   sha256: string;
   cloud_status: ScreenshotCloudStatus;
+  error_category: ScreenshotErrorCategory | null;
+  retry_count: number;
+  next_retry_at: string | null;
   created_at: string;
 }> {
   const sql = includeSynced
-    ? `SELECT ts.task_id, ts.filename, ts.step_index, ts.mime_type, ts.data, ts.size_bytes, ts.sha256, ts.cloud_status, ts.created_at
+    ? `SELECT ts.task_id, ts.filename, ts.step_index, ts.mime_type, ts.data, ts.size_bytes, ts.sha256,
+              ts.cloud_status, ts.error_category, ts.retry_count, ts.next_retry_at, ts.created_at
        FROM task_screenshots ts
        JOIN tasks t ON t.id = ts.task_id
        WHERE t.owner_id = ?
        ORDER BY ts.created_at ASC`
-    : `SELECT ts.task_id, ts.filename, ts.step_index, ts.mime_type, ts.data, ts.size_bytes, ts.sha256, ts.cloud_status, ts.created_at
+    : `SELECT ts.task_id, ts.filename, ts.step_index, ts.mime_type, ts.data, ts.size_bytes, ts.sha256,
+              ts.cloud_status, ts.error_category, ts.retry_count, ts.next_retry_at, ts.created_at
        FROM task_screenshots ts
        JOIN tasks t ON t.id = ts.task_id
        WHERE t.owner_id = ? AND ts.cloud_status != 'synced'
@@ -1911,6 +2401,9 @@ export function listOwnerScreenshotsForMigration(
     size_bytes: number;
     sha256: string;
     cloud_status: ScreenshotCloudStatus;
+    error_category: ScreenshotErrorCategory | null;
+    retry_count: number;
+    next_retry_at: string | null;
     created_at: string;
   }> = [];
 
@@ -1933,10 +2426,25 @@ export function listOwnerScreenshotsForMigration(
       size_bytes: Number(r.size_bytes || buf.length),
       sha256: r.sha256 ? String(r.sha256) : computeBufferSha256(buf),
       cloud_status: (r.cloud_status ? String(r.cloud_status) : "pending") as ScreenshotCloudStatus,
+      error_category: r.error_category ? (String(r.error_category) as ScreenshotErrorCategory) : null,
+      retry_count: Number(r.retry_count || 0),
+      next_retry_at: r.next_retry_at ? String(r.next_retry_at) : null,
       created_at: String(r.created_at),
     });
   }
   return results;
+}
+
+export function listOwnersWithPendingScreenshots(): string[] {
+  const rows = db
+    .prepare(
+      `SELECT DISTINCT t.owner_id
+       FROM task_screenshots ts
+       JOIN tasks t ON t.id = ts.task_id
+       WHERE ts.cloud_status IN ('pending', 'failed', 'quota_exceeded', 'local_only')`
+    )
+    .all() as Array<{ owner_id: string }>;
+  return rows.map((r) => String(r.owner_id)).filter(Boolean);
 }
 
 export function getScreenshotSyncSummaryForOwner(ownerId: string): {
@@ -1948,17 +2456,26 @@ export function getScreenshotSyncSummaryForOwner(ownerId: string): {
   quota_exceeded: number;
   local_only: number;
   total_bytes: number;
-  recent_errors: Array<{ task_id: string; filename: string; cloud_status: string; cloud_error: string }>;
+  queue_state: ScreenshotSyncQueueState;
+  recent_errors: Array<{
+    task_id: string;
+    filename: string;
+    cloud_status: string;
+    error_category: string | null;
+    cloud_error: string;
+  }>;
 } {
   const rows = db
     .prepare(
-      `SELECT ts.task_id, ts.filename, ts.size_bytes, ts.cloud_status, ts.cloud_error
+      `SELECT ts.task_id, ts.filename, ts.size_bytes, ts.cloud_status, ts.error_category, ts.cloud_error
        FROM task_screenshots ts
        JOIN tasks t ON t.id = ts.task_id
        WHERE t.owner_id = ?
        ORDER BY ts.created_at DESC`
     )
     .all(ownerId) as Array<Record<string, unknown>>;
+
+  const queueState = getScreenshotSyncState(ownerId);
 
   const summary = {
     total: rows.length,
@@ -1969,10 +2486,12 @@ export function getScreenshotSyncSummaryForOwner(ownerId: string): {
     quota_exceeded: 0,
     local_only: 0,
     total_bytes: 0,
+    queue_state: queueState,
     recent_errors: [] as Array<{
       task_id: string;
       filename: string;
       cloud_status: string;
+      error_category: string | null;
       cloud_error: string;
     }>,
   };
@@ -1996,6 +2515,7 @@ export function getScreenshotSyncSummaryForOwner(ownerId: string): {
         task_id: String(r.task_id),
         filename: String(r.filename),
         cloud_status: status,
+        error_category: r.error_category ? String(r.error_category) : null,
         cloud_error: String(r.cloud_error),
       });
     }

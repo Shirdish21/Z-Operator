@@ -273,6 +273,7 @@ export interface ResearchStats {
 
 export type AdditionalInstructionStatus =
   | "received"
+  | "queued"
   | "resuming"
   | "processing"
   | "executing"
@@ -285,7 +286,12 @@ export interface AdditionalInstructionItem {
   created_at: string;
   status?: AdditionalInstructionStatus;
   status_note?: string | null;
+  blocked_reason?: string | null;
+  client_request_id?: string | null;
+  seq?: number | null;
+  queued_at?: string | null;
   processed_at?: string | null;
+  applied_at?: string | null;
   attempt_number?: number | null;
 }
 
@@ -479,6 +485,27 @@ export type ScreenshotCloudStatus =
   | "quota_exceeded"
   | "local_only";
 
+export type ScreenshotErrorCategory =
+  | "daily_quota_exhausted"
+  | "rate_limited"
+  | "network_transient"
+  | "auth_error"
+  | "permission_denied"
+  | "validation_error"
+  | "corrupted"
+  | "incomplete"
+  | "unknown";
+
+export interface ScreenshotSyncQueueState {
+  paused: boolean;
+  error_category: ScreenshotErrorCategory | null;
+  pause_reason: string | null;
+  paused_at: string | null;
+  resume_after: string | null;
+  last_error: string | null;
+  paused_message: string | null;
+}
+
 export interface TaskScreenshotMeta {
   task_id: string;
   filename: string;
@@ -492,6 +519,11 @@ export interface TaskScreenshotMeta {
   cloud_chunk_count: number | null;
   cloud_uploaded_at: string | null;
   cloud_error: string | null;
+  error_category?: ScreenshotErrorCategory | null;
+  retry_count?: number;
+  next_retry_at?: string | null;
+  duplicate_of?: string | null;
+  verified_at?: string | null;
   created_at: string;
   has_local_cache: boolean;
 }
