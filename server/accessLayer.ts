@@ -76,6 +76,12 @@ export interface AccessDecision {
   unsupportedReason: string | null;
 }
 
+export type GoogleAuthContext =
+  | "none"
+  | "workspace_oauth"
+  | "third_party_google_sso"
+  | "google_account_auth";
+
 export interface DetectedRestriction {
   kind: AccessRestrictionKind;
   message: string;
@@ -86,12 +92,16 @@ export interface DetectedRestriction {
     | "retry_with_backoff"
     | "switch_to_official_api"
     | "google_oauth_handoff"
+    | "third_party_google_sso"
     | "human_takeover"
     | "report_unsupported";
   url: string;
   httpStatus: number | null;
   googleService: GoogleServiceDefinition | null;
   officialApiAvailable: boolean;
+  authContext?: GoogleAuthContext;
+  originatingUrl?: string | null;
+  originatingHost?: string | null;
 }
 
 export interface RecoveryPlan {
@@ -1183,8 +1193,151 @@ export function parseRetryAfterMs(headerValue: string | null | undefined): numbe
   return null;
 }
 
+function isGoogleOwnedHost(hostname: string): boolean {
+  const h = String(hostname || "").toLowerCase();
+  if (!h) return false;
+  return (
+    h === "google.com" ||
+    h.endsWith(".google.com") ||
+    h === "youtube.com" ||
+    h.endsWith(".youtube.com") ||
+    h === "googleusercontent.com" ||
+    h.endsWith(".googleusercontent.com") ||
+    h === "gstatic.com" ||
+    h.endsWith(".gstatic.com") ||
+    h === "googleapis.com" ||
+    h.endsWith(".googleapis.com")
+  );
+}
+
+function safeExtractHost(rawUrl: string | null | undefined): string | null {
+  const s = String(rawUrl || "").trim();
+  if (!s) return null;
+  try {
+    return new URL(s).hostname.toLowerCase() || null;
+  } catch {
+    return null;
+  }
+}
+
+export function classifyGoogleAuthContext(input: {
+  url: string;
+  previousUrl?: string | null;
+  originatingUrl?: string | null;
+  visibleText?: string | null;
+}): {
+  authContext: GoogleAuthContext;
+  originatingUrl: string | null;
+  originatingHost: string | null;
+} {
+  const rawUrl = String(input.url || "");
+  const currentHost = safeExtractHost(rawUrl);
+  const currentService = matchGoogleService(rawUrl);
+
+  // Check if URL itself is a Google Workspace 1P service (not accounts.google.com)
+  if (currentService && currentService.id !== "accounts") {
+    return {
+      authContext: "workspace_oauth",
+      originatingUrl: input.originatingUrl || input.previousUrl || rawUrl,
+      originatingHost: currentHost,
+    };
+  }
+
+  // Inspect redirect_uri / continue / service query parameters on accounts.google.com
+  let redirectTargetHost: string | null = null;
+  let redirectTargetUrl: string | null = null;
+  if (currentHost === "accounts.google.com") {
+    try {
+      const parsed = new URL(rawUrl);
+      const continueParam =
+        parsed.searchParams.get("continue") ||
+        parsed.searchParams.get("redirect_uri") ||
+        parsed.searchParams.get("followup") ||
+        "";
+      if (continueParam) {
+        const candidateHost = safeExtractHost(continueParam);
+        if (candidateHost && !isGoogleOwnedHost(candidateHost)) {
+          redirectTargetHost = candidateHost;
+          redirectTargetUrl = continueParam;
+        } else if (candidateHost && isGoogleOwnedHost(candidateHost)) {
+          const targetSvc = matchGoogleService(continueParam);
+          if (targetSvc && targetSvc.id !== "accounts") {
+            return {
+              authContext: "workspace_oauth",
+              originatingUrl: continueParam,
+              originatingHost: candidateHost,
+            };
+          }
+        }
+      }
+      // Google Workspace service query param (e.g. ?service=mail)
+      const serviceParam = (parsed.searchParams.get("service") || "").toLowerCase();
+      if (["mail", "wise", "writely", "cl", "oz", "youtube"].includes(serviceParam)) {
+        return {
+          authContext: "workspace_oauth",
+          originatingUrl: input.originatingUrl || input.previousUrl || null,
+          originatingHost: currentHost,
+        };
+      }
+    } catch {
+      // ignore malformed URL
+    }
+  }
+
+  if (redirectTargetHost) {
+    return {
+      authContext: "third_party_google_sso",
+      originatingUrl: redirectTargetUrl || input.originatingUrl || input.previousUrl || null,
+      originatingHost: redirectTargetHost,
+    };
+  }
+
+  // Check caller-provided previous/originating URL
+  const originCandidate = input.originatingUrl || input.previousUrl || null;
+  const originHost = safeExtractHost(originCandidate);
+  if (originHost && !isGoogleOwnedHost(originHost)) {
+    return {
+      authContext: "third_party_google_sso",
+      originatingUrl: originCandidate,
+      originatingHost: originHost,
+    };
+  }
+
+  // Also check if an accounts.google.com OAuth page explicitly names a third-party app in "to continue to <site>"
+  if (
+    currentHost === "accounts.google.com" &&
+    /to continue to\s+[a-z0-9][a-z0-9.-]*\.[a-z]{2,}/i.test(String(input.visibleText || ""))
+  ) {
+    const m = String(input.visibleText || "").match(/to continue to\s+([a-z0-9][a-z0-9.-]*\.[a-z]{2,})/i);
+    const mentionedHost = m?.[1]?.toLowerCase() || null;
+    if (mentionedHost && !isGoogleOwnedHost(mentionedHost)) {
+      return {
+        authContext: "third_party_google_sso",
+        originatingUrl: originCandidate || `https://${mentionedHost}`,
+        originatingHost: mentionedHost,
+      };
+    }
+  }
+
+  if (currentHost === "accounts.google.com" || currentHost === "myaccount.google.com") {
+    return {
+      authContext: "google_account_auth",
+      originatingUrl: originCandidate,
+      originatingHost: originHost || currentHost,
+    };
+  }
+
+  return {
+    authContext: "none",
+    originatingUrl: originCandidate,
+    originatingHost: originHost,
+  };
+}
+
 export function detectAccessRestriction(input: {
   url: string;
+  previousUrl?: string | null;
+  originatingUrl?: string | null;
   httpStatus?: number | null;
   retryAfterHeader?: string | null;
   title?: string | null;
@@ -1215,20 +1368,44 @@ export function detectAccessRestriction(input: {
       })()
   );
 
-  // 1. Google embedded sign-in rejection -> STOP retrying immediately!
+  // 1. Google embedded sign-in / OAuth / third-party "Continue with Google" SSO
   const isGoogleAuthRejectText =
     /this browser or app may not be secure|couldn't sign you in|could not sign you in|try using a different browser|use a supported browser|automated test software.*google/.test(
       combined
     );
   const isGoogleSignInHost =
     googleService?.id === "accounts" ||
-    /accounts\.google\.com\/(signin|v3\/signin|o\/oauth2|ServiceLogin)/i.test(url);
+    /accounts\.google\.com\/(signin|v3\/signin|o\/oauth2|ServiceLogin|AccountChooser)/i.test(url);
 
   if (isGoogleAuthRejectText || isGoogleSignInHost) {
+    const googleCtx = classifyGoogleAuthContext({
+      url,
+      previousUrl: input.previousUrl,
+      originatingUrl: input.originatingUrl,
+      visibleText: `${title}\n${text}`,
+    });
+    if (googleCtx.authContext === "third_party_google_sso") {
+      return {
+        kind: "google_embedded_auth_blocked",
+        message: `Third-party "Continue with Google" sign-in detected${googleCtx.originatingHost ? ` for ${googleCtx.originatingHost}` : ""}. Google Workspace API OAuth does NOT authenticate third-party websites. Take over the persistent local Edge browser to sign in manually, then click Return Control.`,
+        retryAfterMs: null,
+        recoverable: true,
+        recommendedAction: "third_party_google_sso",
+        url,
+        httpStatus,
+        googleService: null,
+        officialApiAvailable: false,
+        authContext: "third_party_google_sso",
+        originatingUrl: googleCtx.originatingUrl,
+        originatingHost: googleCtx.originatingHost,
+      };
+    }
     return {
       kind: "google_embedded_auth_blocked",
       message:
-        "Google rejects sign-in inside automated Chromium browsers. Stop retrying here and authorize via official OAuth in your normal browser (keep Google auth separate from the Gemini API key).",
+        googleCtx.authContext === "workspace_oauth"
+          ? "Google rejects sign-in inside automated browsers. Connect this Google Workspace service via official OAuth 2.0 + PKCE in Integrations instead."
+          : "Google rejects sign-in inside automated Chromium browsers. Complete sign-in manually in your persistent local Edge browser or use official Google Workspace OAuth for Gmail, Drive, Docs, Sheets, and Calendar.",
       retryAfterMs: null,
       recoverable: true,
       recommendedAction: "google_oauth_handoff",
@@ -1236,6 +1413,9 @@ export function detectAccessRestriction(input: {
       httpStatus,
       googleService: googleService || GOOGLE_SERVICES.find((s) => s.id === "accounts") || null,
       officialApiAvailable: false,
+      authContext: googleCtx.authContext === "none" ? "google_account_auth" : googleCtx.authContext,
+      originatingUrl: googleCtx.originatingUrl,
+      originatingHost: googleCtx.originatingHost,
     };
   }
 

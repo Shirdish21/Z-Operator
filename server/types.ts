@@ -24,6 +24,7 @@ export type ObstacleKind =
   | "captcha"
   | "login_required"
   | "google_oauth_handoff"
+  | "third_party_google_sso"
   | "mfa_otp"
   | "popup_overlay"
   | "dialog_prompt"
@@ -65,6 +66,42 @@ export interface PendingIntervention {
   recommended_action: InterventionAction;
   can_finish_partial: boolean;
   created_at: string;
+}
+
+export type AuthHandoffKind =
+  | "workspace_oauth"
+  | "third_party_google_sso"
+  | "google_account_auth"
+  | "captcha_mfa"
+  | "login_form";
+
+export type AuthHandoffStatus =
+  | "awaiting_user"
+  | "verifying"
+  | "authenticated"
+  | "partial"
+  | "needs_user_action"
+  | "failed";
+
+export interface AuthHandoffState {
+  kind: AuthHandoffKind;
+  status: AuthHandoffStatus;
+  originating_url: string | null;
+  originating_host: string | null;
+  auth_url: string | null;
+  service_id: string | null;
+  service_name: string | null;
+  required_scopes?: string[];
+  step_index: number | null;
+  approval_id: string | null;
+  pre_takeover_url: string | null;
+  pre_takeover_cookie_count: number | null;
+  pre_takeover_cookie_names_hash?: string | null;
+  pre_takeover_had_login_prompt?: boolean;
+  verification_evidence: string[];
+  reason: string | null;
+  started_at: string;
+  updated_at: string;
 }
 
 export interface InterventionEvent {
@@ -405,6 +442,7 @@ export interface TaskRecord {
   pending_decision?: PendingUserDecision | null;
   pending_intervention?: PendingIntervention | null;
   intervention_history?: InterventionEvent[];
+  auth_handoff?: AuthHandoffState | null;
   verification: VerificationRecord | null;
 }
 

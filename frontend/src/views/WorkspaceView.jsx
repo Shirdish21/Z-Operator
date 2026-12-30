@@ -134,17 +134,20 @@ export default function WorkspaceView({
   };
   const accessBadge = effectiveAccessMethod ? ACCESS_METHOD_META[effectiveAccessMethod] || null : null;
 
-  const handleGoogleOAuthHandoff = async () => {
+  const handleGoogleOAuthHandoff = async (kind = "workspace_oauth", scopes = []) => {
     if (!onStartGoogleHandoff || handoffBusy) return;
     setHandoffBusy(true);
     setHandoffStatus("");
     try {
-      await onStartGoogleHandoff();
+      const result = await onStartGoogleHandoff({ kind, scopes });
       setHandoffStatus(
-        "Google sign-in completed in your normal browser. Note: Direct Gmail/Drive/Docs/Sheets reads also require enabling Google Workspace OAuth scopes."
+        result?.message ||
+          (kind === "third_party_google_sso"
+            ? "Manual takeover opened. Complete Google sign-in in your local Edge browser, then click Return Control."
+            : "Workspace OAuth initiated. Finish consent in your system browser and verify status in Integrations.")
       );
     } catch (err) {
-      setHandoffStatus(err?.message || "Google sign-in was cancelled or blocked by popup settings.");
+      setHandoffStatus(err?.message || "Could not launch Google authorization handoff.");
     } finally {
       setHandoffBusy(false);
     }
@@ -548,19 +551,45 @@ export default function WorkspaceView({
             </div>
           )}
 
+          {task.auth_handoff && (
+            <div className="mt-3 rounded-xl border border-amber-500/35 bg-[#000000]/60 px-4 py-3 text-xs space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-white">
+                  {task.auth_handoff.kind === "third_party_google_sso"
+                    ? `Third-Party Google Sign-In${task.auth_handoff.originating_host ? ` (${task.auth_handoff.originating_host})` : ""}`
+                    : "Google Workspace OAuth Handoff"}
+                </span>
+                <span className="rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] uppercase text-amber-200">
+                  {String(task.auth_handoff.status || "awaiting_user").replace(/_/g, " ")}
+                </span>
+              </div>
+              {task.auth_handoff.reason && (
+                <p className="text-[#D4D4D4]">{task.auth_handoff.reason}</p>
+              )}
+              {Array.isArray(task.auth_handoff.verification_evidence) &&
+                task.auth_handoff.verification_evidence.length > 0 && (
+                  <p className="font-mono text-[10px] text-[#A3A3A3]">
+                    Verification: {task.auth_handoff.verification_evidence.join(" · ")}
+                  </p>
+                )}
+            </div>
+          )}
+
           {accessNotice &&
             accessNotice.action_required &&
             accessNotice.action_required !== "none" && (
               <div className="mt-3 rounded-xl border border-blue-500/35 bg-[#000000]/60 px-4 py-3 text-xs space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-semibold text-white">
-                    {accessNotice.action_required === "google_oauth_handoff"
-                      ? `Google OAuth Handoff Required${accessNotice.google_service?.name ? ` (${accessNotice.google_service.name})` : ""}`
-                      : accessNotice.action_required === "rate_limit_wait"
-                        ? "Rate Limit Recovery Active"
-                        : accessNotice.action_required === "human_takeover"
-                          ? "Manual Verification Required"
-                          : "Website Access Restricted"}
+                    {accessNotice.action_required === "third_party_google_sso"
+                      ? `Third-Party Google Sign-In Required${accessNotice.originating_host ? ` (${accessNotice.originating_host})` : ""}`
+                      : accessNotice.action_required === "google_oauth_handoff"
+                        ? `Google Workspace OAuth Required${accessNotice.google_service?.name ? ` (${accessNotice.google_service.name})` : ""}`
+                        : accessNotice.action_required === "rate_limit_wait"
+                          ? "Rate Limit Recovery Active"
+                          : accessNotice.action_required === "human_takeover"
+                            ? "Manual Verification Required"
+                            : "Website Access Restricted"}
                   </span>
                   <span className="rounded-md border border-[#525252]/60 px-2 py-0.5 font-mono text-[10px] text-[#A3A3A3]">
                     {accessNotice.restriction_kind}
@@ -572,26 +601,40 @@ export default function WorkspaceView({
                     Minimal read-only scopes: {accessNotice.google_service.recommendedScopes.join(", ")}
                   </p>
                 )}
-                {accessNotice.action_required === "google_oauth_handoff" && onStartGoogleHandoff && (
-                  <div className="flex flex-wrap items-center gap-2 pt-1">
-                    <button
-                      type="button"
-                      disabled={handoffBusy}
-                      onClick={handleGoogleOAuthHandoff}
-                      className="btn-primary px-3.5 py-1.5 text-xs font-semibold disabled:opacity-50"
-                    >
-                      <ExternalLink className="h-3.5 w-3.5" />
-                      {handoffBusy ? "Opening Browser Sign-In..." : "Sign In via Normal Browser"}
-                    </button>
-                    {accessNotice.oauth_setup_required && (
-                      <span className="text-[11px] text-[#A3A3A3]">
-                        Workspace API scopes are separate from your Gemini API key and require consent before direct API reads.
-                      </span>
-                    )}
-                  </div>
-                )}
+                {(accessNotice.action_required === "google_oauth_handoff" ||
+                  accessNotice.action_required === "third_party_google_sso") &&
+                  onStartGoogleHandoff && (
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        disabled={handoffBusy}
+                        onClick={() =>
+                          handleGoogleOAuthHandoff(
+                            accessNotice.action_required === "third_party_google_sso"
+                              ? "third_party_google_sso"
+                              : "workspace_oauth",
+                            accessNotice.google_service?.recommendedScopes || []
+                          )
+                        }
+                        className="btn-primary px-3.5 py-1.5 text-xs font-semibold disabled:opacity-50"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" />
+                        {handoffBusy
+                          ? "Launching..."
+                          : accessNotice.action_required === "third_party_google_sso"
+                            ? "Take Over Edge Browser to Sign In"
+                            : "Authorize Workspace API"}
+                      </button>
+                      {accessNotice.action_required === "google_oauth_handoff" &&
+                        accessNotice.oauth_setup_required && (
+                          <span className="text-[11px] text-[#A3A3A3]">
+                            Separate from Firebase login and Gemini API key. Requires local Google Workspace OAuth consent.
+                          </span>
+                        )}
+                    </div>
+                  )}
                 {handoffStatus && (
-                  <p className="text-[11px] text-emerald-300">{handoffStatus}</p>
+                  <p className="text-[11px] text-[#D4D4D4]">{handoffStatus}</p>
                 )}
               </div>
             )}

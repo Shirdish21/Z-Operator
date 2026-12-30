@@ -43,6 +43,89 @@ export const MANUAL_GOOGLE_ALLOWLIST_HOSTS = new Set([
   "meet.google.com",
 ]);
 
+export interface GoogleWorkspaceServiceMeta {
+  id: "gmail" | "drive" | "docs" | "sheets" | "calendar";
+  name: string;
+  description: string;
+  default_scopes: string[];
+  optional_scopes: string[];
+  scope_labels: Record<string, string>;
+}
+
+export const GOOGLE_WORKSPACE_SERVICES_META: GoogleWorkspaceServiceMeta[] = [
+  {
+    id: "gmail",
+    name: "Gmail",
+    description: "Search emails and read message subjects, senders, dates, and body text.",
+    default_scopes: ["https://www.googleapis.com/auth/gmail.readonly"],
+    optional_scopes: [],
+    scope_labels: {
+      "https://www.googleapis.com/auth/gmail.readonly": "Read emails & search inbox",
+    },
+  },
+  {
+    id: "drive",
+    name: "Google Drive",
+    description: "Search files, inspect metadata, and read supported documents.",
+    default_scopes: ["https://www.googleapis.com/auth/drive.readonly"],
+    optional_scopes: ["https://www.googleapis.com/auth/drive.file"],
+    scope_labels: {
+      "https://www.googleapis.com/auth/drive.readonly": "Read & search Drive files",
+      "https://www.googleapis.com/auth/drive.file": "Access files created by Z-Operator (approval required)",
+    },
+  },
+  {
+    id: "docs",
+    name: "Google Docs",
+    description: "Read Google Docs document titles and structured text content.",
+    default_scopes: ["https://www.googleapis.com/auth/documents.readonly"],
+    optional_scopes: [],
+    scope_labels: {
+      "https://www.googleapis.com/auth/documents.readonly": "Read Google Docs content",
+    },
+  },
+  {
+    id: "sheets",
+    name: "Google Sheets",
+    description: "Read spreadsheet metadata, worksheet names, and cell values.",
+    default_scopes: ["https://www.googleapis.com/auth/spreadsheets.readonly"],
+    optional_scopes: [],
+    scope_labels: {
+      "https://www.googleapis.com/auth/spreadsheets.readonly": "Read spreadsheets & values",
+    },
+  },
+  {
+    id: "calendar",
+    name: "Google Calendar",
+    description: "List and search upcoming or date-bounded calendar events.",
+    default_scopes: ["https://www.googleapis.com/auth/calendar.readonly"],
+    optional_scopes: [],
+    scope_labels: {
+      "https://www.googleapis.com/auth/calendar.readonly": "Read calendar events",
+    },
+  },
+];
+
+export type GoogleConnectionState =
+  | "connected"
+  | "expired"
+  | "revoked"
+  | "insufficient_permissions"
+  | "disconnected"
+  | "config_missing";
+
+export interface PublicGoogleServiceStatus {
+  id: GoogleWorkspaceServiceMeta["id"];
+  name: string;
+  description: string;
+  default_scopes: string[];
+  optional_scopes: string[];
+  granted_scopes: string[];
+  missing_scopes: string[];
+  connected: boolean;
+  scope_labels: Record<string, string>;
+}
+
 export interface StoredGoogleTokens {
   accessToken: string;
   refreshToken: string | null;
@@ -54,6 +137,9 @@ export interface StoredGoogleTokens {
 
 export interface PublicGoogleOAuthStatus {
   configured: boolean;
+  encryption_key_configured: boolean;
+  oauth_config_error: string | null;
+  connection_state: GoogleConnectionState;
   execution_mode: "cloud" | "local";
   system_browser_oauth_supported: boolean;
   connected: boolean;
@@ -63,11 +149,13 @@ export interface PublicGoogleOAuthStatus {
   expired: boolean;
   has_refresh_token: boolean;
   redirect_uri: string | null;
+  services: PublicGoogleServiceStatus[];
   note: string | null;
 }
 
 interface PendingOAuthState {
   ownerId: string;
+  sessionBindingHash: string | null;
   codeVerifier: string;
   redirectUri: string;
   scopes: string[];
@@ -76,24 +164,34 @@ interface PendingOAuthState {
 
 const pendingStates = new Map<string, PendingOAuthState>();
 
+export function redactGoogleSecrets(input: unknown): string {
+  let msg = input instanceof Error ? input.message : String(input ?? "");
+  msg = msg.replace(/ya29\.[A-Za-z0-9._-]+/g, "[REDACTED_ACCESS_TOKEN]");
+  msg = msg.replace(/1\/\/[A-Za-z0-9._-]+/g, "[REDACTED_REFRESH_TOKEN]");
+  msg = msg.replace(/GOCSPX-[A-Za-z0-9._-]+/g, "[REDACTED_CLIENT_SECRET]");
+  msg = msg.replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer [REDACTED]");
+  msg = msg.replace(/([?&](?:code|access_token|refresh_token|client_secret|id_token)=)[^&\s]+/gi, "$1[REDACTED]");
+  return msg;
+}
+
 function getTokenStoreDir(): string {
-  return path.resolve(PROJECT_ROOT, "data", "google_oauth");
+  const custom = (process.env.ZOP_OAUTH_TOKEN_DIR || "").trim();
+  const resolved = custom ? path.resolve(custom) : path.resolve(PROJECT_ROOT, "data", "google_oauth");
+  return resolved;
+}
+
+export function isEncryptionKeyConfigured(): boolean {
+  return Boolean((process.env.ZOP_OAUTH_ENCRYPTION_KEY || "").trim());
 }
 
 function getEncryptionKey(): Buffer {
-  const envSecret = (process.env.ZOP_OAUTH_ENCRYPTION_KEY || process.env.SESSION_SECRET || "").trim();
-  if (envSecret) {
-    return crypto.createHash("sha256").update(envSecret, "utf8").digest();
+  const envSecret = (process.env.ZOP_OAUTH_ENCRYPTION_KEY || "").trim();
+  if (!envSecret) {
+    throw new Error(
+      "ZOP_OAUTH_ENCRYPTION_KEY is not configured. Set a strong random secret in your local .env file before storing Google OAuth tokens (plaintext key file fallback is disabled)."
+    );
   }
-  const keyFile = path.join(getTokenStoreDir(), ".key");
-  fs.mkdirSync(getTokenStoreDir(), { recursive: true });
-  if (fs.existsSync(keyFile)) {
-    const raw = fs.readFileSync(keyFile);
-    if (raw.length === 32) return raw;
-  }
-  const generated = crypto.randomBytes(32);
-  fs.writeFileSync(keyFile, generated, { mode: 0o600 });
-  return generated;
+  return crypto.createHash("sha256").update(envSecret, "utf8").digest();
 }
 
 function encryptJson(value: unknown, key: Buffer): string {
@@ -128,42 +226,88 @@ function decryptJson<T>(payload: string, key: Buffer): T {
   return JSON.parse(decrypted.toString("utf8")) as T;
 }
 
-function safeOwnerFile(ownerId: string): string {
-  const digest = crypto.createHash("sha256").update(ownerId, "utf8").digest("hex").slice(0, 32);
-  return path.join(getTokenStoreDir(), `owner_${digest}.enc`);
-}
-
 export class EncryptedGoogleTokenStore {
   private key: Buffer | null = null;
   private dirOverride?: string;
 
   constructor(options?: { key?: Buffer; dir?: string }) {
+    if (options?.key && options.key.length !== 32) {
+      throw new Error("EncryptedGoogleTokenStore key must be exactly 32 bytes.");
+    }
     this.key = options?.key ?? null;
     this.dirOverride = options?.dir;
+  }
+
+  hasKey(): boolean {
+    return Boolean(this.key) || isEncryptionKeyConfigured();
   }
 
   private getKey(): Buffer {
     return this.key ?? getEncryptionKey();
   }
 
+  private getDir(): string {
+    return path.resolve(this.dirOverride ?? getTokenStoreDir());
+  }
+
   private getFile(ownerId: string): string {
-    const dir = this.dirOverride ?? getTokenStoreDir();
-    const digest = crypto.createHash("sha256").update(ownerId, "utf8").digest("hex").slice(0, 32);
-    return path.join(dir, `owner_${digest}.enc`);
+    const dir = this.getDir();
+    const digest = crypto.createHash("sha256").update(String(ownerId || ""), "utf8").digest("hex").slice(0, 32);
+    const candidate = path.resolve(dir, `owner_${digest}.enc`);
+    if (!candidate.startsWith(dir + path.sep)) {
+      throw new Error("Resolved token file escapes token directory.");
+    }
+    return candidate;
   }
 
   save(ownerId: string, tokens: StoredGoogleTokens): void {
+    const key = this.getKey();
     const file = this.getFile(ownerId);
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, encryptJson(tokens, this.getKey()), { mode: 0o600 });
+    const dir = path.dirname(file);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const tmpName = `${path.basename(file)}.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`;
+    const tmpFile = path.resolve(dir, tmpName);
+    if (!tmpFile.startsWith(path.resolve(dir) + path.sep)) {
+      throw new Error("Resolved temp token file escapes token directory.");
+    }
+    const payload = encryptJson(tokens, key);
+    let fd: number | null = null;
+    try {
+      fd = fs.openSync(tmpFile, "w", 0o600);
+      fs.writeFileSync(fd, payload, { encoding: "utf8" });
+      fs.fsyncSync(fd);
+      fs.closeSync(fd);
+      fd = null;
+      fs.renameSync(tmpFile, file);
+      try {
+        fs.chmodSync(file, 0o600);
+      } catch {
+        // Windows NTFS ignores POSIX chmod; directory ACLs apply
+      }
+    } catch (err) {
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // ignore
+        }
+      }
+      try {
+        if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+      } catch {
+        // ignore
+      }
+      throw new Error(`Failed to persist encrypted Google OAuth token: ${redactGoogleSecrets(err)}`);
+    }
   }
 
   load(ownerId: string): StoredGoogleTokens | null {
     const file = this.getFile(ownerId);
     if (!fs.existsSync(file)) return null;
+    const key = this.getKey();
     try {
       const raw = fs.readFileSync(file, "utf8");
-      return decryptJson<StoredGoogleTokens>(raw, this.getKey());
+      return decryptJson<StoredGoogleTokens>(raw, key);
     } catch {
       return null;
     }
@@ -245,10 +389,18 @@ function pruneExpiredStates(): void {
   }
 }
 
+export function hashSessionBinding(bindingValue: string | null | undefined): string | null {
+  const clean = String(bindingValue || "").trim();
+  if (!clean) return null;
+  return crypto.createHash("sha256").update(clean, "utf8").digest("hex");
+}
+
 export function createSystemBrowserOAuthRequest(options: {
   ownerId: string;
   scopes?: string[];
   redirectUriOverride?: string;
+  sessionBindingHash?: string | null;
+  skipEncryptionKeyCheck?: boolean;
 }): {
   authorizationUrl: string;
   state: string;
@@ -268,6 +420,11 @@ export function createSystemBrowserOAuthRequest(options: {
       "GOOGLE_OAUTH_CLIENT_ID is not configured. Create a Google OAuth Desktop Client ID in Google Cloud Console and add it to your local .env file."
     );
   }
+  if (!options.skipEncryptionKeyCheck && !isEncryptionKeyConfigured()) {
+    throw new Error(
+      "ZOP_OAUTH_ENCRYPTION_KEY is not configured. Set a strong random secret in your local .env file before starting Google Workspace OAuth."
+    );
+  }
   const redirectUri = options.redirectUriOverride || clientCfg.redirectUri;
   if (!validateOAuthRedirectUri(redirectUri)) {
     throw new Error("Invalid OAuth redirect URI: must be a loopback URL ending in /api/google-oauth/callback.");
@@ -281,6 +438,7 @@ export function createSystemBrowserOAuthRequest(options: {
 
   pendingStates.set(state, {
     ownerId: options.ownerId,
+    sessionBindingHash: options.sessionBindingHash ?? null,
     codeVerifier,
     redirectUri,
     scopes,
@@ -307,7 +465,10 @@ export function createSystemBrowserOAuthRequest(options: {
   };
 }
 
-export function consumeAndValidateOAuthState(incomingState: string): PendingOAuthState {
+export function consumeAndValidateOAuthState(
+  incomingState: string,
+  options?: { expectedOwnerId?: string; expectedSessionBindingHash?: string | null }
+): PendingOAuthState {
   pruneExpiredStates();
   const trimmed = String(incomingState || "").trim();
   if (!trimmed) {
@@ -320,6 +481,16 @@ export function consumeAndValidateOAuthState(incomingState: string): PendingOAut
       pendingStates.delete(key);
       if (record.expiresAtMs <= Date.now()) {
         throw new Error("OAuth state expired. Please start sign-in again.");
+      }
+      if (options?.expectedOwnerId && record.ownerId !== options.expectedOwnerId) {
+        throw new Error("OAuth state does not belong to the authenticated user.");
+      }
+      if (record.sessionBindingHash && options?.expectedSessionBindingHash !== undefined) {
+        const expectedBuf = Buffer.from(record.sessionBindingHash, "utf8");
+        const providedBuf = Buffer.from(String(options.expectedSessionBindingHash || ""), "utf8");
+        if (expectedBuf.length !== providedBuf.length || !crypto.timingSafeEqual(expectedBuf, providedBuf)) {
+          throw new Error("OAuth state session binding mismatch. Restart authorization from Z-Operator.");
+        }
       }
       return record;
     }
@@ -365,10 +536,15 @@ export function openUrlInSystemBrowser(rawUrl: string): { launched: boolean; rea
 export async function exchangeGoogleOAuthCode(options: {
   code: string;
   state: string;
+  expectedOwnerId?: string;
+  expectedSessionBindingHash?: string | null;
   fetchImpl?: typeof fetch;
   tokenStore?: EncryptedGoogleTokenStore;
 }): Promise<{ ownerId: string; status: PublicGoogleOAuthStatus }> {
-  const stateRecord = consumeAndValidateOAuthState(options.state);
+  const stateRecord = consumeAndValidateOAuthState(options.state, {
+    expectedOwnerId: options.expectedOwnerId,
+    expectedSessionBindingHash: options.expectedSessionBindingHash,
+  });
   const code = String(options.code || "").trim();
   if (!code) {
     throw new Error("Missing authorization code from Google callback.");
@@ -399,7 +575,9 @@ export async function exchangeGoogleOAuthCode(options: {
   const tokenJson = (await tokenRes.json().catch(() => ({}))) as Record<string, unknown>;
   if (!tokenRes.ok || typeof tokenJson.access_token !== "string") {
     throw new Error(
-      `Google token exchange failed (${tokenRes.status}): ${String(tokenJson.error_description || tokenJson.error || "invalid response")}`
+      redactGoogleSecrets(
+        `Google token exchange failed (${tokenRes.status}): ${String(tokenJson.error_description || tokenJson.error || "invalid response")}`
+      )
     );
   }
 
@@ -505,17 +683,56 @@ export async function revokeGoogleOAuth(
   return { revoked: true };
 }
 
+function buildServiceStatuses(grantedScopes: string[]): PublicGoogleServiceStatus[] {
+  const grantedSet = new Set(grantedScopes);
+  return GOOGLE_WORKSPACE_SERVICES_META.map((meta) => {
+    const matched = [...meta.default_scopes, ...meta.optional_scopes].filter((s) => grantedSet.has(s));
+    const missing = meta.default_scopes.filter((s) => !grantedSet.has(s));
+    return {
+      id: meta.id,
+      name: meta.name,
+      description: meta.description,
+      default_scopes: meta.default_scopes,
+      optional_scopes: meta.optional_scopes,
+      granted_scopes: matched,
+      missing_scopes: missing,
+      connected: missing.length === 0,
+      scope_labels: meta.scope_labels,
+    };
+  });
+}
+
 export function getGoogleOAuthStatus(
   ownerId: string,
   tokenStore: EncryptedGoogleTokenStore = defaultTokenStore
 ): PublicGoogleOAuthStatus {
   const cfg = getRuntimeConfig();
   const clientCfg = getGoogleOAuthClientConfig();
-  const stored = tokenStore.load(ownerId);
+  const keyConfigured = tokenStore.hasKey();
+  const stored = keyConfigured ? tokenStore.load(ownerId) : null;
   const scopes = stored ? stored.scope.split(/\s+/).filter(Boolean) : [];
   const expired = stored ? stored.expiresAtMs <= Date.now() + 30_000 : false;
+  const oauthConfigError =
+    cfg.executionMode === "local"
+      ? !clientCfg.configured
+        ? "GOOGLE_OAUTH_CLIENT_ID is not configured in local .env."
+        : !keyConfigured
+          ? "ZOP_OAUTH_ENCRYPTION_KEY is not configured in local .env."
+          : null
+      : null;
+
+  let connectionState: GoogleConnectionState = "disconnected";
+  if (cfg.executionMode === "local" && (!keyConfigured || !clientCfg.configured) && !stored) {
+    connectionState = "config_missing";
+  } else if (stored) {
+    connectionState = expired && !stored.refreshToken ? "expired" : expired ? "expired" : "connected";
+  }
+
   return {
     configured: clientCfg.configured,
+    encryption_key_configured: keyConfigured,
+    oauth_config_error: oauthConfigError,
+    connection_state: connectionState,
     execution_mode: cfg.executionMode,
     system_browser_oauth_supported: cfg.executionMode === "local",
     connected: Boolean(stored),
@@ -525,13 +742,149 @@ export function getGoogleOAuthStatus(
     expired,
     has_refresh_token: Boolean(stored?.refreshToken),
     redirect_uri: cfg.executionMode === "local" ? clientCfg.redirectUri : null,
+    services: buildServiceStatuses(scopes),
     note:
       cfg.executionMode === "cloud"
         ? "In Google AI Studio cloud mode, desktop loopback OAuth is disabled. Use Google Workspace client-side sign-in or open Google sites manually in your normal browser."
-        : !clientCfg.configured
-          ? "Set GOOGLE_OAUTH_CLIENT_ID in your local .env file to enable system-browser Google OAuth."
+        : oauthConfigError
+          ? oauthConfigError
           : null,
   };
+}
+
+export async function verifyGoogleOAuthConnection(
+  ownerId: string,
+  options?: {
+    requiredScopes?: string[];
+    fetchImpl?: typeof fetch;
+    tokenStore?: EncryptedGoogleTokenStore;
+  }
+): Promise<{
+  state: GoogleConnectionState;
+  email: string | null;
+  scopes: string[];
+  missingScopes: string[];
+  expiresAt: string | null;
+  message: string;
+}> {
+  const store = options?.tokenStore ?? defaultTokenStore;
+  if (!store.hasKey()) {
+    return {
+      state: "config_missing",
+      email: null,
+      scopes: [],
+      missingScopes: options?.requiredScopes ?? [],
+      expiresAt: null,
+      message: "ZOP_OAUTH_ENCRYPTION_KEY is not configured in your local .env file.",
+    };
+  }
+  let stored = store.load(ownerId);
+  if (!stored) {
+    return {
+      state: "disconnected",
+      email: null,
+      scopes: [],
+      missingScopes: options?.requiredScopes ?? [],
+      expiresAt: null,
+      message: "Google Workspace is not connected.",
+    };
+  }
+  const fetchFn = options?.fetchImpl ?? fetch;
+
+  if (stored.expiresAtMs <= Date.now() + 30_000) {
+    if (!stored.refreshToken) {
+      return {
+        state: "expired",
+        email: stored.email,
+        scopes: stored.scope.split(/\s+/).filter(Boolean),
+        missingScopes: options?.requiredScopes ?? [],
+        expiresAt: new Date(stored.expiresAtMs).toISOString(),
+        message: "Access token expired and no refresh token is stored. Reconnect Google Workspace.",
+      };
+    }
+    try {
+      stored = await refreshGoogleAccessToken(ownerId, { fetchImpl: fetchFn, tokenStore: store });
+    } catch (err) {
+      const msg = redactGoogleSecrets(err);
+      const isRevoked = /revoked|invalid_grant/i.test(msg);
+      return {
+        state: isRevoked ? "revoked" : "expired",
+        email: stored.email,
+        scopes: stored.scope.split(/\s+/).filter(Boolean),
+        missingScopes: options?.requiredScopes ?? [],
+        expiresAt: new Date(stored.expiresAtMs).toISOString(),
+        message: msg,
+      };
+    }
+  }
+
+  try {
+    const res = await fetchFn(GOOGLE_USERINFO_ENDPOINT, {
+      headers: { Authorization: `Bearer ${stored.accessToken}` },
+    });
+    if (res.status === 401) {
+      return {
+        state: "revoked",
+        email: stored.email,
+        scopes: stored.scope.split(/\s+/).filter(Boolean),
+        missingScopes: options?.requiredScopes ?? [],
+        expiresAt: new Date(stored.expiresAtMs).toISOString(),
+        message: "Google rejected the access token (expired or revoked). Please reconnect Google Workspace.",
+      };
+    }
+    if (res.status === 403) {
+      return {
+        state: "insufficient_permissions",
+        email: stored.email,
+        scopes: stored.scope.split(/\s+/).filter(Boolean),
+        missingScopes: options?.requiredScopes ?? [],
+        expiresAt: new Date(stored.expiresAtMs).toISOString(),
+        message: "Google returned HTTP 403 (insufficient permissions).",
+      };
+    }
+    if (!res.ok) {
+      return {
+        state: "expired",
+        email: stored.email,
+        scopes: stored.scope.split(/\s+/).filter(Boolean),
+        missingScopes: options?.requiredScopes ?? [],
+        expiresAt: new Date(stored.expiresAtMs).toISOString(),
+        message: `Google connection check returned HTTP ${res.status}.`,
+      };
+    }
+    const profile = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    const verifiedEmail = typeof profile.email === "string" ? profile.email : stored.email;
+    const grantedScopes = stored.scope.split(/\s+/).filter(Boolean);
+    const grantedSet = new Set(grantedScopes);
+    const missingScopes = (options?.requiredScopes ?? []).filter((s) => !grantedSet.has(s));
+    if (missingScopes.length > 0) {
+      return {
+        state: "insufficient_permissions",
+        email: verifiedEmail,
+        scopes: grantedScopes,
+        missingScopes,
+        expiresAt: new Date(stored.expiresAtMs).toISOString(),
+        message: `Connected, but missing required permissions: ${missingScopes.join(", ")}.`,
+      };
+    }
+    return {
+      state: "connected",
+      email: verifiedEmail,
+      scopes: grantedScopes,
+      missingScopes: [],
+      expiresAt: new Date(stored.expiresAtMs).toISOString(),
+      message: `Connected and verified${verifiedEmail ? ` as ${verifiedEmail}` : ""}.`,
+    };
+  } catch (err) {
+    return {
+      state: "expired",
+      email: stored.email,
+      scopes: stored.scope.split(/\s+/).filter(Boolean),
+      missingScopes: options?.requiredScopes ?? [],
+      expiresAt: new Date(stored.expiresAtMs).toISOString(),
+      message: `Verification failed: ${redactGoogleSecrets(err)}`,
+    };
+  }
 }
 
 export async function getValidGoogleAccessToken(
@@ -540,6 +893,9 @@ export async function getValidGoogleAccessToken(
   options?: { fetchImpl?: typeof fetch; tokenStore?: EncryptedGoogleTokenStore }
 ): Promise<string> {
   const store = options?.tokenStore ?? defaultTokenStore;
+  if (!store.hasKey()) {
+    throw new Error("ZOP_OAUTH_ENCRYPTION_KEY is not configured in local .env.");
+  }
   let stored = store.load(ownerId);
   if (!stored) {
     throw new Error("Google account is not connected via official OAuth.");

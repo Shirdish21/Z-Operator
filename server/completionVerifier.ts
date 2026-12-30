@@ -255,6 +255,8 @@ export function detectRuntimeObstacle(input: {
   unexpectedStateNote?: string | null;
   hasPartialProgress?: boolean;
   hasOfficialApiFallback?: boolean;
+  previousUrl?: string | null;
+  originatingUrl?: string | null;
 }): DetectedObstacleResult {
   const obs = input.observation;
   const hasPartial = Boolean(input.hasPartialProgress);
@@ -296,6 +298,8 @@ export function detectRuntimeObstacle(input: {
   if (obs) {
     const restriction = detectAccessRestriction({
       url: obs.url,
+      previousUrl: input.previousUrl,
+      originatingUrl: input.originatingUrl,
       title: obs.title,
       visibleText: obs.visibleText,
       authChallengeDetected: obs.authChallengeDetected,
@@ -303,13 +307,28 @@ export function detectRuntimeObstacle(input: {
     });
 
     if (restriction.kind === "google_embedded_auth_blocked") {
+      if (restriction.authContext === "third_party_google_sso") {
+        const hostLabel = restriction.originatingHost ? ` on ${restriction.originatingHost}` : "";
+        return {
+          detected: true,
+          kind: "third_party_google_sso",
+          title: `Third-party "Continue with Google" sign-in required${hostLabel}`,
+          explanation:
+            restriction.message ||
+            "This third-party website redirected to Google Sign-In. Take over the local persistent Edge browser to complete sign-in manually, then return control so Z-Operator can verify your session.",
+          autoRecoverable: false,
+          availableActions: ["take_over_browser", ...tailActions],
+          recommendedAction: "take_over_browser",
+          rawReason: `third_party_google_sso${restriction.originatingHost ? `:${restriction.originatingHost}` : ""}`,
+        };
+      }
       return {
         detected: true,
         kind: "google_oauth_handoff",
-        title: "Google sign-in requires official OAuth",
+        title: "Google Workspace sign-in requires official OAuth",
         explanation:
           restriction.message ||
-          "Google blocks embedded browser sign-in. Complete OAuth in your normal browser or use an approved Workspace connection.",
+          "Google blocks embedded browser sign-in. Complete OAuth in your normal browser via Integrations or take over your local Edge session manually.",
         autoRecoverable: false,
         availableActions: ["take_over_browser", ...tailActions],
         recommendedAction: "take_over_browser",

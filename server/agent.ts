@@ -51,12 +51,27 @@ import {
   type DetectedObstacleResult,
 } from "./completionVerifier.ts";
 import {
+  GoogleApiError,
+  calendarListEvents,
+  docsReadDocument,
+  driveReadSupportedFile,
+  driveSearchFiles,
+  gmailReadMessage,
+  gmailSearchMessages,
+  sheetsReadValues,
+} from "./googleApiClients.ts";
+import {
+  captureThirdPartyAuthSnapshot,
+  verifyThirdPartyAuthTransition,
+} from "./thirdPartyAuthVerifier.ts";
+import {
   TERMINAL_TASK_STATUSES,
   type ActionType,
   type AdditionalInstructionItem,
   type AdditionalInstructionStatus,
   type ApprovalDecisionPayload,
   type ApprovalRecord,
+  type AuthHandoffState,
   type DiscoveryDecisionAction,
   type InterventionAction,
   type InterventionEvent,
@@ -122,6 +137,13 @@ export interface AgentToolDecision {
   tool:
     | "navigate"
     | "official_api_fetch"
+    | "gmail_search"
+    | "gmail_read"
+    | "drive_search"
+    | "drive_read"
+    | "docs_read"
+    | "sheets_read"
+    | "calendar_list_events"
     | "download_file"
     | "web_search"
     | "open_tab"
@@ -146,6 +168,15 @@ export interface AgentToolDecision {
     urls?: string[];
     max_items?: number;
     query?: string;
+    message_id?: string;
+    file_id?: string;
+    document_id?: string;
+    spreadsheet_id?: string;
+    range?: string;
+    mime_type?: string;
+    calendar_id?: string;
+    time_min?: string;
+    time_max?: string;
     engine?: "yahoo" | "bing" | "duckduckgo" | "google";
     tab_index?: number;
     ref?: string;
@@ -1684,6 +1715,26 @@ export async function runAutonomousAgentTask(params: {
     let pendingAuthStepIndex: number | null = null;
     let pendingAuthApprovalId: string | null = null;
     let pendingAuthWaitStart = 0;
+    let pendingAuthToolName: "auth_challenge" | "google_oauth_handoff" | "third_party_google_sso" = "auth_challenge";
+    let activeAuthHandoff: AuthHandoffState | null = null;
+    let lastNonGoogleUrl: string | null = null;
+    const recordUrlOriginContext = (rawUrl: string | null | undefined): void => {
+      if (!rawUrl) return;
+      try {
+        const host = new URL(rawUrl).hostname.toLowerCase();
+        if (
+          host &&
+          host !== "accounts.google.com" &&
+          !host.endsWith(".google.com") &&
+          host !== "google.com"
+        ) {
+          lastNonGoogleUrl = rawUrl;
+        }
+      } catch {
+        // ignore invalid URL
+      }
+    };
+    recordUrlOriginContext(explicitTargetUrl);
 
     // Seed additional instructions list from control/DB and track newly arrived ones
     if (!Array.isArray(control.additionalInstructions)) {
@@ -1786,25 +1837,80 @@ export async function runAutonomousAgentTask(params: {
           item.status !== "blocked"
       );
 
-    const waitForTakeoverCompletion = async (reason: "manual_pause" | "auth_challenge"): Promise<boolean> => {
-      let hadAuthChallenge = reason === "auth_challenge";
-      if (hadAuthChallenge && currentObservation?.authChallengeDetected) {
-        const challenge = currentObservation.authChallengeDetected;
-        log(`Auth/CAPTCHA challenge detected: ${challenge}`);
+    const waitForTakeoverCompletion = async (
+      reason: "manual_pause" | "auth_challenge" | "third_party_google_sso" | "google_oauth_handoff"
+    ): Promise<boolean> => {
+      let hadAuthChallenge =
+        reason === "auth_challenge" ||
+        reason === "third_party_google_sso" ||
+        reason === "google_oauth_handoff";
+      const currentToolLabel: "auth_challenge" | "google_oauth_handoff" | "third_party_google_sso" =
+        reason === "third_party_google_sso"
+          ? "third_party_google_sso"
+          : reason === "google_oauth_handoff"
+            ? "google_oauth_handoff"
+            : pendingAuthToolName;
+      pendingAuthToolName = currentToolLabel;
+
+      if (reason === "third_party_google_sso" && session) {
+        const snap = await captureThirdPartyAuthSnapshot(
+          { page: browserCtrl.getActivePageForSession(session) },
+          currentObservation
+        ).catch(() => null);
+        const origUrl = lastNonGoogleUrl || activeAuthHandoff?.originating_url || null;
+        let origHost: string | null = null;
+        try {
+          origHost = origUrl ? new URL(origUrl).hostname.toLowerCase() : null;
+        } catch {
+          origHost = null;
+        }
+        const nowIso = store.utcNowIso();
+        activeAuthHandoff = {
+          kind: "third_party_google_sso",
+          status: "awaiting_user",
+          originating_url: origUrl,
+          originating_host: origHost,
+          auth_url: currentUrl || snap?.url || null,
+          service_id: null,
+          service_name: origHost,
+          step_index: pendingAuthStepIndex,
+          approval_id: pendingAuthApprovalId,
+          pre_takeover_url: snap?.url || currentUrl || null,
+          pre_takeover_cookie_count: snap?.cookieCount ?? null,
+          pre_takeover_cookie_names_hash: snap?.cookieNamesHash ?? null,
+          pre_takeover_had_login_prompt: snap?.hasLoginPrompt ?? true,
+          verification_evidence: [],
+          reason: `Take over your persistent local Edge browser to complete "Continue with Google" sign-in${origHost ? ` for ${origHost}` : ""}, then click Return Control.`,
+          started_at: activeAuthHandoff?.started_at || nowIso,
+          updated_at: nowIso,
+        };
+        store.updateTask(taskId, { auth_handoff: activeAuthHandoff }, true);
+      }
+
+      if (hadAuthChallenge && (currentObservation?.authChallengeDetected || reason === "third_party_google_sso")) {
+        const challenge =
+          reason === "third_party_google_sso"
+            ? `Third-party "Continue with Google" sign-in handoff${activeAuthHandoff?.originating_host ? ` for ${activeAuthHandoff.originating_host}` : ""}.`
+            : currentObservation?.authChallengeDetected || "Authentication verification required.";
+        log(`Auth/handoff pause active (${currentToolLabel}): ${challenge}`);
         control.manualTakeover = true;
         control.paused = true;
         browserCtrl.setSessionStatus(session!.id, "manual_takeover");
-        emitTaskUpdate("paused", { manual_takeover: true });
+        emitTaskUpdate("paused", { manual_takeover: true, auth_handoff: activeAuthHandoff });
         const pausedStep = await emitStep({
           stepIndex: pendingAuthStepIndex ?? undefined,
           action_type: "consequential",
-          tool_name: "auth_challenge",
-          description: `${challenge} Paused for human takeover — complete verification in Browser Sessions and click Return Control.`,
+          tool_name: currentToolLabel,
+          description: `${challenge} Paused for human takeover — complete sign-in in Browser Sessions (or your local persistent Edge window) and click Return Control.`,
           status: "paused",
           observation_summary: summarizeObservation(currentObservation),
           takeScreenshot: true,
         });
         pendingAuthStepIndex = pausedStep.step_index;
+        if (activeAuthHandoff) {
+          activeAuthHandoff.step_index = pausedStep.step_index;
+          store.updateTask(taskId, { auth_handoff: activeAuthHandoff });
+        }
         if (!pendingAuthApprovalId) {
           pendingAuthApprovalId = crypto.randomUUID();
           pendingAuthWaitStart = Date.now();
@@ -1813,13 +1919,20 @@ export async function runAutonomousAgentTask(params: {
             task_id: taskId,
             owner_id: ownerId,
             step_index: pausedStep.step_index,
-            tool_name: "auth_challenge",
+            tool_name: currentToolLabel,
             action_type: "consequential",
             target_url: currentUrl || "",
             description: challenge,
-            details: { type: "auth_challenge", url: currentUrl || "" },
+            details: {
+              type: currentToolLabel,
+              originating_host: activeAuthHandoff?.originating_host ?? null,
+              originating_url: activeAuthHandoff?.originating_url ?? null,
+              url: currentUrl || "",
+            },
             rationale:
-              "Sign-in, login, credentials, or human verification must be completed directly by the user on the live browser page.",
+              reason === "third_party_google_sso"
+                ? "Third-party Google SSO must be completed manually by the user in their real/persistent local Edge browser (separate from Google Workspace API OAuth)."
+                : "Sign-in, login, credentials, or human verification must be completed directly by the user on the live browser page.",
             status: "pending",
             reason: null,
             screenshot_path: pausedStep.screenshot_path,
@@ -1827,6 +1940,10 @@ export async function runAutonomousAgentTask(params: {
             decided_at: null,
             wait_ms: null,
           });
+          if (activeAuthHandoff) {
+            activeAuthHandoff.approval_id = pendingAuthApprovalId;
+            store.updateTask(taskId, { auth_handoff: activeAuthHandoff });
+          }
           emit({ type: "approval_logged", approval: authApprovalRec });
         }
       } else {
@@ -1861,6 +1978,12 @@ export async function runAutonomousAgentTask(params: {
             pendingAuthApprovalId = null;
             pendingAuthWaitStart = 0;
           }
+          if (activeAuthHandoff) {
+            activeAuthHandoff.status = "failed";
+            activeAuthHandoff.reason = "Task cancelled during authentication handoff.";
+            activeAuthHandoff.updated_at = store.utcNowIso();
+            store.updateTask(taskId, { auth_handoff: activeAuthHandoff });
+          }
           await finalize(
             "cancelled",
             hadAuthChallenge
@@ -1879,21 +2002,56 @@ export async function runAutonomousAgentTask(params: {
         // Wait for any pending navigation/redirect (fast settle when woken by user instruction)
         emitTaskUpdate("resuming", { manual_takeover: false });
         const fresh = await settleAndReobserve(wokenByInstruction ? 1_000 : 5_000);
+        recordUrlOriginContext(fresh.url);
+
+        // If returning from a third-party Google SSO handoff, verify positive authenticated session state
+        let ssoVerification: ReturnType<typeof verifyThirdPartyAuthTransition> | null = null;
+        if (activeAuthHandoff?.kind === "third_party_google_sso" && session && !wokenByInstruction) {
+          const postSnap = await captureThirdPartyAuthSnapshot(
+            { page: browserCtrl.getActivePageForSession(session) },
+            fresh
+          ).catch(() => null);
+          if (postSnap) {
+            ssoVerification = verifyThirdPartyAuthTransition({
+              before: {
+                url: activeAuthHandoff.pre_takeover_url || "",
+                cookieCount: activeAuthHandoff.pre_takeover_cookie_count ?? 0,
+                cookieNamesHash: activeAuthHandoff.pre_takeover_cookie_names_hash || "",
+                hasLoginPrompt: activeAuthHandoff.pre_takeover_had_login_prompt ?? true,
+              },
+              after: postSnap,
+              originatingHost: activeAuthHandoff.originating_host,
+            });
+            activeAuthHandoff.status =
+              ssoVerification.status === "still_blocked" ? "awaiting_user" : ssoVerification.status;
+            activeAuthHandoff.verification_evidence = ssoVerification.evidence;
+            activeAuthHandoff.reason = ssoVerification.reason;
+            activeAuthHandoff.updated_at = store.utcNowIso();
+            store.updateTask(taskId, { auth_handoff: activeAuthHandoff });
+          }
+        }
 
         // Re-evaluate live page instead of trusting cached challenge/obstacle state
         const blockingObstacleAfterTakeover = detectRuntimeObstacle({
           observation: fresh,
+          previousUrl: activeAuthHandoff?.originating_url || lastNonGoogleUrl,
+          originatingUrl: activeAuthHandoff?.originating_url || lastNonGoogleUrl,
           trackedDownloads: session?.trackedDownloads,
           hasPartialProgress:
             completedOperations.length > 0 || accumulatedRecords.length > 0,
         });
+        const ssoStillIncomplete =
+          ssoVerification !== null &&
+          (ssoVerification.status === "still_blocked" || ssoVerification.status === "needs_user_action");
         const stillBlockedByHumanStep =
+          ssoStillIncomplete ||
           Boolean(fresh.authChallengeDetected) ||
           (blockingObstacleAfterTakeover.detected &&
             (blockingObstacleAfterTakeover.kind === "captcha" ||
               blockingObstacleAfterTakeover.kind === "mfa_otp" ||
               blockingObstacleAfterTakeover.kind === "login_required" ||
               blockingObstacleAfterTakeover.kind === "google_oauth_handoff" ||
+              blockingObstacleAfterTakeover.kind === "third_party_google_sso" ||
               blockingObstacleAfterTakeover.kind === "payment_confirmation" ||
               blockingObstacleAfterTakeover.kind === "permission_request" ||
               blockingObstacleAfterTakeover.kind === "bot_protection"));
@@ -1901,6 +2059,7 @@ export async function runAutonomousAgentTask(params: {
         if (stillBlockedByHumanStep && !wokenByInstruction) {
           hadAuthChallenge = true;
           const remainingChallenge =
+            ssoVerification?.reason ||
             fresh.authChallengeDetected ||
             blockingObstacleAfterTakeover.explanation ||
             "Verification or obstacle is still active on this page.";
@@ -1908,11 +2067,11 @@ export async function runAutonomousAgentTask(params: {
           control.manualTakeover = true;
           control.paused = true;
           browserCtrl.setSessionStatus(session!.id, "manual_takeover");
-          emitTaskUpdate("paused", { manual_takeover: true });
+          emitTaskUpdate("paused", { manual_takeover: true, auth_handoff: activeAuthHandoff });
           const updatedStep = await emitStep({
             stepIndex: pendingAuthStepIndex ?? undefined,
             action_type: "consequential",
-            tool_name: "auth_challenge",
+            tool_name: pendingAuthToolName,
             description: `Still paused: ${remainingChallenge} Live page is ${fresh.url} — complete verification and click Return Control.`,
             status: "paused",
             observation_summary: summarizeObservation(fresh),
@@ -1927,11 +2086,11 @@ export async function runAutonomousAgentTask(params: {
               task_id: taskId,
               owner_id: ownerId,
               step_index: updatedStep.step_index,
-              tool_name: "auth_challenge",
+              tool_name: pendingAuthToolName,
               action_type: "consequential",
               target_url: fresh.url || "",
               description: remainingChallenge,
-              details: { type: "auth_challenge", url: fresh.url || "" },
+              details: { type: pendingAuthToolName, url: fresh.url || "" },
               rationale:
                 "Sign-in, login, credentials, payment, or human verification must be completed directly by the user on the live browser page.",
               status: "pending",
@@ -1961,14 +2120,20 @@ export async function runAutonomousAgentTask(params: {
           log(`Instantly woke from pause on live page ${fresh.url} to execute new additional instruction.`);
         }
 
-        // Genuine verification cleared (or normal manual pause ended on an accessible page)
+        // Genuine verification cleared (or honest partial handoff transition)
         if (pendingAuthStepIndex !== null) {
+          const isPartialSso = ssoVerification?.status === "partial";
+          const stepDesc = isPartialSso
+            ? `Returned from Google sign-in flow to ${fresh.url}, but session authentication could not be conclusively verified (${ssoVerification!.reason}). Proceeding cautiously.`
+            : ssoVerification?.status === "authenticated"
+              ? `Verified authenticated session on ${fresh.url} (${ssoVerification.evidence.join(" ")}). Resuming original task.`
+              : `Human verification completed on live page ${fresh.url} (${fresh.title || "untitled"}). Resuming original task.`;
           await emitStep({
             stepIndex: pendingAuthStepIndex,
             action_type: "consequential",
-            tool_name: "auth_challenge",
-            description: `Human verification completed on live page ${fresh.url} (${fresh.title || "untitled"}). Resuming original task.`,
-            status: "done",
+            tool_name: pendingAuthToolName,
+            description: stepDesc,
+            status: isPartialSso ? "recovered" : "done",
             observation_summary: summarizeObservation(fresh),
             takeScreenshot: true,
           });
@@ -1979,7 +2144,9 @@ export async function runAutonomousAgentTask(params: {
               : pauseDuration;
             const updatedAuthAppr = store.updateApproval(pendingAuthApprovalId, {
               status: "approved",
-              reason: `Sign-in / verification completed by user on ${fresh.url || "live page"}.`,
+              reason: isPartialSso
+                ? `Partial handoff on ${fresh.url || "live page"} — authentication unconfirmed.`
+                : `Sign-in / verification completed by user on ${fresh.url || "live page"}.`,
               decided_at: store.utcNowIso(),
               wait_ms: totalWait,
             });
@@ -1989,10 +2156,20 @@ export async function runAutonomousAgentTask(params: {
             pendingAuthApprovalId = null;
             pendingAuthWaitStart = 0;
           }
-          historyForModel.push(
-            `HUMAN TAKEOVER COMPLETED: Authentication/verification succeeded on the exact same live browser session. Current live URL is ${fresh.url} (title: "${fresh.title || "untitled"}"). Do NOT navigate back to the login or verification page. Continue the original task from its next unfinished step using the current live page observation.`
-          );
-          log(`Human verification cleared on live page ${fresh.url}; resuming original task.`);
+          if (isPartialSso) {
+            limitations.push(
+              `Third-party Google SSO return on ${fresh.url} was PARTIAL (not conclusively verified): ${ssoVerification!.reason}`
+            );
+            historyForModel.push(
+              `HUMAN TAKEOVER ENDED WITH PARTIAL AUTH STATUS: Returned to ${fresh.url}, but login state was NOT conclusively verified (${ssoVerification!.reason}). Inspect the live page carefully; do NOT claim "Google sign-in completed" unless authenticated account indicators are visibly confirmed.`
+            );
+          } else {
+            historyForModel.push(
+              `HUMAN TAKEOVER COMPLETED: Authentication/verification succeeded on the exact same live browser session. Current live URL is ${fresh.url} (title: "${fresh.title || "untitled"}"). Do NOT navigate back to the login or verification page. Continue the original task from its next unfinished step using the current live page observation.`
+            );
+          }
+          log(`Human verification cleared on live page ${fresh.url} (partial=${isPartialSso}); resuming original task.`);
+          pendingAuthToolName = "auth_challenge";
         } else {
           historyForModel.push(
             `Manual takeover ended; live browser session is now at ${fresh.url} (title: "${fresh.title || "untitled"}"). Continue the original task from the current live page observation.`
@@ -2001,7 +2178,7 @@ export async function runAutonomousAgentTask(params: {
         }
 
         browserCtrl.setSessionStatus(session!.id, "active");
-        emitTaskUpdate("running", { manual_takeover: false });
+        emitTaskUpdate("running", { manual_takeover: false, auth_handoff: activeAuthHandoff });
         return true;
       }
     };
@@ -2163,9 +2340,13 @@ export async function runAutonomousAgentTask(params: {
         control.manualTakeover = true;
         control.paused = true;
         const ok = await waitForTakeoverCompletion(
-          obstacle.kind === "captcha" || obstacle.kind === "login_required" || obstacle.kind === "mfa_otp"
-            ? "auth_challenge"
-            : "manual_pause"
+          obstacle.kind === "third_party_google_sso"
+            ? "third_party_google_sso"
+            : obstacle.kind === "google_oauth_handoff"
+              ? "google_oauth_handoff"
+              : obstacle.kind === "captcha" || obstacle.kind === "login_required" || obstacle.kind === "mfa_otp"
+                ? "auth_challenge"
+                : "manual_pause"
         );
         if (!ok) return "return";
         evt.decision = "return_control";
@@ -2569,14 +2750,18 @@ export async function runAutonomousAgentTask(params: {
       if (session && (needsFreshObserve || !currentObservation)) {
         currentObservation = await browserCtrl.observePage(session);
         currentUrl = currentObservation.url;
+        recordUrlOriginContext(currentUrl);
         store.updateTask(taskId, { current_url: currentUrl });
         needsFreshObserve = false;
       }
 
       // Unified obstacle & restriction detection (DOM + browser events + Universal Website Access Layer)
       if (currentObservation) {
+        recordUrlOriginContext(currentObservation.url);
         const restriction = detectAccessRestriction({
           url: currentObservation.url,
+          previousUrl: lastNonGoogleUrl,
+          originatingUrl: lastNonGoogleUrl,
           title: currentObservation.title,
           visibleText: currentObservation.visibleText,
           authChallengeDetected: currentObservation.authChallengeDetected,
@@ -2680,6 +2865,8 @@ export async function runAutonomousAgentTask(params: {
           );
           const runtimeObstacle = detectRuntimeObstacle({
             observation: currentObservation,
+            previousUrl: lastNonGoogleUrl,
+            originatingUrl: lastNonGoogleUrl,
             trackedDownloads: session?.trackedDownloads,
             failedTaskDownloads: failedDownloadsNow,
             hasPartialProgress:
@@ -2694,6 +2881,7 @@ export async function runAutonomousAgentTask(params: {
               runtimeObstacle.kind === "mfa_otp" ||
               runtimeObstacle.kind === "login_required" ||
               runtimeObstacle.kind === "google_oauth_handoff" ||
+              runtimeObstacle.kind === "third_party_google_sso" ||
               runtimeObstacle.kind === "payment_confirmation" ||
               runtimeObstacle.kind === "permission_request";
 
@@ -2780,9 +2968,17 @@ export async function runAutonomousAgentTask(params: {
         "TOOL ARGUMENTS (use exact property names inside `args`):",
         "- `navigate`: `{ \"url\": \"https://...\" }`",
         "- `official_api_fetch`: `{ \"url\": \"https://...\", \"query\": \"optional search terms\" }` (legitimate read-only access for supported official public APIs: Wikipedia, GitHub, Hacker News, Open Library, npm Registry, PyPI, Stack Exchange, arXiv)",
+        "- Google Workspace API tools (read-only via official OAuth 2.0 + PKCE — ALWAYS prefer these over browser automation for Gmail/Drive/Docs/Sheets/Calendar!):",
+        "  * `gmail_search`: `{ \"query\": \"optional Gmail search query\", \"max_items\": 10 }`",
+        "  * `gmail_read`: `{ \"message_id\": \"...\" }`",
+        "  * `drive_search`: `{ \"query\": \"optional text\", \"mime_type\": \"optional\", \"max_items\": 10 }`",
+        "  * `drive_read`: `{ \"file_id\": \"...\" }`",
+        "  * `docs_read`: `{ \"document_id\": \"...\" }`",
+        "  * `sheets_read`: `{ \"spreadsheet_id\": \"...\", \"range\": \"optional Sheet1!A1:Z50\" }`",
+        "  * `calendar_list_events`: `{ \"query\": \"optional\", \"time_min\": \"ISO\", \"time_max\": \"ISO\", \"max_items\": 15 }`",
         "- `download_file`: `{ \"url\": \"https://...\", \"filename\": \"optional.pdf\", \"destination_folder\": \"Downloads\", \"duplicate_policy\": \"rename\" }` (queues a website file, image, PDF, or document in the Local Download Bridge awaiting user approval before transfer to their Windows PC or browser download fallback)",
         "- `web_search`: `{ \"query\": \"your search keywords\", \"engine\": \"yahoo\" | \"duckduckgo\" | \"google\" | \"bing\" }` (always pass a non-empty `query` string; prefer `yahoo` or `duckduckgo` — avoid `bing` — or better yet use the target website's own search bar + click its search/Go submit button!)",
-        "UNIVERSAL ACCESS RULE: Prefer `official_api_fetch` when a supported public API exists. NEVER try to bypass CAPTCHAs, MFA, bot protection, or paywalls, and NEVER spoof browser fingerprints. For Google services (Gmail/Drive/Docs/Sheets/etc.), NEVER attempt embedded Chromium login — explain that official OAuth in the user's normal browser is required (separate from Gemini API key). Report unsupported or blocked websites honestly.",
+        "UNIVERSAL ACCESS RULE: Prefer `official_api_fetch` or the Google Workspace API tools when applicable. NEVER try to bypass CAPTCHAs, MFA, bot protection, or paywalls, and NEVER spoof browser fingerprints. For 1P Google Workspace services (Gmail/Drive/Docs/Sheets/Calendar), NEVER attempt embedded Chromium login — use the Workspace API tools or tell the user to connect official OAuth in Integrations. For third-party websites using \"Continue with Google\", pause for manual human takeover in the persistent local Edge browser.",
         "- `click`: `{ \"ref\": \"e12\" }` (preferred) or `{ \"text\": \"...\" }`",
         "- `fill`: `{ \"ref\": \"e5\", \"value\": \"...\" }`",
         "- `press_key`: `{ \"key\": \"Enter\" }`",
@@ -2875,6 +3071,13 @@ export async function runAutonomousAgentTask(params: {
                 enum: [
                   "navigate",
                   "official_api_fetch",
+                  "gmail_search",
+                  "gmail_read",
+                  "drive_search",
+                  "drive_read",
+                  "docs_read",
+                  "sheets_read",
+                  "calendar_list_events",
                   "download_file",
                   "web_search",
                   "open_tab",
@@ -2903,6 +3106,15 @@ export async function runAutonomousAgentTask(params: {
                   urls: { type: "array", items: { type: "string" } },
                   max_items: { type: "number" },
                   query: { type: "string" },
+                  message_id: { type: "string" },
+                  file_id: { type: "string" },
+                  document_id: { type: "string" },
+                  spreadsheet_id: { type: "string" },
+                  range: { type: "string" },
+                  mime_type: { type: "string" },
+                  calendar_id: { type: "string" },
+                  time_min: { type: "string" },
+                  time_max: { type: "string" },
                   engine: { type: "string", enum: ["yahoo", "bing", "duckduckgo", "google"] },
                   tab_index: { type: "number" },
                   ref: { type: "string" },
@@ -3450,6 +3662,137 @@ export async function runAutonomousAgentTask(params: {
           emit({ type: "approval_logged", approval: approvalRec });
           emit({ type: "download_queued", download: dlRec });
           outcome = `Queued "${safeName}" (${dlRec.file_category}) for user approval in Downloads & Approvals before transferring to ${destFolder}.`;
+        } else if (
+          decision.tool === "gmail_search" ||
+          decision.tool === "gmail_read" ||
+          decision.tool === "drive_search" ||
+          decision.tool === "drive_read" ||
+          decision.tool === "docs_read" ||
+          decision.tool === "sheets_read" ||
+          decision.tool === "calendar_list_events"
+        ) {
+          try {
+            if (decision.tool === "gmail_search") {
+              const res = await gmailSearchMessages({
+                ownerId,
+                query: args.query,
+                maxResults: args.max_items,
+              });
+              for (const m of res.messages) {
+                accumulatedRecords.push({
+                  source_type: "gmail",
+                  id: m.id,
+                  subject: m.subject,
+                  from: m.from,
+                  date: m.date,
+                  snippet: m.snippet,
+                  _access_method: "oauth_api",
+                });
+              }
+              persistResearchState();
+              outcome = `Gmail API search returned ${res.count} message(s): ${JSON.stringify(res.messages).slice(0, 2000)}`;
+            } else if (decision.tool === "gmail_read") {
+              const msgId = String(args.message_id || args.url || "").trim();
+              if (!msgId) throw new Error("gmail_read requires args.message_id.");
+              const msg = await gmailReadMessage({ ownerId, messageId: msgId });
+              accumulatedRecords.push({
+                source_type: "gmail",
+                id: msg.id,
+                subject: msg.subject,
+                from: msg.from,
+                to: msg.to,
+                date: msg.date,
+                snippet: msg.snippet,
+                body_excerpt: msg.bodyText.slice(0, 2000),
+                _access_method: "oauth_api",
+              });
+              persistResearchState();
+              outcome = `Gmail API message "${msg.subject}" from ${msg.from} (${msg.date}): ${msg.bodyText.slice(0, 2500)}`;
+            } else if (decision.tool === "drive_search") {
+              const res = await driveSearchFiles({
+                ownerId,
+                query: args.query,
+                mimeType: args.mime_type,
+                maxResults: args.max_items,
+              });
+              outcome = `Drive API search returned ${res.count} file(s): ${JSON.stringify(res.files).slice(0, 2000)}`;
+            } else if (decision.tool === "drive_read") {
+              const fileId = String(args.file_id || "").trim();
+              if (!fileId) throw new Error("drive_read requires args.file_id.");
+              const res = await driveReadSupportedFile({ ownerId, fileId });
+              outcome = res.unsupported
+                ? `Drive file "${res.metadata.name}" (${res.metadata.mimeType}) is binary/unsupported for direct text read.`
+                : `Drive file "${res.metadata.name}" (${res.contentType}): ${res.content.slice(0, 2500)}`;
+            } else if (decision.tool === "docs_read") {
+              const docId = String(args.document_id || args.file_id || "").trim();
+              if (!docId) throw new Error("docs_read requires args.document_id.");
+              const doc = await docsReadDocument({ ownerId, documentId: docId });
+              outcome = `Google Doc "${doc.title}": ${doc.content.slice(0, 2500)}`;
+            } else if (decision.tool === "sheets_read") {
+              const sheetId = String(args.spreadsheet_id || args.file_id || "").trim();
+              if (!sheetId) throw new Error("sheets_read requires args.spreadsheet_id.");
+              const sheet = await sheetsReadValues({
+                ownerId,
+                spreadsheetId: sheetId,
+                range: args.range,
+              });
+              outcome = `Google Sheet "${sheet.title}" (${sheet.range}, ${sheet.rows.length} row(s)): ${JSON.stringify(sheet.rows.slice(0, 25)).slice(0, 2500)}`;
+            } else {
+              const cal = await calendarListEvents({
+                ownerId,
+                calendarId: args.calendar_id,
+                query: args.query,
+                timeMin: args.time_min,
+                timeMax: args.time_max,
+                maxResults: args.max_items,
+              });
+              outcome = `Calendar API returned ${cal.count} event(s): ${JSON.stringify(cal.events).slice(0, 2000)}`;
+            }
+            activeAccessMethod = "oauth_api";
+            recordAccessAttempt({
+              url: `google-workspace://${decision.tool}`,
+              method: "oauth_api",
+              status: "ok",
+              note: outcome.slice(0, 180),
+            });
+          } catch (apiErr) {
+            if (
+              apiErr instanceof GoogleApiError &&
+              (apiErr.code === "not_connected" ||
+                apiErr.code === "insufficient_permissions" ||
+                apiErr.code === "auth_expired" ||
+                apiErr.code === "config_missing")
+            ) {
+              const handoffSvc: GoogleServiceDefinition = {
+                id: apiErr.service.toLowerCase().replace(/\s+/g, "_"),
+                name: apiErr.service,
+                hosts: [],
+                officialApiBase: null,
+                recommendedScopes: apiErr.requiredScopes,
+                requiresWorkspaceOAuth: true,
+                isInteractiveWebAppOnly: false,
+                handoffNote: apiErr.message,
+              };
+              const authRef: { stepIndex: number | null; approvalId: string | null; waitStart: number } = {
+                stepIndex: pendingAuthStepIndex,
+                approvalId: pendingAuthApprovalId,
+                waitStart: pendingAuthWaitStart,
+              };
+              await handleGoogleOAuthHandoff(
+                `https://accounts.google.com/o/oauth2/v2/auth`,
+                handoffSvc,
+                apiErr.message,
+                authRef
+              );
+              pendingAuthStepIndex = authRef.stepIndex;
+              pendingAuthApprovalId = authRef.approvalId;
+              pendingAuthWaitStart = authRef.waitStart;
+              pendingAuthToolName = "google_oauth_handoff";
+              outcome = `Google Workspace API authorization required for ${apiErr.service}: ${apiErr.message}`;
+            } else {
+              throw apiErr;
+            }
+          }
         } else if (decision.tool === "official_api_fetch") {
           const target = String(args.url || currentUrl || "").trim();
           if (!target) throw new Error("official_api_fetch requires args.url.");

@@ -81,10 +81,28 @@ import {
   createSystemBrowserOAuthRequest,
   exchangeGoogleOAuthCode,
   getGoogleOAuthStatus,
+  hashSessionBinding,
   openUrlInSystemBrowser,
+  redactGoogleSecrets,
   refreshGoogleAccessToken,
   revokeGoogleOAuth,
+  verifyGoogleOAuthConnection,
 } from "./server/googleOAuth.ts";
+import {
+  GoogleApiError,
+  calendarListEvents,
+  docsReadDocument,
+  driveReadSupportedFile,
+  driveSearchFiles,
+  gmailReadMessage,
+  gmailSearchMessages,
+  sheetsGetSpreadsheetMetadata,
+  sheetsReadValues,
+} from "./server/googleApiClients.ts";
+import {
+  captureThirdPartyAuthSnapshot,
+  verifyThirdPartyAuthTransition,
+} from "./server/thirdPartyAuthVerifier.ts";
 import {
   isBrowserDiagnosticRunning,
   runBrowserDiagnostic,
@@ -335,6 +353,7 @@ const SECURITY_BLOCKING_INTERVENTION_KINDS = new Set([
   "mfa_otp",
   "login_required",
   "google_oauth_handoff",
+  "third_party_google_sso",
   "payment_confirmation",
   "permission_request",
   "bot_protection",
@@ -2189,8 +2208,11 @@ async function startServer() {
       const freshObs = await observePage(session);
       const liveUrl = freshObs.url;
 
+      const prevOrigin = task.auth_handoff?.originating_url || task.target_url || null;
       const restriction = detectAccessRestriction({
         url: liveUrl,
+        previousUrl: prevOrigin,
+        originatingUrl: prevOrigin,
         title: freshObs.title,
         visibleText: freshObs.visibleText,
         authChallengeDetected: freshObs.authChallengeDetected,
@@ -2199,38 +2221,92 @@ async function startServer() {
 
       const obstacleAfterTakeover = detectRuntimeObstacle({
         observation: freshObs,
+        previousUrl: prevOrigin,
+        originatingUrl: prevOrigin,
         trackedDownloads: session.trackedDownloads,
         hasPartialProgress: (task.extracted_records?.length || 0) > 0,
       });
+
+      let ssoVerification: ReturnType<typeof verifyThirdPartyAuthTransition> | null = null;
+      let nextHandoff = task.auth_handoff ? { ...task.auth_handoff } : null;
+      if (nextHandoff?.kind === "third_party_google_sso") {
+        const postSnap = await captureThirdPartyAuthSnapshot(
+          { page: getActivePageForSession(session) },
+          freshObs
+        ).catch(() => null);
+        if (postSnap) {
+          ssoVerification = verifyThirdPartyAuthTransition({
+            before: {
+              url: nextHandoff.pre_takeover_url || "",
+              cookieCount: nextHandoff.pre_takeover_cookie_count ?? 0,
+              cookieNamesHash: nextHandoff.pre_takeover_cookie_names_hash || "",
+              hasLoginPrompt: nextHandoff.pre_takeover_had_login_prompt ?? true,
+            },
+            after: postSnap,
+            originatingHost: nextHandoff.originating_host,
+          });
+          nextHandoff.status =
+            ssoVerification.status === "still_blocked" ? "awaiting_user" : ssoVerification.status;
+          nextHandoff.verification_evidence = ssoVerification.evidence;
+          nextHandoff.reason = ssoVerification.reason;
+          nextHandoff.updated_at = store.utcNowIso();
+        }
+      }
+
+      const ssoStillBlocked =
+        ssoVerification !== null &&
+        (ssoVerification.status === "still_blocked" || ssoVerification.status === "needs_user_action");
+
       const blockingObstacleRemains =
-        obstacleAfterTakeover.detected &&
-        (obstacleAfterTakeover.kind === "captcha" ||
-          obstacleAfterTakeover.kind === "mfa_otp" ||
-          obstacleAfterTakeover.kind === "login_required" ||
-          obstacleAfterTakeover.kind === "google_oauth_handoff" ||
-          obstacleAfterTakeover.kind === "payment_confirmation" ||
-          obstacleAfterTakeover.kind === "permission_request" ||
-          obstacleAfterTakeover.kind === "bot_protection");
+        ssoStillBlocked ||
+        (obstacleAfterTakeover.detected &&
+          (obstacleAfterTakeover.kind === "captcha" ||
+            obstacleAfterTakeover.kind === "mfa_otp" ||
+            obstacleAfterTakeover.kind === "login_required" ||
+            obstacleAfterTakeover.kind === "google_oauth_handoff" ||
+            obstacleAfterTakeover.kind === "third_party_google_sso" ||
+            obstacleAfterTakeover.kind === "payment_confirmation" ||
+            obstacleAfterTakeover.kind === "permission_request" ||
+            obstacleAfterTakeover.kind === "bot_protection"));
+
+      const AUTH_STEP_TOOLS = new Set([
+        "auth_challenge",
+        "google_oauth_handoff",
+        "third_party_google_sso",
+      ]);
+      const findMatchingPausedAuthStep = () => {
+        const existingSteps = store.listSteps(task.id);
+        if (nextHandoff?.step_index != null) {
+          const byIdx = existingSteps.find((s) => s.step_index === nextHandoff!.step_index);
+          if (byIdx) return byIdx;
+        }
+        return [...existingSteps]
+          .reverse()
+          .find((s) => s.status === "paused" && s.tool_name && AUTH_STEP_TOOLS.has(s.tool_name));
+      };
 
       if (freshObs.authChallengeDetected || restriction.kind === "google_embedded_auth_blocked" || blockingObstacleRemains) {
         const challenge =
-          restriction.kind === "google_embedded_auth_blocked"
+          ssoVerification?.reason ||
+          (restriction.kind === "google_embedded_auth_blocked"
             ? restriction.message
             : freshObs.authChallengeDetected ||
               obstacleAfterTakeover.explanation ||
-              "Blocking obstacle still active on this page.";
+              "Blocking obstacle still active on this page.");
         rt.control.manualTakeover = true;
         rt.control.paused = true;
         setSessionStatus(session.id, "manual_takeover");
         const updated = store.updateTask(
           task.id,
-          { status: "paused", manual_takeover: true, current_url: liveUrl },
+          {
+            status: "paused",
+            manual_takeover: true,
+            current_url: liveUrl,
+            ...(nextHandoff ? { auth_handoff: nextHandoff } : {}),
+          },
           true
         );
-        const existingSteps = store.listSteps(task.id);
-        const lastAuthStep = [...existingSteps]
-          .reverse()
-          .find((s) => s.tool_name === "auth_challenge" && s.status === "paused");
+        const lastAuthStep = findMatchingPausedAuthStep();
         if (lastAuthStep) {
           const updatedStep = store.upsertStep(task.id, lastAuthStep.step_index, {
             action_type: lastAuthStep.action_type,
@@ -2250,6 +2326,8 @@ async function startServer() {
           ok: true,
           resumed: false,
           auth_still_required: true,
+          verification_status: ssoVerification?.status ?? "still_blocked",
+          verification_evidence: ssoVerification?.evidence ?? [],
           challenge,
           current_url: liveUrl,
           task: updated,
@@ -2257,17 +2335,39 @@ async function startServer() {
         return;
       }
 
+      const lastAuthStep = findMatchingPausedAuthStep();
+      if (lastAuthStep) {
+        const isPartialSso = ssoVerification?.status === "partial";
+        const resolvedStep = store.upsertStep(task.id, lastAuthStep.step_index, {
+          action_type: lastAuthStep.action_type,
+          tool_name: lastAuthStep.tool_name,
+          description: isPartialSso
+            ? `Returned to ${liveUrl} (partial auth status — could not conclusively verify signed-in session).`
+            : `Verified sign-in/verification completed on ${liveUrl}. Resuming task.`,
+          status: isPartialSso ? "recovered" : "done",
+          url: liveUrl,
+        });
+        broadcast(task.id, { type: "step_update", step: resolvedStep });
+      }
+
       rt.control.manualTakeover = false;
       rt.control.paused = false;
       setSessionStatus(session.id, "active");
       const updated = store.updateTask(
         task.id,
-        { status: "resuming", manual_takeover: false, current_url: liveUrl },
+        {
+          status: "resuming",
+          manual_takeover: false,
+          current_url: liveUrl,
+          ...(nextHandoff ? { auth_handoff: nextHandoff } : {}),
+        },
         true
       );
       store.appendTaskLog(
         task.id,
-        `Operator returned control to autonomous agent on live page ${liveUrl} (no active auth challenge detected).`
+        ssoVerification?.status === "partial"
+          ? `Operator returned control on ${liveUrl} with PARTIAL auth verification: ${ssoVerification.reason}`
+          : `Operator returned control to autonomous agent on live page ${liveUrl} (no active auth challenge detected).`
       );
       broadcast(task.id, { type: "task_status", task: updated });
       wakeResumeWaiters(rt.control);
@@ -2275,6 +2375,8 @@ async function startServer() {
         ok: true,
         resumed: true,
         auth_still_required: false,
+        verification_status: ssoVerification?.status ?? "authenticated",
+        verification_evidence: ssoVerification?.evidence ?? [],
         current_url: liveUrl,
         task: updated,
       });
@@ -3726,9 +3828,11 @@ async function startServer() {
       const scopes = Array.isArray(req.body?.scopes)
         ? req.body.scopes.map((s: unknown) => String(s))
         : undefined;
+      const bearer = extractBearerToken(req);
       const request = createSystemBrowserOAuthRequest({
         ownerId: req.user!.id,
         scopes,
+        sessionBindingHash: hashSessionBinding(bearer),
       });
       const openSystem = req.body?.open_in_system_browser !== false;
       const launch = openSystem
@@ -3745,9 +3849,18 @@ async function startServer() {
       });
     } catch (err) {
       res.status(400).json({
-        detail: err instanceof Error ? err.message : "Could not start Google OAuth flow.",
+        detail: redactGoogleSecrets(err instanceof Error ? err.message : "Could not start Google OAuth flow."),
       });
     }
+  });
+
+  app.get("/api/google-oauth/verify", requireAuth, async (req: AuthenticatedRequest, res) => {
+    const requiredScopes =
+      typeof req.query.scopes === "string"
+        ? req.query.scopes.split(",").map((s) => s.trim()).filter(Boolean)
+        : undefined;
+    const verification = await verifyGoogleOAuthConnection(req.user!.id, { requiredScopes });
+    res.json({ ok: verification.state === "connected", ...verification });
   });
 
   const handleGoogleOAuthCallback = async (req: express.Request, res: express.Response) => {
@@ -3759,20 +3872,26 @@ async function startServer() {
         .status(400)
         .type("html")
         .send(
-          `<!doctype html><html><body style="font-family:system-ui;padding:32px"><h2>Google Sign-In Cancelled or Denied</h2><p>${escapeHtmlText(errParam)}</p><p>You may close this tab and return to Z-Operator.</p></body></html>`
+          `<!doctype html><html><body style="font-family:system-ui;padding:32px"><h2>Google Sign-In Cancelled or Denied</h2><p>${escapeHtmlText(redactGoogleSecrets(errParam))}</p><p>You may close this tab and return to Z-Operator.</p></body></html>`
         );
       return;
     }
     try {
       const result = await exchangeGoogleOAuthCode({ code, state });
+      // Notify any live WebSocket listeners owned by this user so the UI refreshes immediately
+      for (const [tid, rt] of taskRuntimes.entries()) {
+        if (rt.ownerId === result.ownerId) {
+          broadcast(tid, { type: "google_oauth_updated", status: result.status });
+        }
+      }
       res
         .status(200)
         .type("html")
         .send(
-          `<!doctype html><html><body style="font-family:system-ui;padding:32px"><h2>Google Account Connected</h2><p>Connected${result.status.email ? ` as ${escapeHtmlText(result.status.email)}` : ""} with minimum requested scopes. Tokens are stored encrypted on your local device.</p><p>You may close this tab and return to Z-Operator.</p></body></html>`
+          `<!doctype html><html><body style="font-family:system-ui;padding:32px"><h2>Google Workspace Connected</h2><p>Connected${result.status.email ? ` as ${escapeHtmlText(result.status.email)}` : ""} with minimum requested scopes. Tokens are stored encrypted on your local device.</p><p>You may close this tab and return to Z-Operator.</p></body></html>`
         );
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "OAuth callback failed.";
+      const msg = redactGoogleSecrets(err instanceof Error ? err.message : "OAuth callback failed.");
       res
         .status(400)
         .type("html")
@@ -3790,7 +3909,7 @@ async function startServer() {
       res.json({ ok: true, status: getGoogleOAuthStatus(req.user!.id) });
     } catch (err) {
       res.status(400).json({
-        detail: err instanceof Error ? err.message : "Failed to refresh Google OAuth token.",
+        detail: redactGoogleSecrets(err instanceof Error ? err.message : "Failed to refresh Google OAuth token."),
       });
     }
   });
@@ -3801,7 +3920,7 @@ async function startServer() {
       res.json({ ok: true, status: getGoogleOAuthStatus(req.user!.id) });
     } catch (err) {
       res.status(400).json({
-        detail: err instanceof Error ? err.message : "Failed to revoke Google OAuth connection.",
+        detail: redactGoogleSecrets(err instanceof Error ? err.message : "Failed to revoke Google OAuth connection."),
       });
     }
   });
@@ -3822,6 +3941,188 @@ async function startServer() {
       res.json({ ok: true, launched: true, url });
     }
   );
+
+  // ---- Official Google Workspace API Read Endpoints ----
+  const handleGoogleApiError = (res: express.Response, err: unknown) => {
+    if (err instanceof GoogleApiError) {
+      const status =
+        err.code === "not_connected" || err.code === "auth_expired"
+          ? 401
+          : err.code === "insufficient_permissions"
+            ? 403
+            : err.code === "not_found"
+              ? 404
+              : err.code === "rate_limited"
+                ? 429
+                : err.code === "invalid_input" || err.code === "config_missing"
+                  ? 400
+                  : 502;
+      res.status(status).json({
+        detail: err.message,
+        code: err.code,
+        service: err.service,
+        required_scopes: err.requiredScopes,
+      });
+      return;
+    }
+    res.status(500).json({
+      detail: redactGoogleSecrets(err instanceof Error ? err.message : "Google API request failed."),
+    });
+  };
+
+  app.get("/api/google-apis/status", requireAuth, (req: AuthenticatedRequest, res) => {
+    const status = getGoogleOAuthStatus(req.user!.id);
+    res.json({
+      connection_state: status.connection_state,
+      connected: status.connected,
+      email: status.email,
+      services: status.services,
+    });
+  });
+
+  app.get("/api/google-apis/gmail/search", requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const data = await gmailSearchMessages({
+        ownerId: req.user!.id,
+        query: typeof req.query.q === "string" ? req.query.q : undefined,
+        maxResults: typeof req.query.max === "string" ? Number(req.query.max) : undefined,
+      });
+      res.json(data);
+    } catch (err) {
+      handleGoogleApiError(res, err);
+    }
+  });
+
+  app.get("/api/google-apis/gmail/messages/:id", requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const data = await gmailReadMessage({
+        ownerId: req.user!.id,
+        messageId: paramStr(req.params.id),
+      });
+      res.json(data);
+    } catch (err) {
+      handleGoogleApiError(res, err);
+    }
+  });
+
+  app.get("/api/google-apis/drive/search", requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const data = await driveSearchFiles({
+        ownerId: req.user!.id,
+        query: typeof req.query.q === "string" ? req.query.q : undefined,
+        mimeType: typeof req.query.mimeType === "string" ? req.query.mimeType : undefined,
+        maxResults: typeof req.query.max === "string" ? Number(req.query.max) : undefined,
+      });
+      res.json(data);
+    } catch (err) {
+      handleGoogleApiError(res, err);
+    }
+  });
+
+  app.get("/api/google-apis/drive/files/:id", requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const data = await driveReadSupportedFile({
+        ownerId: req.user!.id,
+        fileId: paramStr(req.params.id),
+      });
+      res.json(data);
+    } catch (err) {
+      handleGoogleApiError(res, err);
+    }
+  });
+
+  app.get("/api/google-apis/docs/:id", requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const data = await docsReadDocument({
+        ownerId: req.user!.id,
+        documentId: paramStr(req.params.id),
+      });
+      res.json(data);
+    } catch (err) {
+      handleGoogleApiError(res, err);
+    }
+  });
+
+  app.get("/api/google-apis/sheets/:id", requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const spreadsheetId = paramStr(req.params.id);
+      if (req.query.meta_only === "1") {
+        const meta = await sheetsGetSpreadsheetMetadata({ ownerId: req.user!.id, spreadsheetId });
+        res.json(meta);
+        return;
+      }
+      const data = await sheetsReadValues({
+        ownerId: req.user!.id,
+        spreadsheetId,
+        range: typeof req.query.range === "string" ? req.query.range : undefined,
+      });
+      res.json(data);
+    } catch (err) {
+      handleGoogleApiError(res, err);
+    }
+  });
+
+  app.get("/api/google-apis/calendar/events", requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const data = await calendarListEvents({
+        ownerId: req.user!.id,
+        calendarId: typeof req.query.calendarId === "string" ? req.query.calendarId : undefined,
+        query: typeof req.query.q === "string" ? req.query.q : undefined,
+        timeMin: typeof req.query.timeMin === "string" ? req.query.timeMin : undefined,
+        timeMax: typeof req.query.timeMax === "string" ? req.query.timeMax : undefined,
+        maxResults: typeof req.query.max === "string" ? Number(req.query.max) : undefined,
+      });
+      res.json(data);
+    } catch (err) {
+      handleGoogleApiError(res, err);
+    }
+  });
+
+  // ---- Third-Party Google SSO Manual Handoff Status (strictly separate from Workspace OAuth) ----
+  app.get("/api/auth-handoff/status", requireAuth, async (req: AuthenticatedRequest, res) => {
+    const cfg = getRuntimeConfig();
+    const sessions = await listBrowserSessionsForOwner(req.user!.id);
+    const persistent = sessions.find((s) => s.persistent || s.ownership === "external_cdp") || null;
+    const ownerTasks = store.listTasksForOwner(req.user!.id);
+    const activeHandoffs = ownerTasks
+      .filter(
+        (t) =>
+          !TERMINAL_TASK_STATUSES.has(t.status) &&
+          (t.auth_handoff ||
+            t.pending_intervention?.obstacle_kind === "third_party_google_sso" ||
+            t.pending_intervention?.obstacle_kind === "google_oauth_handoff")
+      )
+      .map((t) => ({
+        task_id: t.id,
+        short_title: t.short_title || t.instruction.slice(0, 72),
+        task_status: t.status,
+        manual_takeover: t.manual_takeover,
+        current_url: t.current_url,
+        obstacle_kind: t.pending_intervention?.obstacle_kind ?? null,
+        auth_handoff: t.auth_handoff
+          ? {
+              kind: t.auth_handoff.kind,
+              status: t.auth_handoff.status,
+              originating_host: t.auth_handoff.originating_host,
+              originating_url: t.auth_handoff.originating_url,
+              service_name: t.auth_handoff.service_name,
+              reason: t.auth_handoff.reason,
+              verification_evidence: t.auth_handoff.verification_evidence,
+              updated_at: t.auth_handoff.updated_at,
+            }
+          : null,
+      }));
+
+    res.json({
+      execution_mode: cfg.executionMode,
+      local_edge_cdp_enabled: cfg.browserCdpEnabled,
+      local_edge_cdp_url: cfg.browserCdpEnabled ? cfg.browserCdpUrl : null,
+      persistent_browser_connected: Boolean(persistent && persistent.status !== "closed"),
+      persistent_browser_status: persistent?.status ?? "disconnected",
+      persistent_browser_ownership: persistent?.ownership ?? null,
+      active_handoffs: activeHandoffs,
+    });
+  });
 
   // ---- Integrations ----
   app.get("/api/integrations", requireAuth, (req: AuthenticatedRequest, res) => {

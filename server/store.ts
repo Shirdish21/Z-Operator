@@ -16,6 +16,7 @@ import {
   type AdditionalInstructionItem,
   type AdditionalInstructionStatus,
   type ApprovalRecord,
+  type AuthHandoffState,
   type CrmRecord,
   type DownloadRecord,
   type DownloadStatus,
@@ -166,6 +167,7 @@ db.exec(`
     pending_decision_json TEXT,
     pending_intervention_json TEXT,
     intervention_history_json TEXT,
+    auth_handoff_json TEXT,
     verification_json TEXT
   );
 
@@ -376,6 +378,9 @@ if (!existingTaskCols.includes("pending_intervention_json")) {
 }
 if (!existingTaskCols.includes("intervention_history_json")) {
   db.exec("ALTER TABLE tasks ADD COLUMN intervention_history_json TEXT");
+}
+if (!existingTaskCols.includes("auth_handoff_json")) {
+  db.exec("ALTER TABLE tasks ADD COLUMN auth_handoff_json TEXT");
 }
 if (!existingTaskCols.includes("parent_task_id")) {
   db.exec("ALTER TABLE tasks ADD COLUMN parent_task_id TEXT");
@@ -1339,6 +1344,9 @@ function deserializeTask(row: Record<string, unknown>): TaskRecord {
     intervention_history: row.intervention_history_json
       ? (JSON.parse(String(row.intervention_history_json)) as InterventionEvent[])
       : [],
+    auth_handoff: row.auth_handoff_json
+      ? (JSON.parse(String(row.auth_handoff_json)) as AuthHandoffState)
+      : null,
     verification: row.verification_json
       ? (JSON.parse(String(row.verification_json)) as VerificationRecord)
       : null,
@@ -1397,6 +1405,7 @@ export function createTask(params: {
     pending_decision: null,
     pending_intervention: null,
     intervention_history: [],
+    auth_handoff: null,
     verification: null,
     parent_task_id: params.parentTaskId ?? null,
     attempt_number: params.attemptNumber ?? 1,
@@ -1505,7 +1514,8 @@ export function updateTask(
       attempt_number = ?,
       attempt_history_json = ?,
       assigned_tab_json = ?,
-      playback_diagnostics_json = ?
+      playback_diagnostics_json = ?,
+      auth_handoff_json = ?
     WHERE id = ?
   `);
 
@@ -1547,6 +1557,7 @@ export function updateTask(
     updated.attempt_history ? JSON.stringify(updated.attempt_history) : null,
     updated.assigned_tab ? JSON.stringify(updated.assigned_tab) : null,
     updated.playback_diagnostics ? JSON.stringify(updated.playback_diagnostics) : null,
+    updated.auth_handoff ? JSON.stringify(updated.auth_handoff) : null,
     taskId
   );
 

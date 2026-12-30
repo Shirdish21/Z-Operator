@@ -1092,8 +1092,42 @@ export default function App() {
               accessNotice={accessNotice}
               cloudSyncStatus={cloudSyncStatus}
               screenshotSyncSummary={screenshotSyncSummary}
-              onStartGoogleHandoff={async () => {
-                await signInWithGoogle();
+              onStartGoogleHandoff={async (opts) => {
+                const isThirdPartySso =
+                  opts?.kind === "third_party_google_sso" ||
+                  activeTask?.auth_handoff?.kind === "third_party_google_sso" ||
+                  activeTask?.pending_intervention?.obstacle_kind === "third_party_google_sso";
+                if (isThirdPartySso) {
+                  await handleTaskAction("takeover");
+                  setPreferredSessionId(activeTask?.session_id || null);
+                  setActiveView("sessions");
+                  return {
+                    mode: "third_party_google_sso",
+                    message:
+                      "Manual takeover enabled. Complete 'Continue with Google' in your persistent local Edge browser / Sessions view, then click Return Control.",
+                  };
+                }
+                const scopes = Array.isArray(opts?.scopes) ? opts.scopes : [];
+                try {
+                  const res = await apiFetch("/api/google-oauth/start", {
+                    method: "POST",
+                    body: { scopes, open_in_system_browser: true },
+                  });
+                  return {
+                    mode: "workspace_oauth",
+                    opened: Boolean(res?.opened_in_system_browser),
+                    authorization_url: res?.authorization_url || null,
+                    message: res?.opened_in_system_browser
+                      ? "Opened Google Workspace OAuth consent in your system browser. Authorize the requested scopes, then verify status in Integrations."
+                      : "Google Workspace OAuth request created. Open the authorization URL or finish setup in Integrations.",
+                  };
+                } catch (err) {
+                  setActiveView("integrations");
+                  throw new Error(
+                    err?.message ||
+                      "Official Google Workspace OAuth is not configured or unavailable in this mode. Opened Integrations for setup."
+                  );
+                }
               }}
             />
           )}
