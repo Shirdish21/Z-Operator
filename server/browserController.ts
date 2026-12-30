@@ -21,6 +21,7 @@ import { validateNavigationUrl } from "./urlSafety.ts";
 import type {
   BlockingOverlaySignal,
   BrowserDialogRecord,
+  OverlayDiagnosticRecord,
   TrackedBrowserDownload,
 } from "./completionVerifier.ts";
 import {
@@ -36,8 +37,10 @@ import type { BrowserSessionInfo, BrowserTabInfo, TaskTabBinding } from "./types
 
 export {
   DomRefMismatchError,
+  type BlockingOverlaySignal,
   type DomRefDebugEntry,
   type ExpectedTargetFingerprint,
+  type OverlayDiagnosticRecord,
   type ResolvedElementSnapshot,
 };
 
@@ -89,6 +92,7 @@ export interface PageObservation {
   accessBlockedReason: string | null;
   lastHttpStatus: number | null;
   blockingOverlays: BlockingOverlaySignal[];
+  overlayDiagnostics?: OverlayDiagnosticRecord[];
   paymentOrConfirmationDetected: string | null;
   permissionPromptDetected: string | null;
   statusSignals: string[];
@@ -407,25 +411,70 @@ function getActivePage(session: ManagedBrowserSession): Page {
 
 export async function waitForPageSettle(
   session: ManagedBrowserSession,
-  timeoutMs = 3_500
-): Promise<{ url: string; title: string }> {
+  timeoutMs = 3_500,
+  options?: {
+    beforeUrl?: string;
+    beforeTitle?: string;
+    beforeTextLen?: number;
+    expectNavigation?: boolean;
+  }
+): Promise<{ url: string; title: string; urlChanged: boolean }> {
   touchSession(session);
   const initialPage = getActivePage(session);
-  await initialPage.waitForLoadState("domcontentloaded", { timeout: timeoutMs }).catch(() => {});
-  await initialPage
+  const beforeUrl = options?.beforeUrl ?? "";
+  const beforeComparable = beforeUrl ? normalizeComparableUrl(beforeUrl) : "";
+  const expectNav = Boolean(options?.expectNavigation && beforeUrl);
+
+  if (expectNav) {
+    // After a form submit / search click / Enter press, the old page already satisfies
+    // domcontentloaded — briefly watch for URL change or navigation commit before settling.
+    const navWindowMs = Math.min(Math.max(timeoutMs * 0.45, 900), 2_200);
+    const navDeadline = Date.now() + navWindowMs;
+    while (Date.now() < navDeadline) {
+      const active = getActivePage(session);
+      if (active !== initialPage) break;
+      const curUrl = active.url();
+      if (curUrl && normalizeComparableUrl(curUrl) !== beforeComparable) {
+        break;
+      }
+      if (
+        typeof options?.beforeTextLen === "number" &&
+        Math.abs(
+          ((await active
+            .evaluate(() => (document.body?.innerText || "").length)
+            .catch(() => options.beforeTextLen!)) as number) - options.beforeTextLen
+        ) >= 60
+      ) {
+        break;
+      }
+      await active.waitForTimeout(120).catch(() => {});
+    }
+  }
+
+  const targetPage = getActivePage(session);
+  await targetPage.waitForLoadState("domcontentloaded", { timeout: timeoutMs }).catch(() => {});
+  await targetPage
     .waitForLoadState("networkidle", { timeout: Math.min(timeoutMs, 900) })
     .catch(() => {});
-  await initialPage.waitForTimeout(80).catch(() => {});
+  await targetPage.waitForTimeout(100).catch(() => {});
+
   const currentPage = getActivePage(session);
-  if (currentPage !== initialPage) {
+  if (currentPage !== targetPage) {
     await currentPage.waitForLoadState("domcontentloaded", { timeout: timeoutMs }).catch(() => {});
     await currentPage
       .waitForLoadState("networkidle", { timeout: Math.min(timeoutMs, 800) })
       .catch(() => {});
   }
+  const finalUrl = currentPage.url();
+  const finalTitle = await currentPage.title().catch(() => "");
+  const urlChanged = Boolean(
+    beforeUrl &&
+      (finalUrl !== beforeUrl || normalizeComparableUrl(finalUrl) !== beforeComparable)
+  );
   return {
-    url: currentPage.url(),
-    title: await currentPage.title().catch(() => ""),
+    url: finalUrl,
+    title: finalTitle,
+    urlChanged,
   };
 }
 
@@ -2219,35 +2268,497 @@ async function extractPageObservation(
     )).slice(0, 25);
 
     const blockingOverlays = [];
-    const vpArea = Math.max(1, window.innerWidth * window.innerHeight);
+    const overlayDiagnostics = [];
+    const acceptedElements = [];
+    const vpW = Math.max(1, window.innerWidth || 1280);
+    const vpH = Math.max(1, window.innerHeight || 720);
+    const vpArea = Math.max(1, vpW * vpH);
+
+    function parseZIndex(st) {
+      if (!st) return 0;
+      const raw = st.zIndex;
+      if (!raw || raw === "auto") return 0;
+      const n = parseInt(raw, 10);
+      return Number.isFinite(n) ? n : 0;
+    }
+
+    function getEffectiveZIndex(el) {
+      let maxZ = 0;
+      let cur = el;
+      let depth = 0;
+      while (cur && cur instanceof HTMLElement && depth < 6) {
+        const z = parseZIndex(window.getComputedStyle(cur));
+        if (z > maxZ) maxZ = z;
+        cur = cur.parentElement;
+        depth++;
+      }
+      return maxZ;
+    }
+
+    function parseBgAlpha(color) {
+      if (!color) return 0;
+      const c = String(color).trim().toLowerCase();
+      if (c === "transparent") return 0;
+      const rgba = c.match(/rgba\\([^,]+,[^,]+,[^,]+,\\s*([0-9.]+)\\)/);
+      if (rgba) return parseFloat(rgba[1]) || 0;
+      if (/^rgb\\(/.test(c)) return 1;
+      return 0;
+    }
+
+    function getViewportIntersection(rect) {
+      const left = Math.max(0, rect.left);
+      const top = Math.max(0, rect.top);
+      const right = Math.min(vpW, rect.right);
+      const bottom = Math.min(vpH, rect.bottom);
+      const width = Math.max(0, right - left);
+      const height = Math.max(0, bottom - top);
+      return { left, top, right, bottom, width, height, area: width * height };
+    }
+
+    function getEffectiveOpacity(el) {
+      let op = 1;
+      let cur = el;
+      let depth = 0;
+      while (cur && cur instanceof HTMLElement && depth < 10) {
+        const st = window.getComputedStyle(cur);
+        const v = Number(st.opacity);
+        if (Number.isFinite(v)) op *= v;
+        if (op <= 0.05) return op;
+        cur = cur.parentElement;
+        depth++;
+      }
+      return op;
+    }
+
+    function findBackdropElement(ov) {
+      // Check fixed full-viewport scrim/backdrop siblings or parent wrappers
+      const candidates = [];
+      if (ov.parentElement) {
+        for (const sib of Array.from(ov.parentElement.children)) {
+          if (sib !== ov && sib instanceof HTMLElement) candidates.push(sib);
+        }
+        if (ov.parentElement instanceof HTMLElement && ov.parentElement !== document.body && ov.parentElement !== document.documentElement) {
+          candidates.push(ov.parentElement);
+        }
+      }
+      for (const node of candidates) {
+        if (!isVisible(node)) continue;
+        const st = window.getComputedStyle(node);
+        if (st.pointerEvents === "none") continue;
+        if (st.position !== "fixed" && st.position !== "absolute") continue;
+        const inter = getViewportIntersection(node.getBoundingClientRect());
+        if (inter.area / vpArea < 0.6) continue;
+        const bgAlpha = parseBgAlpha(st.backgroundColor);
+        const hasBlur = (st.backdropFilter || "").includes("blur") || (st.webkitBackdropFilter || "").includes("blur");
+        const isBackdropHint = /(backdrop|scrim|mask|dimmer|curtain|modal-bg|overlay-bg|lightbox-bg)/i.test(
+          (node.className && typeof node.className === "string" ? node.className : "") + " " + (node.id || "")
+        );
+        const hasOverlayLook = bgAlpha >= 0.15 || hasBlur || isBackdropHint || node.contains(ov);
+        if (hasOverlayLook && getEffectiveZIndex(node) >= 1) {
+          return node;
+        }
+      }
+      return null;
+    }
+
+    function isInsideNonModalChrome(el, isStrictModalAttr) {
+      if (isStrictModalAttr) return false;
+      const chromeSelector =
+        'header, nav, footer, aside, [role="banner"], [role="navigation"], [role="contentinfo"], [role="complementary"], [role="search"], [role="listbox"], [role="menu"], [role="menubar"], [role="combobox"], [role="grid"], [role="tree"], [role="feed"]';
+      const selfTag = el.tagName.toLowerCase();
+      const selfRole = (el.getAttribute("role") || "").toLowerCase();
+      if (
+        selfTag === "main" ||
+        selfTag === "header" ||
+        selfTag === "nav" ||
+        selfTag === "aside" ||
+        selfTag === "footer" ||
+        ["main", "banner", "navigation", "contentinfo", "complementary", "search", "listbox", "menu", "menubar", "combobox", "grid", "tree", "feed"].indexOf(selfRole) !== -1
+      ) {
+        return true;
+      }
+      if (el.closest('[role="search"], [role="listbox"], [role="menu"], [role="combobox"], [aria-autocomplete]')) {
+        return true;
+      }
+      // Elements inside main/header/nav/aside/footer that don't declare aria-modal/dialog[open]/alertdialog
+      // and are NOT fixed high-z-index floating layers are normal site UI (cards, ribbons, filters, menus).
+      const st = window.getComputedStyle(el);
+      if (el.closest(chromeSelector) && st.position !== "fixed") {
+        return true;
+      }
+      return false;
+    }
+
+    function containsPrimaryPageContent(el) {
+      if (el.querySelector('main, [role="main"], #search, [data-component-type="s-search-results"]')) {
+        return true;
+      }
+      const searchForm = el.querySelector('form[role="search"], input[type="search"]');
+      if (searchForm && isVisible(searchForm)) {
+        return true;
+      }
+      const productCards = el.querySelectorAll(
+        '[data-component-type="s-search-result"], [data-asin]:not([data-asin=""]), article, [role="listitem"]'
+      );
+      if (productCards.length >= 3) {
+        return true;
+      }
+      const visibleLinks = el.querySelectorAll("a[href]");
+      if (visibleLinks.length >= 16) {
+        return true;
+      }
+      return false;
+    }
+
+    function hasHitTestBlocker(el, backdropEl, checkNode) {
+      if (!checkNode || !(checkNode instanceof Element)) return false;
+      if (el === checkNode || el.contains(checkNode)) return true;
+      if (backdropEl && (backdropEl === checkNode || backdropEl.contains(checkNode))) return true;
+      return false;
+    }
+
+    function getControlSamplePoints(excludeEl, excludeBackdrop) {
+      const pts = [];
+      const selector = 'input:not([type="hidden"]), button, a[href], select, textarea, [role="button"], [role="searchbox"]';
+      const nodes = Array.from(document.querySelectorAll(selector));
+      for (const n of nodes) {
+        if (pts.length >= 8) break;
+        if (!(n instanceof HTMLElement)) continue;
+        if (excludeEl.contains(n)) continue;
+        if (excludeBackdrop && excludeBackdrop.contains(n)) continue;
+        if (!isVisible(n)) continue;
+        const r = n.getBoundingClientRect();
+        const inter = getViewportIntersection(r);
+        if (inter.width < 8 || inter.height < 8) continue;
+        pts.push({
+          x: Math.round(inter.left + inter.width / 2),
+          y: Math.round(inter.top + inter.height / 2),
+        });
+      }
+      return pts;
+    }
+
     const overlayCandidates = Array.from(
-      document.querySelectorAll('[role="dialog"], [aria-modal="true"], dialog[open], [class*="modal"], [class*="Modal"], [class*="overlay"], [class*="Overlay"], [class*="cookie"], [class*="Cookie"], [id*="cookie"], [id*="paywall"], [class*="paywall"]')
+      document.querySelectorAll(
+        '[role="dialog"], [role="alertdialog"], [aria-modal="true"], dialog, [class*="modal"], [class*="Modal"], [class*="overlay"], [class*="Overlay"], [class*="cookie"], [class*="Cookie"], [id*="cookie"], [id*="paywall"], [class*="paywall"], [data-testid*="modal" i], [data-testid*="dialog" i]'
+      )
     );
-    for (const ov of overlayCandidates) {
-      if (!isVisible(ov)) continue;
+
+    const sampleGrid = [
+      { x: Math.round(vpW * 0.5), y: Math.round(vpH * 0.5), isCenter: true },
+      { x: Math.round(vpW * 0.35), y: Math.round(vpH * 0.35), isCenter: false },
+      { x: Math.round(vpW * 0.65), y: Math.round(vpH * 0.35), isCenter: false },
+      { x: Math.round(vpW * 0.35), y: Math.round(vpH * 0.65), isCenter: false },
+      { x: Math.round(vpW * 0.65), y: Math.round(vpH * 0.65), isCenter: false },
+      { x: Math.round(vpW * 0.5), y: Math.round(vpH * 0.25), isCenter: false },
+      { x: Math.round(vpW * 0.5), y: Math.round(vpH * 0.75), isCenter: false },
+      { x: Math.round(vpW * 0.2), y: Math.round(vpH * 0.5), isCenter: false },
+      { x: Math.round(vpW * 0.8), y: Math.round(vpH * 0.5), isCenter: false },
+    ];
+
+    const MAX_DIAGNOSTICS = 12;
+
+    for (let cIdx = 0; cIdx < overlayCandidates.length; cIdx++) {
+      const ov = overlayCandidates[cIdx];
+      if (!ov || !(ov instanceof HTMLElement)) continue;
+      const tag = ov.tagName.toLowerCase();
+      const role = (ov.getAttribute("role") || "").toLowerCase() || null;
+      const ariaModal = ov.getAttribute("aria-modal");
+      const ariaHidden = ov.getAttribute("aria-hidden");
       const rect = ov.getBoundingClientRect();
       const style = window.getComputedStyle(ov);
-      const areaRatio = (rect.width * rect.height) / vpArea;
-      const isModalRole = ov.getAttribute("aria-modal") === "true" || ov.getAttribute("role") === "dialog" || ov.tagName.toLowerCase() === "dialog";
-      const isFixedLarge = (style.position === "fixed" || style.position === "sticky") && areaRatio >= 0.16;
-      if (!isModalRole && !isFixedLarge) continue;
-      if (rect.width < 220 || rect.height < 90) continue;
-      const ovText = (ov.innerText || ov.textContent || "").replace(/\\s+/g, " ").trim();
-      if (!ovText || ovText.length < 12) continue;
-      let kind = "modal";
-      if (/\\b(subscribe to continue|subscription required|paywall|unlock this article|members only|start your free trial to read)\\b/i.test(ovText)) {
-        kind = "paywall";
-      } else if (/\\b(cookie|cookies|privacy preferences|consent|accept all|manage cookies)\\b/i.test(ovText)) {
-        kind = "cookie";
-      } else if (ov.getAttribute("role") === "dialog") {
-        kind = "dialog";
-      } else if (!isModalRole) {
-        kind = "overlay";
+      const inter = getViewportIntersection(rect);
+      const areaRatio = Number(((rect.width * rect.height) / vpArea).toFixed(3));
+      const viewportCoverageRatio = Number((inter.area / vpArea).toFixed(3));
+      const zIndex = getEffectiveZIndex(ov);
+      const effOpacity = getEffectiveOpacity(ov);
+      const visible = isVisible(ov) && effOpacity > 0.05;
+      const connected = Boolean(ov.isConnected);
+      const bRect = {
+        x: Math.round(rect.x),
+        y: Math.round(rect.y),
+        width: Math.round(rect.width),
+        height: Math.round(rect.height),
+      };
+
+      const pushDiag = function (accepted, reason, extra) {
+        if (overlayDiagnostics.length >= MAX_DIAGNOSTICS && !accepted) return;
+        overlayDiagnostics.push({
+          candidateIndex: cIdx,
+          accepted,
+          kind: extra && extra.kind ? extra.kind : undefined,
+          tag,
+          role,
+          ariaModal,
+          ariaHidden,
+          visible,
+          connected,
+          boundingRect: bRect,
+          position: style.position || "static",
+          zIndex,
+          pointerEvents: style.pointerEvents || "auto",
+          areaRatio,
+          viewportCoverageRatio,
+          hasBackdrop: Boolean(extra && extra.hasBackdrop),
+          blocksCenter: Boolean(extra && extra.blocksCenter),
+          blocksInteractiveCount: (extra && extra.blocksInteractiveCount) || 0,
+          blocksTarget: Boolean(extra && extra.blocksTarget),
+          hitPointsCount: (extra && extra.hitPointsCount) || 0,
+          confidence: (extra && extra.confidence) || 0,
+          evidence: (extra && extra.evidence) || [],
+          reason,
+          observationId: OBS_ID,
+          url: window.location.href,
+          title: document.title,
+        });
+      };
+
+      if (!connected) {
+        pushDiag(false, "detached_element");
+        continue;
       }
+      if (tag === "dialog" && !ov.hasAttribute("open")) {
+        continue;
+      }
+      if (!visible) {
+        if (role === "dialog" || role === "alertdialog" || ariaModal === "true" || tag === "dialog") {
+          pushDiag(false, "hidden_or_zero_opacity");
+        }
+        continue;
+      }
+      if (style.pointerEvents === "none") {
+        pushDiag(false, "pointer_events_none");
+        continue;
+      }
+      if (inter.width < 160 || inter.height < 64) {
+        continue;
+      }
+
+      const isNativeOpenDialog = tag === "dialog" && ov.hasAttribute("open");
+      const isAriaModalTrue = ariaModal === "true";
+      const isAlertDialog = role === "alertdialog";
+      const isDialogRole = role === "dialog";
+      const isStrictModalAttr = isNativeOpenDialog || isAriaModalTrue || isAlertDialog;
+
+      if (isInsideNonModalChrome(ov, isStrictModalAttr)) {
+        pushDiag(false, "non_modal_semantic_container");
+        continue;
+      }
+
+      if (!isStrictModalAttr && containsPrimaryPageContent(ov)) {
+        pushDiag(false, "contains_primary_page_content");
+        continue;
+      }
+
+      const isFloatingPos = style.position === "fixed" || style.position === "absolute";
+      const isStickyPos = style.position === "sticky";
+      if (!isStrictModalAttr && (isStickyPos || !isFloatingPos)) {
+        pushDiag(false, "non_modal_flow_or_sticky_element");
+        continue;
+      }
+
+      const ovText = (ov.innerText || ov.textContent || "").replace(/\\s+/g, " ").trim();
+      if (!ovText || ovText.length < 12) {
+        pushDiag(false, "insufficient_text");
+        continue;
+      }
+
+      // Skip links, autocomplete dropdowns, and shipping/promo messages without real modal backing
+      const isSkipLinkOrNavText =
+        /^skip to\\b/i.test(ovText) && ovText.length < 120 && !isStrictModalAttr;
+      if (isSkipLinkOrNavText) {
+        pushDiag(false, "skip_link_or_navigation_widget");
+        continue;
+      }
+
+      const backdropEl = findBackdropElement(ov);
+      const ovBgAlpha = parseBgAlpha(style.backgroundColor);
+      const ovHasBlur =
+        (style.backdropFilter || "").includes("blur") ||
+        (style.webkitBackdropFilter || "").includes("blur");
+      const selfIsBackdropOverlay =
+        isFloatingPos &&
+        viewportCoverageRatio >= 0.6 &&
+        (ovBgAlpha >= 0.15 || ovHasBlur || zIndex >= 10);
+      const hasBackdrop = Boolean(backdropEl || selfIsBackdropOverlay);
+
+      let blocksCenter = false;
+      let hitPointsCount = 0;
+      for (const pt of sampleGrid) {
+        const hit = document.elementFromPoint(pt.x, pt.y);
+        if (hasHitTestBlocker(ov, backdropEl, hit)) {
+          hitPointsCount++;
+          if (pt.isCenter) blocksCenter = true;
+        }
+      }
+
+      const controlPts = getControlSamplePoints(ov, backdropEl);
+      let blocksInteractiveCount = 0;
+      for (const cp of controlPts) {
+        const hit = document.elementFromPoint(cp.x, cp.y);
+        if (hasHitTestBlocker(ov, backdropEl, hit)) {
+          blocksInteractiveCount++;
+        }
+      }
+      const blocksTarget = blocksCenter || blocksInteractiveCount > 0;
+
+      // Determine semantic overlay kind using strict text patterns + structure
+      const isPaywallText =
+        /\\b(subscribe to continue|subscription required|paywall|unlock this article|members only|start your free trial to read|sign in to continue reading)\\b/i.test(
+          ovText
+        );
+      const hasConsentButtons = Array.from(ov.querySelectorAll('button, a, [role="button"]')).some(function (b) {
+        const lbl = ((b.textContent || "") + " " + (b.getAttribute("aria-label") || "")).trim();
+        return /\\b(accept|agree|allow all|reject|decline|manage cookies|cookie settings|privacy preferences|got it)\\b/i.test(lbl);
+      });
+      const isCookieText =
+        /\\b(cookie|cookies|privacy preferences|consent|accept all|manage cookies)\\b/i.test(ovText);
+      const isCookieBanner = isCookieText && hasConsentButtons;
+
+      // Avoid double-reporting nested elements inside an already accepted modal wrapper
+      let isDuplicateNested = false;
+      for (const prev of acceptedElements) {
+        if (prev.contains(ov) || ov.contains(prev)) {
+          isDuplicateNested = true;
+          break;
+        }
+      }
+      if (isDuplicateNested) {
+        continue;
+      }
+
+      const evidence = [];
+      if (isNativeOpenDialog) evidence.push("native_dialog_open");
+      if (isAriaModalTrue) evidence.push("aria_modal_true");
+      if (isAlertDialog) evidence.push("role_alertdialog");
+      if (isDialogRole) evidence.push("role_dialog");
+      if (isFloatingPos) evidence.push("position_" + style.position);
+      if (zIndex >= 10) evidence.push("elevated_z_index:" + zIndex);
+      if (hasBackdrop) evidence.push("backdrop_or_scrim");
+      if (blocksCenter) evidence.push("blocks_viewport_center");
+      if (blocksInteractiveCount > 0) evidence.push("blocks_interactive_controls:" + blocksInteractiveCount);
+      if (hitPointsCount >= 3) evidence.push("hit_test_coverage:" + hitPointsCount + "/9");
+      if (isPaywallText) evidence.push("paywall_text");
+      if (isCookieBanner) evidence.push("cookie_consent_with_actions");
+
+      // Multi-signal acceptance rules: require genuine blocking proof, never class name or role="dialog" alone!
+      const isNativeBlockingDialog =
+        isNativeOpenDialog &&
+        (hasBackdrop || blocksCenter || blocksInteractiveCount > 0 || (isFloatingPos && viewportCoverageRatio >= 0.05));
+      const isAriaModalBlocking =
+        isAriaModalTrue &&
+        (isDialogRole || isAlertDialog || isNativeOpenDialog) &&
+        (hasBackdrop || blocksCenter || blocksInteractiveCount > 0 || (isFloatingPos && zIndex >= 1));
+      const isAlertDialogBlocking =
+        isAlertDialog &&
+        (isFloatingPos || hasBackdrop) &&
+        (blocksCenter || blocksInteractiveCount > 0 || (zIndex >= 10 && viewportCoverageRatio >= 0.06));
+      const isBackdropOverlayBlocking =
+        isFloatingPos &&
+        zIndex >= 10 &&
+        ((hasBackdrop && (blocksCenter || blocksInteractiveCount > 0)) ||
+          (hitPointsCount >= 4 && blocksCenter && blocksInteractiveCount >= 1));
+      const isPaywallBlocking =
+        isPaywallText &&
+        style.position === "fixed" &&
+        zIndex >= 10 &&
+        (blocksCenter || blocksInteractiveCount > 0 || viewportCoverageRatio >= 0.14);
+      const isCookieBlocking =
+        isCookieBanner &&
+        style.position === "fixed" &&
+        zIndex >= 10 &&
+        (blocksCenter || blocksInteractiveCount > 0 || viewportCoverageRatio >= 0.14) &&
+        !ov.closest("header, nav, main, aside, footer");
+
+      // Ordinary fixed/floating promo banner or plain role="dialog" with no blocking evidence -> REJECT
+      const accepted =
+        isNativeBlockingDialog ||
+        isAriaModalBlocking ||
+        isAlertDialogBlocking ||
+        isBackdropOverlayBlocking ||
+        isPaywallBlocking ||
+        isCookieBlocking;
+
+      let kind = "modal";
+      if (isPaywallBlocking || (accepted && isPaywallText)) kind = "paywall";
+      else if (isCookieBlocking || (accepted && isCookieBanner)) kind = "cookie";
+      else if (isNativeOpenDialog || isDialogRole || isAlertDialog) kind = "dialog";
+      else if (!isStrictModalAttr) kind = "overlay";
+
+      let confidence = 0;
+      if (isNativeBlockingDialog || isAriaModalBlocking) confidence = 0.95;
+      else if (isAlertDialogBlocking) confidence = 0.9;
+      else if (isBackdropOverlayBlocking) confidence = blocksCenter && blocksInteractiveCount > 0 ? 0.88 : 0.78;
+      else if (isPaywallBlocking || isCookieBlocking) confidence = 0.82;
+      else confidence = 0.2;
+
+      if (!accepted) {
+        let rejReason = "non_blocking_banner_or_panel";
+        if (isDialogRole && !isAriaModalTrue) rejReason = "role_dialog_without_blocking_evidence";
+        else if (isFloatingPos && !hasBackdrop && !blocksTarget) rejReason = "floating_without_backdrop_or_obstruction";
+        else if (isCookieText && !hasConsentButtons) rejReason = "non_blocking_cookie_text_without_actions";
+        pushDiag(false, rejReason, {
+          kind,
+          hasBackdrop,
+          blocksCenter,
+          blocksInteractiveCount,
+          blocksTarget,
+          hitPointsCount,
+          confidence,
+          evidence,
+        });
+        continue;
+      }
+
+      const accReason = isNativeBlockingDialog
+        ? "native_open_dialog_blocking"
+        : isAriaModalBlocking
+          ? "aria_modal_dialog_blocking"
+          : isAlertDialogBlocking
+            ? "alertdialog_blocking"
+            : isPaywallBlocking
+              ? "fixed_paywall_blocking"
+              : isCookieBlocking
+                ? "fixed_cookie_consent_blocking"
+                : "verified_backdrop_hit_test_overlay";
+
+      acceptedElements.push(ov);
+      pushDiag(true, accReason, {
+        kind,
+        hasBackdrop,
+        blocksCenter,
+        blocksInteractiveCount,
+        blocksTarget,
+        hitPointsCount,
+        confidence,
+        evidence,
+      });
+
       blockingOverlays.push({
         kind,
         text: ovText.slice(0, 240),
         ref: ov.getAttribute("data-zop-ref") || undefined,
+        tag,
+        role,
+        ariaModal,
+        visible,
+        connected,
+        boundingRect: bRect,
+        position: style.position || "static",
+        zIndex,
+        pointerEvents: style.pointerEvents || "auto",
+        areaRatio,
+        viewportCoverageRatio,
+        hasBackdrop,
+        blocksCenter,
+        blocksInteractiveCount,
+        blocksTarget,
+        confidence,
+        evidence,
+        reason: accReason,
+        observationId: OBS_ID,
+        url: window.location.href,
+        title: document.title,
       });
       if (blockingOverlays.length >= 4) break;
     }
@@ -2306,6 +2817,7 @@ async function extractPageObservation(
       forms,
       authChallengeDetected,
       blockingOverlays,
+      overlayDiagnostics,
       paymentOrConfirmationDetected,
       permissionPromptDetected,
       statusSignals,
@@ -2329,6 +2841,69 @@ async function extractPageObservation(
         duplicateRefsDetected: domSnapshot.duplicateRefsDetected,
       })
     );
+  }
+
+  if (
+    (domSnapshot.blockingOverlays && domSnapshot.blockingOverlays.length > 0) ||
+    (domSnapshot.overlayDiagnostics && domSnapshot.overlayDiagnostics.length > 0)
+  ) {
+    const acceptedCount = domSnapshot.blockingOverlays?.length || 0;
+    const rejected = (domSnapshot.overlayDiagnostics || []).filter((d) => !d.accepted);
+    if (acceptedCount > 0) {
+      for (const ov of domSnapshot.blockingOverlays) {
+        console.info(
+          "[ZOP-OBSTACLE]",
+          JSON.stringify({
+            decision: "accepted_blocking_overlay",
+            category: "popup_overlay",
+            kind: ov.kind,
+            tag: ov.tag,
+            role: ov.role,
+            ariaModal: ov.ariaModal,
+            visible: ov.visible,
+            connected: ov.connected,
+            boundingRect: ov.boundingRect,
+            position: ov.position,
+            zIndex: ov.zIndex,
+            hasBackdrop: ov.hasBackdrop,
+            blocksCenter: ov.blocksCenter,
+            blocksInteractiveCount: ov.blocksInteractiveCount,
+            blocksTarget: ov.blocksTarget,
+            confidence: ov.confidence,
+            evidence: ov.evidence,
+            reason: ov.reason,
+            observationId,
+            url: domSnapshot.url,
+            title: domSnapshot.title,
+          })
+        );
+      }
+    }
+    if (rejected.length > 0) {
+      console.info(
+        "[ZOP-OBSTACLE]",
+        JSON.stringify({
+          decision: "rejected_candidates",
+          count: rejected.length,
+          observationId,
+          url: domSnapshot.url,
+          title: domSnapshot.title,
+          samples: rejected.slice(0, 5).map((r) => ({
+            tag: r.tag,
+            role: r.role,
+            ariaModal: r.ariaModal,
+            position: r.position,
+            zIndex: r.zIndex,
+            visible: r.visible,
+            connected: r.connected,
+            boundingRect: r.boundingRect,
+            blocksCenter: r.blocksCenter,
+            blocksInteractiveCount: r.blocksInteractiveCount,
+            reason: r.reason,
+          })),
+        })
+      );
+    }
   }
 
   if (domSnapshot.url && /^https?:\/\//i.test(domSnapshot.url)) {
@@ -2405,12 +2980,22 @@ export async function dismissBlockingOverlay(session: ManagedBrowserSession): Pr
     .evaluate(`(() => {
       const btnRe = /\\b(accept all|accept cookies|accept|agree|allow all|got it|ok|close|dismiss|no thanks|skip|continue without)\\b/i;
       const candidates = Array.from(
-        document.querySelectorAll('[role="dialog"] button, [aria-modal="true"] button, dialog[open] button, [class*="cookie"] button, [class*="modal"] button, [aria-label*="close" i], [aria-label*="dismiss" i]')
+        document.querySelectorAll('[aria-modal="true"] button, dialog[open] button, [role="alertdialog"] button, [role="dialog"] button, [id*="cookie"] button, [class*="cookie"] button')
       );
       for (const el of candidates) {
         if (!(el instanceof HTMLElement)) continue;
+        const container = el.closest('[aria-modal="true"], dialog[open], [role="alertdialog"], [role="dialog"], [id*="cookie"], [class*="cookie"]');
+        if (!container || !(container instanceof HTMLElement)) continue;
+        if (container.closest('main, header, nav, aside, footer') && container.getAttribute('aria-modal') !== 'true' && container.tagName.toLowerCase() !== 'dialog') continue;
+        const cst = window.getComputedStyle(container);
+        const isModalContainer =
+          container.getAttribute("aria-modal") === "true" ||
+          (container.tagName.toLowerCase() === "dialog" && container.hasAttribute("open")) ||
+          container.getAttribute("role") === "alertdialog" ||
+          cst.position === "fixed";
+        if (!isModalContainer) continue;
         const st = window.getComputedStyle(el);
-        if (st.display === "none" || st.visibility === "hidden") continue;
+        if (st.display === "none" || st.visibility === "hidden" || st.pointerEvents === "none") continue;
         const r = el.getBoundingClientRect();
         if (r.width <= 0 || r.height <= 0) continue;
         const label = ((el.innerText || el.textContent || "") + " " + (el.getAttribute("aria-label") || "")).replace(/\\s+/g, " ").trim();
@@ -3284,8 +3869,22 @@ export async function clickElement(
     });
   }
 
+  const looksLikeNavOrSubmit = Boolean(
+    actualSnapshot?.href ||
+      expected.href ||
+      (actualSnapshot?.type || "").toLowerCase() === "submit" ||
+      (expected.type || "").toLowerCase() === "submit" ||
+      /\b(go|search|submit|continue|next|sign\s*in|apply|find)\b/i.test(
+        `${actualSnapshot?.label || ""} ${actualSnapshot?.text || ""} ${expected.label || ""} ${expected.text || ""}`
+      )
+  );
   await locator.click({ timeout: timeoutMs });
-  const settled = await waitForPageSettle(session, 4_500);
+  const settled = await waitForPageSettle(session, 4_500, {
+    beforeUrl,
+    beforeTitle,
+    beforeTextLen: beforeBody.textLen,
+    expectNavigation: looksLikeNavOrSubmit,
+  });
   const activePage = getActivePage(session);
   if (settled.url && /^https?:\/\//i.test(settled.url)) {
     session.visitedUrls.add(unwrapAndNormalizeUrl(settled.url));
@@ -3372,7 +3971,7 @@ export async function clickElement(
 
 export async function fillElement(
   session: ManagedBrowserSession,
-  target: { ref?: string; label?: string; value: string },
+  target: { ref?: string; label?: string; value: string; obsId?: string; expectedUrl?: string },
   timeoutMs = 8_000
 ): Promise<{ filled: string; fallbackUsed?: boolean; resolvedRef?: string }> {
   touchSession(session);
@@ -3386,6 +3985,8 @@ export async function fillElement(
     const expected = buildExpectedTargetFromObservation(session, {
       ref: target.ref,
       label: target.label,
+      obsId: target.obsId,
+      expectedUrl: target.expectedUrl,
     });
     const resolved = await resolveValidatedRefForAction(session, page, "fill", expected);
     locator = resolved.locator;
@@ -3406,7 +4007,7 @@ export async function fillElement(
 
 export async function selectOption(
   session: ManagedBrowserSession,
-  target: { ref?: string; label?: string; value: string },
+  target: { ref?: string; label?: string; value: string; obsId?: string; expectedUrl?: string },
   timeoutMs = 8_000
 ): Promise<{ selected: string; fallbackUsed?: boolean; resolvedRef?: string }> {
   touchSession(session);
@@ -3418,6 +4019,8 @@ export async function selectOption(
     const expected = buildExpectedTargetFromObservation(session, {
       ref: target.ref,
       label: target.label,
+      obsId: target.obsId,
+      expectedUrl: target.expectedUrl,
     });
     const resolved = await resolveValidatedRefForAction(session, page, "select", expected);
     locator = resolved.locator;
@@ -3432,12 +4035,16 @@ export async function selectOption(
 
 export async function setCheckbox(
   session: ManagedBrowserSession,
-  target: { ref: string; checked: boolean },
+  target: { ref: string; checked: boolean; obsId?: string; expectedUrl?: string },
   timeoutMs = 8_000
 ): Promise<{ ref: string; checked: boolean; fallbackUsed?: boolean }> {
   touchSession(session);
   const page = getActivePage(session);
-  const expected = buildExpectedTargetFromObservation(session, { ref: target.ref });
+  const expected = buildExpectedTargetFromObservation(session, {
+    ref: target.ref,
+    obsId: target.obsId,
+    expectedUrl: target.expectedUrl,
+  });
   const resolved = await resolveValidatedRefForAction(session, page, "check", expected);
   await resolved.locator.setChecked(target.checked, { timeout: timeoutMs });
   return { ref: resolved.resolvedRef, checked: target.checked, fallbackUsed: resolved.fallbackUsed };
@@ -3480,24 +4087,76 @@ export async function waitInPage(
   return `Waited ${ms}ms`;
 }
 
+export async function pressKeyWithOutcome(
+  session: ManagedBrowserSession,
+  key: string
+): Promise<{
+  description: string;
+  previousUrl: string;
+  url: string;
+  title: string;
+  urlChanged: boolean;
+  domChanged: boolean;
+}> {
+  touchSession(session);
+  const page = getActivePage(session);
+  const previousUrl = page.url();
+  const beforeTitle = await page.title().catch(() => "");
+  const beforeBody = await computeBodyStateSnapshot(page);
+  await page.keyboard.press(key);
+  if (key === "Enter" || key === " ") {
+    const settled = await waitForPageSettle(session, 4_500, {
+      beforeUrl: previousUrl,
+      beforeTitle,
+      beforeTextLen: beforeBody.textLen,
+      expectNavigation: key === "Enter",
+    });
+    const active = getActivePage(session);
+    const afterBody = await computeBodyStateSnapshot(active);
+    const domChanged =
+      afterBody.textHash !== beforeBody.textHash ||
+      Math.abs(afterBody.textLen - beforeBody.textLen) >= 20 ||
+      afterBody.statusSignals !== beforeBody.statusSignals;
+    if (settled.url && /^https?:\/\//i.test(settled.url)) {
+      session.visitedUrls.add(unwrapAndNormalizeUrl(settled.url));
+    }
+    const description = settled.urlChanged
+      ? `Pressed key ${key} -> navigated from ${previousUrl} to ${settled.url} ("${settled.title}")`
+      : domChanged
+        ? `Pressed key ${key} -> page content updated at ${settled.url} ("${settled.title}")`
+        : `Pressed key ${key} (now at ${settled.url})`;
+    return {
+      description,
+      previousUrl,
+      url: settled.url,
+      title: settled.title,
+      urlChanged: settled.urlChanged,
+      domChanged,
+    };
+  }
+  await page.waitForTimeout(200);
+  const active = getActivePage(session);
+  const url = active.url();
+  const title = await active.title().catch(() => "");
+  if (url && /^https?:\/\//i.test(url)) {
+    session.visitedUrls.add(unwrapAndNormalizeUrl(url));
+  }
+  return {
+    description: `Pressed key ${key} (now at ${url})`,
+    previousUrl,
+    url,
+    title,
+    urlChanged: normalizeComparableUrl(url) !== normalizeComparableUrl(previousUrl),
+    domChanged: false,
+  };
+}
+
 export async function pressKey(
   session: ManagedBrowserSession,
   key: string
 ): Promise<string> {
-  touchSession(session);
-  const page = getActivePage(session);
-  await page.keyboard.press(key);
-  if (key === "Enter" || key === " ") {
-    await page.waitForTimeout(300).catch(() => {});
-    await waitForPageSettle(session, 4_500);
-  } else {
-    await page.waitForTimeout(200);
-  }
-  const active = getActivePage(session);
-  if (active.url() && /^https?:\/\//i.test(active.url())) {
-    session.visitedUrls.add(unwrapAndNormalizeUrl(active.url()));
-  }
-  return `Pressed key ${key} (now at ${active.url()})`;
+  const res = await pressKeyWithOutcome(session, key);
+  return res.description;
 }
 
 export async function searchOnEngine(

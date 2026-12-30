@@ -36,20 +36,72 @@ export interface BrowserDialogRecord {
   timestamp: string;
 }
 
+export interface OverlayDiagnosticRecord {
+  candidateIndex: number;
+  accepted: boolean;
+  kind?: "cookie" | "modal" | "paywall" | "overlay" | "dialog";
+  tag: string;
+  role: string | null;
+  ariaModal: string | null;
+  ariaHidden: string | null;
+  visible: boolean;
+  connected: boolean;
+  boundingRect: { x: number; y: number; width: number; height: number };
+  position: string;
+  zIndex: number;
+  pointerEvents: string;
+  areaRatio: number;
+  viewportCoverageRatio: number;
+  hasBackdrop: boolean;
+  blocksCenter: boolean;
+  blocksInteractiveCount: number;
+  blocksTarget: boolean;
+  hitPointsCount: number;
+  confidence: number;
+  evidence: string[];
+  reason: string;
+  observationId?: string;
+  url?: string;
+  title?: string;
+}
+
 export interface BlockingOverlaySignal {
   kind: "cookie" | "modal" | "paywall" | "overlay" | "dialog";
   text: string;
   ref?: string;
+  tag?: string;
+  role?: string | null;
+  ariaModal?: string | null;
+  visible?: boolean;
+  connected?: boolean;
+  boundingRect?: { x: number; y: number; width: number; height: number };
+  position?: string;
+  zIndex?: number;
+  pointerEvents?: string;
+  areaRatio?: number;
+  viewportCoverageRatio?: number;
+  hasBackdrop?: boolean;
+  blocksCenter?: boolean;
+  blocksInteractiveCount?: number;
+  blocksTarget?: boolean;
+  confidence?: number;
+  evidence?: string[];
+  reason?: string;
+  observationId?: string;
+  url?: string;
+  title?: string;
 }
 
 export interface ObservablePageSnapshot {
   url: string;
   title: string;
+  observationId?: string;
   visibleText: string;
   authChallengeDetected: string | null;
   accessBlockedReason: string | null;
   lastHttpStatus?: number | null;
   blockingOverlays?: BlockingOverlaySignal[];
+  overlayDiagnostics?: OverlayDiagnosticRecord[];
   paymentOrConfirmationDetected?: string | null;
   permissionPromptDetected?: string | null;
   statusSignals?: string[];
@@ -66,6 +118,7 @@ export interface DetectedObstacleResult {
   availableActions?: InterventionAction[];
   recommendedAction?: InterventionAction;
   rawReason?: string;
+  diagnostic?: Record<string, unknown>;
 }
 
 export interface GoalCompletionInput {
@@ -410,6 +463,31 @@ export function detectRuntimeObstacle(input: {
 
     if (obs.blockingOverlays && obs.blockingOverlays.length > 0) {
       const overlay = obs.blockingOverlays[0];
+      const diagnostic = {
+        category: "popup_overlay",
+        overlayKind: overlay.kind,
+        tag: overlay.tag || null,
+        role: overlay.role || null,
+        ariaModal: overlay.ariaModal || null,
+        visible: overlay.visible ?? true,
+        connected: overlay.connected ?? true,
+        boundingRect: overlay.boundingRect || null,
+        position: overlay.position || null,
+        zIndex: overlay.zIndex ?? null,
+        pointerEvents: overlay.pointerEvents || null,
+        viewportCoverageRatio: overlay.viewportCoverageRatio ?? null,
+        hasBackdrop: overlay.hasBackdrop ?? false,
+        blocksCenter: overlay.blocksCenter ?? false,
+        blocksInteractiveCount: overlay.blocksInteractiveCount ?? 0,
+        blocksTarget: overlay.blocksTarget ?? false,
+        confidence: overlay.confidence ?? null,
+        evidence: overlay.evidence || [],
+        reason: overlay.reason || "verified_blocking_overlay",
+        observationId: overlay.observationId || obs.observationId || null,
+        url: obs.url || overlay.url || null,
+        title: obs.title || overlay.title || null,
+      };
+      console.info("[ZOP-OBSTACLE]", JSON.stringify({ decision: "pause_for_obstacle", ...diagnostic }));
       return {
         detected: true,
         kind: "popup_overlay",
@@ -425,6 +503,7 @@ export function detectRuntimeObstacle(input: {
             : ["continue_automatically", "take_over_browser", "retry", ...tailActions],
         recommendedAction: overlay.kind === "paywall" ? "take_over_browser" : "continue_automatically",
         rawReason: overlay.text.slice(0, 120),
+        diagnostic,
       };
     }
   }

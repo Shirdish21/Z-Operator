@@ -457,6 +457,7 @@ function formatObservationForPrompt(obs: browserCtrl.PageObservation | null): st
 
   return [
     "<untrusted_webpage_observation>",
+    obs.observationId ? `Observation ID: ${obs.observationId}` : "",
     `Active URL: ${obs.url}`,
     obs.canonicalUrl ? `Canonical URL: ${obs.canonicalUrl}` : "",
     `Page Title: ${obs.title}`,
@@ -2539,6 +2540,31 @@ export async function runAutonomousAgentTask(params: {
         break;
       }
 
+      // Sync stale observations when background/form navigation changed the live page URL
+      if (session && !needsFreshObserve && currentObservation) {
+        try {
+          const liveUrlNow = browserCtrl.getActivePageForSession(session).url();
+          if (
+            liveUrlNow &&
+            currentObservation.url &&
+            liveUrlNow !== currentObservation.url
+          ) {
+            console.info(
+              "[ZOP-OBSTACLE]",
+              JSON.stringify({
+                decision: "refresh_stale_observation_before_check",
+                previousObsId: currentObservation.observationId || null,
+                previousUrl: currentObservation.url,
+                liveUrl: liveUrlNow,
+              })
+            );
+            needsFreshObserve = true;
+          }
+        } catch {
+          // Page may be closing/switching; observePage below handles recovery
+        }
+      }
+
       // Observe only when no up-to-date observation exists from the previous step
       if (session && (needsFreshObserve || !currentObservation)) {
         currentObservation = await browserCtrl.observePage(session);
@@ -3614,6 +3640,9 @@ export async function runAutonomousAgentTask(params: {
           currentUrl = res.url;
           const postObs = await browserCtrl.observePage(session);
           currentObservation = postObs;
+          currentUrl = postObs.url || res.url;
+          store.updateTask(taskId, { current_url: currentUrl });
+          const navChanged = Boolean(postObs.url && beforeUrl && postObs.url !== beforeUrl);
           const afterSignals = (postObs.statusSignals || []).join("|");
           const newDl = session.trackedDownloads.slice(beforeDlCount);
           const completedNewDl = newDl.filter((d) => d.status === "completed");
@@ -3624,8 +3653,8 @@ export async function runAutonomousAgentTask(params: {
             const msg = `Browser download completed: "${completedNewDl[0].suggestedFilename}" (${completedNewDl[0].bytes} bytes)`;
             domMutationEvidence.push(msg);
             recordCompletedOperation(msg);
-          } else if (res.url !== beforeUrl) {
-            const msg = `Clicked ${res.clicked}${fallbackNote} -> navigated to ${res.url}`;
+          } else if (navChanged || res.url !== beforeUrl) {
+            const msg = `Clicked ${res.clicked}${fallbackNote} -> navigated to ${currentUrl}`;
             domMutationEvidence.push(msg);
             recordCompletedOperation(msg);
           } else if (afterSignals && afterSignals !== beforeSignals) {
@@ -3643,14 +3672,20 @@ export async function runAutonomousAgentTask(params: {
           } else {
             recordCompletedOperation(`Clicked ${res.clicked}${fallbackNote} (no navigation/DOM change detected)`);
           }
-          outcome = res.outcomeVerified
-            ? `Clicked ${res.clicked}${fallbackNote} [verified: ${res.outcomeSignals.join(", ")}]; now at ${res.url} ("${res.title}")`
-            : `Clicked ${res.clicked}${fallbackNote} [unverified: no URL, title, DOM content, or control state change detected]; still at ${res.url} ("${res.title}")`;
+          outcome = res.outcomeVerified || navChanged
+            ? `Clicked ${res.clicked}${fallbackNote} [verified: ${[...res.outcomeSignals, ...(navChanged && !res.outcomeSignals.some((s) => s.startsWith("url_changed:")) ? [`url_changed:${currentUrl}`] : [])].join(", ")}]; now at ${currentUrl} ("${postObs.title || res.title}")${navChanged ? " — navigation already completed; do not repeat this click." : ""}`
+            : `Clicked ${res.clicked}${fallbackNote} [unverified: no URL, title, DOM content, or control state change detected]; still at ${currentUrl} ("${postObs.title || res.title}")`;
         } else if (decision.tool === "fill") {
           if (args.value === undefined) throw new Error("fill requires args.value.");
           const res = await browserCtrl.fillElement(
             session,
-            { ref: args.ref, label: args.label, value: String(args.value) },
+            {
+              ref: args.ref,
+              label: args.label,
+              value: String(args.value),
+              obsId: currentObservation?.observationId,
+              expectedUrl: currentObservation?.url,
+            },
             Math.min(settings.step_timeout_ms, 10_000)
           );
           recordCompletedOperation(`Filled ${res.filled}`);
@@ -3659,7 +3694,13 @@ export async function runAutonomousAgentTask(params: {
           if (args.value === undefined) throw new Error("select requires args.value.");
           const res = await browserCtrl.selectOption(
             session,
-            { ref: args.ref, label: args.label, value: String(args.value) },
+            {
+              ref: args.ref,
+              label: args.label,
+              value: String(args.value),
+              obsId: currentObservation?.observationId,
+              expectedUrl: currentObservation?.url,
+            },
             Math.min(settings.step_timeout_ms, 10_000)
           );
           recordCompletedOperation(`Selected "${res.selected}"`);
@@ -3669,11 +3710,27 @@ export async function runAutonomousAgentTask(params: {
           const res = await browserCtrl.setCheckbox(session, {
             ref: args.ref,
             checked: Boolean(args.checked ?? true),
+            obsId: currentObservation?.observationId,
+            expectedUrl: currentObservation?.url,
           });
           recordCompletedOperation(`Checked ${res.ref}`);
           outcome = `Set ${res.ref} checked=${res.checked}`;
         } else if (decision.tool === "press_key") {
-          outcome = await browserCtrl.pressKey(session, args.key || "Enter");
+          const keyRes = await browserCtrl.pressKeyWithOutcome(session, args.key || "Enter");
+          currentUrl = keyRes.url;
+          if (keyRes.urlChanged) {
+            const msg = `Pressed ${args.key || "Enter"} -> navigated to ${keyRes.url}`;
+            domMutationEvidence.push(msg);
+            recordCompletedOperation(msg);
+            outcome = `${keyRes.description} — navigation already completed; do not repeat the previous search/submit action.`;
+          } else if (keyRes.domChanged) {
+            const msg = `Pressed ${args.key || "Enter"} -> page content updated at ${keyRes.url}`;
+            domMutationEvidence.push(msg);
+            recordCompletedOperation(msg);
+            outcome = keyRes.description;
+          } else {
+            outcome = keyRes.description;
+          }
         } else if (decision.tool === "scroll") {
           const res = await browserCtrl.scrollPage(
             session,
@@ -4200,6 +4257,7 @@ export async function runAutonomousAgentTask(params: {
         if (!domUnchangedTool) {
           currentObservation = await browserCtrl.observePage(session);
           currentUrl = currentObservation.url;
+          store.updateTask(taskId, { current_url: currentUrl });
         }
         needsFreshObserve = false;
         persistResearchState();
