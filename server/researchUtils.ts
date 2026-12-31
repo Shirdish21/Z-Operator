@@ -498,7 +498,7 @@ function getFieldValue(record: Record<string, unknown>, requestedField: string):
     return record.description;
   }
 
-  // Title / product / game / book / item name (checked after specific attributes like edition/platform/seller)
+  // Title / product / game / book / customer / item name (checked after specific attributes like edition/platform/seller)
   if (
     norm === "title" ||
     norm === "name" ||
@@ -507,7 +507,16 @@ function getFieldValue(record: Record<string, unknown>, requestedField: string):
     (/(^|_)(name|title)$/.test(norm) &&
       !/(seller|brand|vendor|store|site|company|author|publisher|edition|variant|platform)/.test(norm))
   ) {
-    return record.name ?? record.title ?? record.product_name;
+    return (
+      record.name ??
+      record.title ??
+      record.product_name ??
+      record.customer_name ??
+      record.client_name ??
+      record.job_title ??
+      record.subject ??
+      record.heading
+    );
   }
 
   return record[norm];
@@ -600,7 +609,18 @@ export function evaluateRecordVerification(
 
 export function wantsReportFromInstruction(instruction: string, mode?: ResearchMode): boolean {
   if (mode === "multi_item") return true;
-  return /\b(report|excel|xlsx|csv|spreadsheet|sheet|table|list|all|compare|comparison|collect|extract|export|download|research|catalog|catalogue|findings)\b/i.test(
-    instruction
+  if (
+    /\b(report|excel|xlsx|csv|docx|spreadsheet|sheet|table|list|all|compare|comparison|collect|extract|export|download|research|catalog|catalogue|findings|word\s+(?:doc|document|file|version|report)|ms\s+word)\b/i.test(
+      instruction
+    )
+  ) {
+    return true;
+  }
+  return (
+    /(?:prepare|create|generate|save|export|make|format|produce|write|compile|build|give\s+me)\b[^.!?\n]{0,60}\bpdf\b/i.test(
+      instruction
+    ) ||
+    /\bpdf\s+(?:report|version|document|file|summary)\b/i.test(instruction) ||
+    /\b(?:in|as|to|into)\s+pdf\b/i.test(instruction)
   );
 }

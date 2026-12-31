@@ -164,7 +164,7 @@ const WEBSITE_OPERATION_GOAL_RE =
   /\b(add\s+to\s+(?:cart|bag|basket|wishlist)|checkout|buy\s+now|place\s+order|subscribe|upload|delete|update\s+profile|change\s+settings|save\s+changes|log\s*in|sign\s*in|post\s+comment)\b/i;
 
 const REPORT_GENERATION_GOAL_RE =
-  /\b(csv|xlsx|excel|spreadsheet|json\s+report|downloadable\s+report|generate\s+(?:a\s+)?report|export\s+(?:table|list|data))\b/i;
+  /\b(csv|xlsx|excel|spreadsheet|docx|word\s+(?:doc|document|file|version|report)|ms\s+word|json\s+report|pdf\s+(?:report|version|document|file)|(?:prepare|create|generate|save|export|make|format)\s+(?:a\s+|an\s+|neatly\s+formatted\s+|professional\s+)?(?:pdf|word|excel|xlsx|docx)|downloadable\s+report|generate\s+(?:a\s+)?report|export\s+(?:table|list|data))\b/i;
 
 const EXTRACTION_GOAL_RE =
   /\b(extract|scrape|collect|compare|find\s+(?:all|top|best|prices?|details?|list)|get\s+(?:price|prices|details?|specs?|specifications?|records?|table|data)|list\s+(?:all|of))\b/i;
@@ -235,7 +235,7 @@ export function buildRequiredOutcomes(params: {
   }
 
   if (reportRequested && goalCategory !== "report_generation") {
-    outcomes.push("Generate requested downloadable report file(s) (JSON/CSV/XLSX).");
+    outcomes.push("Generate requested downloadable report file(s) (CSV/XLSX/PDF/DOCX/JSON).");
   }
 
   for (const extra of additionalInstructions.slice(0, 4)) {

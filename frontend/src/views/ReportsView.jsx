@@ -64,7 +64,7 @@ export default function ReportsView({ onOpenTask }) {
         <div>
           <h2 className="text-xl font-bold tracking-tight text-white">Reports</h2>
           <p className="text-xs text-[#A3A3A3]">
-            Download genuine CSV, Excel (.xlsx), and JSON exports generated from real extracted browser data.
+            Download genuine Excel (.xlsx), PDF (.pdf), Word (.docx), CSV, and JSON exports generated from real extracted browser data.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -75,6 +75,8 @@ export default function ReportsView({ onOpenTask }) {
           >
             <option value="all" className="bg-[#262626] text-white">All Formats</option>
             <option value="xlsx" className="bg-[#262626] text-white">Excel (.xlsx)</option>
+            <option value="pdf" className="bg-[#262626] text-white">PDF (.pdf)</option>
+            <option value="docx" className="bg-[#262626] text-white">Word (.docx)</option>
             <option value="csv" className="bg-[#262626] text-white">CSV</option>
             <option value="json" className="bg-[#262626] text-white">JSON</option>
           </select>
@@ -127,7 +129,17 @@ export default function ReportsView({ onOpenTask }) {
                       {r.filename}
                     </td>
                     <td className="px-4 py-3">
-                      <span className="rounded-lg border border-[#525252]/40 bg-[#000000]/60 px-2 py-0.5 font-mono text-[10px] font-semibold uppercase text-violet-300">
+                      <span
+                        className={`rounded-lg border px-2 py-0.5 font-mono text-[10px] font-semibold uppercase ${
+                          r.format === "pdf"
+                            ? "border-rose-500/40 bg-rose-500/15 text-rose-300"
+                            : r.format === "docx"
+                              ? "border-blue-500/40 bg-blue-500/15 text-blue-300"
+                              : r.format === "xlsx"
+                                ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                                : "border-[#525252]/40 bg-[#000000]/60 text-violet-300"
+                        }`}
+                      >
                         {r.format}
                       </span>
                     </td>

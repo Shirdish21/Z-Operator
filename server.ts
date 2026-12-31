@@ -116,6 +116,9 @@ import {
   resolveBrowserRoute,
 } from "./server/browserExecutionRouter.ts";
 import { generateAndStoreReports, regenerateReportBuffer } from "./server/reports.ts";
+import { isValidReportFormat } from "./server/dataStructuring.ts";
+import { getMimeTypeForFormat } from "./server/documentGenerator.ts";
+import type { ReportFormat } from "./server/types.ts";
 import {
   classifyAccessStrategy,
   detectAccessRestriction,
@@ -1107,10 +1110,7 @@ async function startServer() {
           ) {
             continue;
           }
-          const format =
-            r.format === "xlsx" || r.format === "csv" || r.format === "json"
-              ? r.format
-              : "json";
+          const format: ReportFormat = isValidReportFormat(r.format) ? r.format : "json";
           const reportDataJson = Array.isArray(r.records)
             ? format === "json"
               ? JSON.stringify({ records: r.records }, null, 2)
@@ -2938,9 +2938,18 @@ async function startServer() {
       const task = getOwnedTask(req.params.taskId, req.user!.id, res);
       if (!task) return;
       try {
+        const requestedFormats = Array.isArray(req.body?.formats)
+          ? (req.body.formats
+              .map((f: unknown) => String(f || "").trim().toLowerCase())
+              .filter(isValidReportFormat) as ReportFormat[])
+          : undefined;
         const created = await generateAndStoreReports(
           task,
-          task.extracted_records || []
+          task.extracted_records || [],
+          {
+            formats: requestedFormats && requestedFormats.length > 0 ? requestedFormats : undefined,
+            replaceExistingSameFormat: Boolean(req.body?.replace_existing),
+          }
         );
         const ids = Array.from(
           new Set([...(task.report_ids || []), ...created.map((r) => r.id)])
@@ -2983,12 +2992,7 @@ async function startServer() {
       }
       const safeName = path.basename(report.filename);
       const filePath = path.join(store.REPORTS_DIR, safeName);
-      const mime =
-        report.format === "xlsx"
-          ? "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-          : report.format === "csv"
-            ? "text/csv; charset=utf-8"
-            : "application/json; charset=utf-8";
+      const mime = getMimeTypeForFormat(report.format);
 
       store.incrementReportDownload(report.id);
       res.setHeader("Content-Type", mime);
@@ -3083,12 +3087,7 @@ async function startServer() {
         return;
       }
       const safeName = sanitizeFilename(requestedFilename || report.filename);
-      const mime =
-        report.format === "xlsx"
-          ? "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-          : report.format === "csv"
-            ? "text/csv"
-            : "application/json";
+      const mime = getMimeTypeForFormat(report.format).split(";")[0].trim();
       const now = store.utcNowIso();
       const rec = store.createDownloadRecord({
         id: crypto.randomUUID(),

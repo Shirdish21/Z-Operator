@@ -55,8 +55,12 @@ export default function ReportPanel({
   const columns = useMemo(() => {
     const present = new Set();
     for (const row of records.slice(0, 40)) {
-      for (const k of Object.keys(row || {})) {
-        if (!k.startsWith("_")) present.add(k);
+      for (const [k, v] of Object.entries(row || {})) {
+        if (k.startsWith("_")) continue;
+        if (k === "collected_at" || k === "missing_fields" || k === "evidence_snippet") continue;
+        if (v !== null && v !== undefined && String(v).trim() !== "") {
+          present.add(k);
+        }
       }
     }
     const ordered = [];
@@ -92,13 +96,15 @@ export default function ReportPanel({
     }
   };
 
-  const handleGenerate = async () => {
+  const handleGenerate = async (formats) => {
     if (!taskId) return;
     setError("");
+    setNotice("");
     setGenerating(true);
     try {
       const created = await apiFetch(`/api/tasks/${encodeURIComponent(taskId)}/reports/generate`, {
         method: "POST",
+        body: formats ? { formats } : undefined,
       });
       if (onReportsGenerated) onReportsGenerated(created);
     } catch (err) {
@@ -173,6 +179,8 @@ export default function ReportPanel({
   const verificationDecision = effectiveVerification?.final_decision || parsed?.status || null;
   const csvReport = reports.find((r) => r.format === "csv");
   const xlsxReport = reports.find((r) => r.format === "xlsx");
+  const pdfReport = reports.find((r) => r.format === "pdf");
+  const docxReport = reports.find((r) => r.format === "docx");
   const jsonReport = reports.find((r) => r.format === "json");
 
   return (
@@ -366,17 +374,6 @@ export default function ReportPanel({
       )}
 
       <div className="mb-4 flex flex-wrap items-center gap-2.5">
-        {csvReport && (
-          <button
-            type="button"
-            disabled={downloadingId === csvReport.id}
-            onClick={() => handleDownload(csvReport)}
-            className="btn-primary px-3.5 py-1.5 text-xs font-semibold"
-          >
-            <Download className="h-3.5 w-3.5" />
-            Download CSV
-          </button>
-        )}
         {xlsxReport && (
           <button
             type="button"
@@ -385,7 +382,40 @@ export default function ReportPanel({
             className="btn-success px-3.5 py-1.5 text-xs font-semibold"
           >
             <Download className="h-3.5 w-3.5" />
-            Download XLSX
+            Download Excel (.xlsx)
+          </button>
+        )}
+        {pdfReport && (
+          <button
+            type="button"
+            disabled={downloadingId === pdfReport.id}
+            onClick={() => handleDownload(pdfReport)}
+            className="btn-important px-3.5 py-1.5 text-xs font-semibold"
+          >
+            <Download className="h-3.5 w-3.5" />
+            Download PDF (.pdf)
+          </button>
+        )}
+        {docxReport && (
+          <button
+            type="button"
+            disabled={downloadingId === docxReport.id}
+            onClick={() => handleDownload(docxReport)}
+            className="btn-primary px-3.5 py-1.5 text-xs font-semibold"
+          >
+            <Download className="h-3.5 w-3.5" />
+            Download Word (.docx)
+          </button>
+        )}
+        {csvReport && (
+          <button
+            type="button"
+            disabled={downloadingId === csvReport.id}
+            onClick={() => handleDownload(csvReport)}
+            className="btn-secondary px-3.5 py-1.5 text-xs font-semibold"
+          >
+            <Download className="h-3.5 w-3.5" />
+            Download CSV
           </button>
         )}
         {jsonReport && (
@@ -393,21 +423,43 @@ export default function ReportPanel({
             type="button"
             disabled={downloadingId === jsonReport.id}
             onClick={() => handleDownload(jsonReport)}
-            className="btn-important px-3.5 py-1.5 text-xs font-semibold"
+            className="btn-secondary px-3.5 py-1.5 text-xs font-semibold"
           >
             <Download className="h-3.5 w-3.5" />
             Download JSON
           </button>
         )}
-        {taskId && reports.length === 0 && (
+        {taskId && !xlsxReport && (
           <button
             type="button"
             disabled={generating}
-            onClick={handleGenerate}
-            className="btn-secondary px-3.5 py-1.5 text-xs font-semibold"
+            onClick={() => handleGenerate(["xlsx"])}
+            className="btn-secondary px-3 py-1.5 text-xs font-semibold"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${generating ? "animate-spin" : ""}`} />
-            Generate Excel, CSV &amp; JSON
+            Export Excel
+          </button>
+        )}
+        {taskId && !pdfReport && (
+          <button
+            type="button"
+            disabled={generating}
+            onClick={() => handleGenerate(["pdf"])}
+            className="btn-secondary px-3 py-1.5 text-xs font-semibold"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${generating ? "animate-spin" : ""}`} />
+            Export PDF
+          </button>
+        )}
+        {taskId && !docxReport && (
+          <button
+            type="button"
+            disabled={generating}
+            onClick={() => handleGenerate(["docx"])}
+            className="btn-secondary px-3 py-1.5 text-xs font-semibold"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${generating ? "animate-spin" : ""}`} />
+            Export Word
           </button>
         )}
       </div>
@@ -449,7 +501,7 @@ export default function ReportPanel({
           </table>
           {records.length > 20 && (
             <div className="border-t border-[#525252]/40 px-3.5 py-2 text-[11px] text-[#A3A3A3]">
-              Showing 20 of {records.length} extracted records. Download CSV or XLSX for full data.
+              Showing 20 of {records.length} extracted records. Download Excel, PDF, Word, or CSV for full data.
             </div>
           )}
         </div>

@@ -45,7 +45,7 @@ const VALID_STEP_STATUSES = new Set([
 ]);
 
 const VALID_ACTION_TYPES = new Set(["readonly", "write", "consequential"]);
-const VALID_FORMATS = new Set(["csv", "xlsx", "json"]);
+const VALID_FORMATS = new Set(["csv", "xlsx", "json", "pdf", "docx"]);
 const VALID_APPROVAL_STATUSES = new Set(["pending", "approved", "rejected"]);
 const VALID_AUTH_TYPES = new Set(["none", "form_login", "header_token", "manual_session"]);
 const VALID_INTEGRATION_STATUSES = new Set(["configured", "unverified", "reachable", "unreachable"]);

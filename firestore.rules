@@ -449,7 +449,7 @@ service cloud.firestore {
       && isValidId(data.id)
       && isValidId(data.taskId)
       && data.ownerId == userId
-      && data.format in ['csv', 'xlsx', 'json']
+      && data.format in ['csv', 'xlsx', 'json', 'pdf', 'docx']
       && isNonEmptyStr(data.filename, 256)
       && isStr(data.sourceUrl, 2048)
       && data.recordCount is number && data.recordCount >= 0 && data.recordCount <= 50000

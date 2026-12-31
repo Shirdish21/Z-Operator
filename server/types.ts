@@ -215,11 +215,13 @@ export interface ApprovalRecord {
   wait_ms: number | null;
 }
 
+export type ReportFormat = "csv" | "xlsx" | "json" | "pdf" | "docx";
+
 export interface ReportFileRecord {
   id: string;
   task_id: string;
   owner_id: string;
-  format: "csv" | "xlsx" | "json";
+  format: ReportFormat;
   filename: string;
   source_url: string | null;
   record_count: number;
@@ -523,6 +525,7 @@ export interface TaskRecord {
   logs: string[];
   research_mode?: ResearchMode;
   requested_fields?: string[];
+  requested_formats?: ReportFormat[];
   research_stats?: ResearchStats;
   research_candidates?: ResearchCandidate[];
   pending_decision?: PendingUserDecision | null;
@@ -769,6 +772,7 @@ export interface TaskReport {
   research_summary?: {
     mode: ResearchMode;
     requested_fields: string[];
+    requested_formats?: ReportFormat[];
     stats: ResearchStats;
     pages_visited: string[];
     candidates: ResearchCandidate[];

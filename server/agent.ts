@@ -16,6 +16,11 @@ import {
 } from "./modelConfig.ts";
 import { deduplicateRecords, generateAndStoreReports } from "./reports.ts";
 import {
+  detectRequestedFormats,
+  isValidReportFormat,
+  normalizeFieldKey,
+} from "./dataStructuring.ts";
+import {
   doesPriceAppearInText,
   evaluateRecordVerification,
   isSearchResultsUrl,
@@ -91,6 +96,7 @@ import {
   type PlanItem,
   type PlaybackDiagnosticsRecord,
   type ReportFileRecord,
+  type ReportFormat,
   type ResearchCandidate,
   type ResearchCandidateStatus,
   type ResearchMode,
@@ -674,6 +680,7 @@ export async function runAutonomousAgentTask(params: {
   let researchCandidates: ResearchCandidate[] = [];
   let researchMode: ResearchMode = "general";
   let requestedFields: string[] = [];
+  let requestedFormats: ReportFormat[] = detectRequestedFormats({ instruction });
   let reportRequested = false;
   const actionSignatureCounts = new Map<string, number>();
   let consecutiveErrors = 0;
@@ -1114,6 +1121,14 @@ export async function runAutonomousAgentTask(params: {
       session = null;
     }
 
+    const latestAdditionalForReport =
+      store.getTask(taskId)?.additional_instructions || control.additionalInstructions || [];
+    const resolvedRequestedFormats = detectRequestedFormats({
+      instruction,
+      additionalInstructions: latestAdditionalForReport,
+      explicitFormats: requestedFormats,
+    });
+
     const reportObj: TaskReport = {
       task_id: taskId,
       instruction,
@@ -1149,6 +1164,7 @@ export async function runAutonomousAgentTask(params: {
       research_summary: {
         mode: researchMode,
         requested_fields: requestedFields,
+        requested_formats: resolvedRequestedFormats,
         stats,
         pages_visited: visitedList,
         candidates: researchCandidates,
@@ -1163,12 +1179,12 @@ export async function runAutonomousAgentTask(params: {
         browser_version: browserVersionSnapshot,
         research_mode: researchMode,
         research_stats: stats,
+        requested_formats: resolvedRequestedFormats,
         access_method: activeAccessMethod,
         access_attempts: accessAttempts,
         unsupported_sites: unsupportedSites,
       },
     };
-
     const reportJson = JSON.stringify(reportObj, null, 2);
     const baseTask = store.getTask(taskId);
     const reportSnapshot: TaskRecord | null = baseTask
@@ -1184,6 +1200,7 @@ export async function runAutonomousAgentTask(params: {
           extracted_records: dedupedRecords,
           research_mode: researchMode,
           requested_fields: requestedFields,
+          requested_formats: resolvedRequestedFormats,
           research_stats: stats,
           research_candidates: researchCandidates,
           pending_decision: null,
@@ -1224,6 +1241,7 @@ export async function runAutonomousAgentTask(params: {
         extracted_records: dedupedRecords,
         research_mode: researchMode,
         requested_fields: requestedFields,
+        requested_formats: resolvedRequestedFormats,
         research_stats: stats,
         research_candidates: researchCandidates,
         pending_decision: null,
@@ -1460,6 +1478,7 @@ export async function runAutonomousAgentTask(params: {
       target_url: string;
       search_queries: string[];
       requested_fields: string[];
+      requested_formats?: string[];
       wants_report: boolean;
       steps: Array<{ id: string; label: string }>;
     }>(
@@ -1473,6 +1492,10 @@ export async function runAutonomousAgentTask(params: {
           target_url: { type: "string" },
           search_queries: { type: "array", items: { type: "string" } },
           requested_fields: { type: "array", items: { type: "string" } },
+          requested_formats: {
+            type: "array",
+            items: { type: "string", enum: ["xlsx", "pdf", "docx", "csv", "json"] },
+          },
           wants_report: { type: "boolean" },
           steps: {
             type: "array",
@@ -1502,12 +1525,13 @@ export async function runAutonomousAgentTask(params: {
         "Write a concise `short_title` (3-6 words, max 48 characters, title case, no quotes) summarizing the task for display in a table (e.g., 'Add Nike Shoes to Cart' or 'Amazon PS5 Controller Price').",
         "Classify research_mode:",
         "- 'single_item': researching a specific product, service, page, or fact (e.g., exact price + link of one edition).",
-        "- 'multi_item': finding/comparing/collecting multiple products, records, or listings (e.g., all award-winning items, lists, Excel report).",
+        "- 'multi_item': finding/comparing/collecting multiple products, customer enquiries, listings, or structured records (e.g., all award-winning items, tables, lists, Excel/PDF/Word report).",
         "- 'general': navigation, form workflow, or simple browser task.",
-        "List ONLY the fields explicitly requested by the user in requested_fields using canonical snake_case field names when applicable (e.g., name, current_price, currency, product_url; add availability, rating, edition, platform, description, specifications ONLY if explicitly requested by the user; use 'name' instead of 'game_name'/'product_name', and 'product_url' instead of 'link').",
+        "List ONLY the fields explicitly requested or naturally belonging to the task in requested_fields using clean snake_case field names. For e-commerce use canonical names (name, current_price, currency, product_url, rating, availability); for other domains (customer enquiries, jobs, articles, research) use domain names (e.g., customer_name, email, phone, enquiry, status, date, company, location, salary, summary).",
+        "Populate `requested_formats` with any explicit export formats requested by the user (`xlsx`, `pdf`, `docx`, `csv`, `json`). For example, 'save in Excel' -> ['xlsx'], 'both PDF and Word' -> ['pdf', 'docx']. Leave empty array if no specific format is mentioned.",
         "Identify the best starting official http(s) target_url if explicitly specified or well-known — prefer the root official homepage URL (e.g. https://www.amazon.in/) rather than guessing deep search URLs (leave empty string if discovery via web_search is better).",
         "Suggest 1-4 concise search_queries for discovery if helpful.",
-        "Set wants_report=true if the user asks for a list, comparison, research, collection, Excel, CSV, JSON, or downloadable report.",
+        "Set wants_report=true if the user asks for a list, comparison, research, collection, Excel, PDF, Word/DOCX, CSV, JSON, or downloadable report.",
         "Create 4-7 concise plan milestones. Never invent fake URLs, prices, or credentials.",
       ].join("\n")
     );
@@ -1521,6 +1545,13 @@ export async function runAutonomousAgentTask(params: {
     requestedFields = Array.isArray(initialPlan.requested_fields)
       ? initialPlan.requested_fields.map((f) => String(f).trim()).filter(Boolean).slice(0, 16)
       : [];
+    const plannerFormats = Array.isArray(initialPlan.requested_formats)
+      ? initialPlan.requested_formats.filter(isValidReportFormat)
+      : [];
+    requestedFormats = detectRequestedFormats({
+      instruction,
+      explicitFormats: plannerFormats.length > 0 ? plannerFormats : undefined,
+    });
     reportRequested =
       Boolean(initialPlan.wants_report) || wantsReportFromInstruction(instruction, researchMode);
 
@@ -1544,6 +1575,7 @@ export async function runAutonomousAgentTask(params: {
       plan: activePlan,
       research_mode: researchMode,
       requested_fields: requestedFields,
+      requested_formats: requestedFormats,
       research_stats: computeResearchStats(),
       research_candidates: [],
     });
@@ -3130,7 +3162,7 @@ export async function runAutonomousAgentTask(params: {
         "- If a site blocks automated access (ACCESS BLOCKED WARNING) or requires CAPTCHA/login, record the limitation honestly — you may try an alternative search query or official page, or finish with honest partial/unavailable status rather than looping forever.",
         "- For multi-item research (`multi_item`): ALWAYS call `register_candidates` FIRST with ALL visible matching items shown in Repeated items (10–25+ items if present, NOT just 3–4) before inspecting individual pages! After the operator approves processing or after you are told to process discovered items, call `inspect_candidates_batch` (up to 6 real product pages in parallel per call) until pending candidates are inspected, then immediately call `finish`.",
         "- For single-item research (`single_item`): if you see 2-4 plausible candidate product links from search results, you can call `inspect_candidates_batch` or `navigate` directly to verify the exact requested edition/model and use `save_record`.",
-        "- Always record structured data using canonical fields (`name`, `edition`, `platform`, numeric `current_price`, `currency`, `original_price`, `discount`, `availability`, `rating`, `review_count`, `product_url`, `source_url`, `description`, `specifications`, `evidence_snippet`, `missing_fields_reason`).",
+        "- Always record structured data accurately. For e-commerce/products use canonical fields (`name`, `edition`, `platform`, numeric `current_price`, `currency`, `original_price`, `discount`, `availability`, `rating`, `review_count`, `product_url`, `source_url`, `description`, `specifications`). For non-product records (customer enquiries, jobs, articles, research sections, tables), populate `name` (or title/subject) and pass domain-specific attributes via `custom_fields: [{ key: \"email\", value: \"...\" }, { key: \"enquiry\", value: \"...\" }]` (and optional `dataset` name when there are distinct datasets). Only populate fields that are relevant and observed — do NOT invent placeholder strings.",
         "- If an item is genuinely out of stock / unavailable on the product page, save it with `explicitly_unavailable: true` and explain why.",
         "- Never call `finish` while still on a search results page if the requested product details haven't been inspected on real target pages (unless all attempts were genuinely blocked by access restrictions).",
         "APPROVAL RULE: Request human approval ONLY for critical actions: login/sign-in, passwords/OTP/credentials only the user knows, payments/checkout/buy now/place order, irreversible deletions, sending emails/messages, or sensitive account changes. Do NOT request approval or pause before clicking Add to Cart, Add to Bag, Add to Wishlist, View Cart, Save for Later, search, filters, sorting, or regular navigation buttons.",
@@ -3156,9 +3188,9 @@ export async function runAutonomousAgentTask(params: {
         "- `scroll`: `{ \"direction\": \"down\" | \"up\" | \"top\" | \"bottom\", \"amount\": 650 }`",
         "- `scroll_collect`: `{ \"max_scrolls\": 5 }` (for lazy-loaded / infinite-scroll lists)",
         "- `register_candidates`: `{ \"candidates\": [{ \"name\": \"...\", \"url\": \"https://...\" }] }`",
-        "- `inspect_candidates_batch`: `{ \"urls\": [\"https://...\"], \"max_items\": 5 }` (fast concurrent real-browser inspection of up to 6 discovered candidate product URLs at once; omit `urls` to automatically inspect the next pending `discovered` candidates!)",
+        "- `inspect_candidates_batch`: `{ \"urls\": [\"https://...\"], \"max_items\": 5 }` (fast concurrent real-browser inspection of up to 6 discovered candidate URLs at once; omit `urls` to automatically inspect the next pending `discovered` candidates!)",
         "- `mark_candidate`: `{ \"candidate_name\": \"...\", \"candidate_url\": \"https://...\", \"candidate_status\": \"inspected\" | \"verified\" | \"unavailable\" | \"skipped\", \"candidate_note\": \"...\" }`",
-        "- `save_record`: `{ \"record\": { \"name\": \"...\", \"edition\": \"...\", \"platform\": \"...\", \"current_price\": \"3999\", \"currency\": \"INR\", \"original_price\": \"4999\", \"discount\": \"20%\", \"availability\": \"In Stock\", \"rating\": \"4.7\", \"review_count\": \"1200\", \"product_url\": \"https://...\", \"source_url\": \"https://...\", \"evidence_snippet\": \"...\", \"missing_fields_reason\": \"...\", \"explicitly_unavailable\": false } }`",
+        "- `save_record`: `{ \"record\": { \"name\": \"...\", \"current_price\": \"3999\", \"currency\": \"INR\", \"product_url\": \"https://...\", \"source_url\": \"https://...\", \"custom_fields\": [{ \"key\": \"...\", \"value\": \"...\" }], \"dataset\": \"optional group name\" } }`",
         "- `extract_data`: `{ \"mode\": \"auto\" | \"tables\" | \"lists\" | \"text\" }`",
         "- `finish`: `{ \"summary\": \"...\", \"verification_notes\": \"...\" }`",
         "Keep `thought_summary` concise (1-2 plain sentences explaining what you observed and why you picked the next action).",
@@ -3342,6 +3374,18 @@ export async function runAutonomousAgentTask(params: {
                       missing_fields_reason: { type: "string" },
                       evidence_snippet: { type: "string" },
                       explicitly_unavailable: { type: "boolean" },
+                      dataset: { type: "string" },
+                      custom_fields: {
+                        type: "array",
+                        items: {
+                          type: "object",
+                          properties: {
+                            key: { type: "string" },
+                            value: { type: "string" },
+                          },
+                          required: ["key", "value"],
+                        },
+                      },
                     },
                     required: ["name"],
                   },
@@ -4348,7 +4392,14 @@ export async function runAutonomousAgentTask(params: {
           outcome = `Marked candidate "${args.candidate_name || targetUrl}" as ${status} (stats: ${stats.inspected} inspected, ${stats.verified} verified, ${stats.unavailable} unavailable, ${stats.skipped} skipped).`;
         } else if (decision.tool === "save_record") {
           const raw = (args.record || {}) as Record<string, unknown>;
-          const name = String(raw.name || "").trim();
+          const name = String(
+            raw.name ||
+              raw.title ||
+              raw.customer_name ||
+              raw.subject ||
+              raw.company ||
+              ""
+          ).trim();
           if (!name) throw new Error("save_record requires record.name.");
 
           const nowIso = store.utcNowIso();
@@ -4380,24 +4431,78 @@ export async function runAutonomousAgentTask(params: {
 
           const recordObj: Record<string, unknown> = {
             name,
-            edition: raw.edition ? String(raw.edition).trim() : "",
-            platform: raw.platform ? String(raw.platform).trim() : "",
-            current_price: parsedCurrent.numeric !== null ? parsedCurrent.numeric : String(raw.current_price ?? "").trim(),
-            currency: parsedCurrent.currency || (raw.currency ? String(raw.currency).trim().toUpperCase() : ""),
-            original_price: parsedOrig.numeric !== null ? parsedOrig.numeric : String(raw.original_price ?? "").trim(),
-            discount: raw.discount ? String(raw.discount).trim() : "",
-            availability: raw.availability ? String(raw.availability).trim() : "",
-            rating: raw.rating ? String(raw.rating).trim() : "",
-            review_count: raw.review_count ? String(raw.review_count).trim() : "",
-            description: raw.description ? String(raw.description).trim().slice(0, 500) : "",
-            specifications: raw.specifications ? String(raw.specifications).trim().slice(0, 600) : "",
-            product_url: prodUrl,
             source_url: srcUrl,
-            evidence_snippet: raw.evidence_snippet ? String(raw.evidence_snippet).trim().slice(0, 320) : "",
-            missing_fields_reason: raw.missing_fields_reason ? String(raw.missing_fields_reason).trim().slice(0, 260) : "",
             collected_at: nowIso,
             _source_url: srcUrl,
           };
+          if (prodUrl) recordObj.product_url = prodUrl;
+          if (raw.edition && String(raw.edition).trim()) recordObj.edition = String(raw.edition).trim();
+          if (raw.platform && String(raw.platform).trim()) recordObj.platform = String(raw.platform).trim();
+          if (parsedCurrent.numeric !== null) {
+            recordObj.current_price = parsedCurrent.numeric;
+          } else if (raw.current_price !== undefined && String(raw.current_price).trim()) {
+            recordObj.current_price = String(raw.current_price).trim();
+          }
+          const curCode = parsedCurrent.currency || (raw.currency ? String(raw.currency).trim().toUpperCase() : "");
+          if (curCode) recordObj.currency = curCode;
+          if (parsedOrig.numeric !== null) {
+            recordObj.original_price = parsedOrig.numeric;
+          } else if (raw.original_price !== undefined && String(raw.original_price).trim()) {
+            recordObj.original_price = String(raw.original_price).trim();
+          }
+          if (raw.discount && String(raw.discount).trim()) recordObj.discount = String(raw.discount).trim();
+          if (raw.availability && String(raw.availability).trim()) recordObj.availability = String(raw.availability).trim();
+          if (raw.rating && String(raw.rating).trim()) recordObj.rating = String(raw.rating).trim();
+          if (raw.review_count && String(raw.review_count).trim()) recordObj.review_count = String(raw.review_count).trim();
+          if (raw.description && String(raw.description).trim()) recordObj.description = String(raw.description).trim().slice(0, 1200);
+          if (raw.specifications && String(raw.specifications).trim()) recordObj.specifications = String(raw.specifications).trim().slice(0, 1200);
+          if (raw.evidence_snippet && String(raw.evidence_snippet).trim()) recordObj.evidence_snippet = String(raw.evidence_snippet).trim().slice(0, 320);
+          if (raw.missing_fields_reason && String(raw.missing_fields_reason).trim()) recordObj.missing_fields_reason = String(raw.missing_fields_reason).trim().slice(0, 260);
+          if (raw.dataset && String(raw.dataset).trim()) recordObj._dataset = String(raw.dataset).trim().slice(0, 64);
+
+          if (Array.isArray(raw.custom_fields)) {
+            for (const cf of raw.custom_fields) {
+              if (!cf || typeof cf !== "object") continue;
+              const cfRec = cf as { key?: unknown; value?: unknown };
+              const cleanKey = normalizeFieldKey(String(cfRec.key || ""));
+              if (!cleanKey || cleanKey.startsWith("_")) continue;
+              if (cleanKey === "source_url" || cleanKey === "product_url") continue;
+              const val = cfRec.value === undefined || cfRec.value === null ? "" : String(cfRec.value).trim();
+              if (val) recordObj[cleanKey] = val.slice(0, 2000);
+            }
+          }
+          for (const [extraKey, extraVal] of Object.entries(raw)) {
+            if (
+              [
+                "name",
+                "edition",
+                "platform",
+                "current_price",
+                "currency",
+                "original_price",
+                "discount",
+                "availability",
+                "rating",
+                "review_count",
+                "description",
+                "specifications",
+                "product_url",
+                "source_url",
+                "evidence_snippet",
+                "missing_fields_reason",
+                "explicitly_unavailable",
+                "custom_fields",
+                "dataset",
+              ].includes(extraKey)
+            ) {
+              continue;
+            }
+            const cleanExtraKey = normalizeFieldKey(extraKey);
+            if (!cleanExtraKey || cleanExtraKey.startsWith("_") || extraVal === undefined || extraVal === null) continue;
+            if (!(cleanExtraKey in recordObj)) {
+              recordObj[cleanExtraKey] = typeof extraVal === "string" ? extraVal.trim().slice(0, 2000) : extraVal;
+            }
+          }
 
           const evalRes = evaluateRecordVerification(
             recordObj,
@@ -4588,6 +4693,8 @@ export async function runAutonomousAgentTask(params: {
                 evidence_snippet?: string;
                 missing_fields_reason?: string;
                 explicitly_unavailable?: boolean;
+                dataset?: string;
+                custom_fields?: Array<{ key: string; value: string }>;
               }>;
             }>(
               [
@@ -4597,7 +4704,7 @@ export async function runAutonomousAgentTask(params: {
                       .map((item) => item.text)
                       .join(" | ")}`
                   : "",
-                `Requested fields: ${requestedFields.join(", ") || "name, current_price, currency, product_url, availability"}`,
+                `Requested fields: ${requestedFields.join(", ") || "dynamic (extract all key fields relevant to the page and user request)"}`,
                 `Real live webpage observations (${inspectablePages.length} inspected pages):`,
                 JSON.stringify(pagesPayload),
               ].join("\n\n"),
@@ -4628,6 +4735,18 @@ export async function runAutonomousAgentTask(params: {
                         evidence_snippet: { type: "string" },
                         missing_fields_reason: { type: "string" },
                         explicitly_unavailable: { type: "boolean" },
+                        dataset: { type: "string" },
+                        custom_fields: {
+                          type: "array",
+                          items: {
+                            type: "object",
+                            properties: {
+                              key: { type: "string" },
+                              value: { type: "string" },
+                            },
+                            required: ["key", "value"],
+                          },
+                        },
                       },
                       required: ["page_index", "relevant"],
                     },
@@ -4638,10 +4757,11 @@ export async function runAutonomousAgentTask(params: {
               [
                 "You are extracting verified structured records strictly from real live webpage observations.",
                 "For each page in pagesPayload (matched by page_index):",
-                "1. Determine `relevant`: true ONLY if this page actually matches what the user requested (e.g., if searching for award-winning/specific games or exact editions, set relevant=false for unrelated accessories, console covers, gift cards, or wrong items, and state `skip_reason`).",
-                "2. Copy all values VERBATIM from that exact page's `structured_data`, `meta_tags`, `price_hints`, `canonical_url`/`final_url`, and `visible_text_excerpt`. NEVER invent or guess prices, ratings, or URLs.",
-                "3. Keep numeric `current_price` and `currency` separate (e.g. '2150' and 'INR'). Leave empty string if not shown on that page.",
-                "4. If the page explicitly shows the item is Currently Unavailable / Out of Stock (so no purchase price is shown), set `explicitly_unavailable: true` and explain in `missing_fields_reason`.",
+                "1. Determine `relevant`: true ONLY if this page actually matches what the user requested (set relevant=false for unrelated accessories, navigation pages, or wrong items, and state `skip_reason`).",
+                "2. Copy all values VERBATIM from that exact page's `structured_data`, `meta_tags`, `price_hints`, `canonical_url`/`final_url`, and `visible_text_excerpt`. NEVER invent or guess prices, ratings, dates, emails, or URLs.",
+                "3. Keep numeric `current_price` and `currency` separate (e.g. '2150' and 'INR'). Omit fields that do not apply.",
+                "4. For non-product records (job listings, customer enquiries, research articles, directory entries), populate `custom_fields` with `{ key, value }` pairs for every domain-relevant field.",
+                "5. If the page explicitly shows the item is Currently Unavailable / Out of Stock (so no purchase price is shown), set `explicitly_unavailable: true` and explain in `missing_fields_reason`.",
               ].join("\n")
             );
 
@@ -4693,38 +4813,45 @@ export async function runAutonomousAgentTask(params: {
 
               const recordObj: Record<string, unknown> = {
                 name: itemName,
-                edition: ext.edition ? String(ext.edition).trim() : "",
-                platform: ext.platform ? String(ext.platform).trim() : "",
-                current_price:
-                  parsedCurrent.numeric !== null
-                    ? parsedCurrent.numeric
-                    : String(ext.current_price ?? "").trim(),
-                currency:
-                  parsedCurrent.currency ||
-                  (ext.currency ? String(ext.currency).trim().toUpperCase() : ""),
-                original_price:
-                  parsedOrig.numeric !== null
-                    ? parsedOrig.numeric
-                    : String(ext.original_price ?? "").trim(),
-                discount: ext.discount ? String(ext.discount).trim() : "",
-                availability: ext.availability ? String(ext.availability).trim() : "",
-                rating: ext.rating ? String(ext.rating).trim() : "",
-                review_count: ext.review_count ? String(ext.review_count).trim() : "",
-                description: ext.description ? String(ext.description).trim().slice(0, 500) : "",
-                specifications: ext.specifications
-                  ? String(ext.specifications).trim().slice(0, 600)
-                  : "",
                 product_url: prodUrl,
                 source_url: srcUrl,
-                evidence_snippet: ext.evidence_snippet
-                  ? String(ext.evidence_snippet).trim().slice(0, 320)
-                  : "",
-                missing_fields_reason: ext.missing_fields_reason
-                  ? String(ext.missing_fields_reason).trim().slice(0, 260)
-                  : "",
                 collected_at: nowIso,
                 _source_url: srcUrl,
               };
+              if (ext.edition && String(ext.edition).trim()) recordObj.edition = String(ext.edition).trim();
+              if (ext.platform && String(ext.platform).trim()) recordObj.platform = String(ext.platform).trim();
+              if (parsedCurrent.numeric !== null) {
+                recordObj.current_price = parsedCurrent.numeric;
+              } else if (ext.current_price && String(ext.current_price).trim()) {
+                recordObj.current_price = String(ext.current_price).trim();
+              }
+              const batchCur = parsedCurrent.currency || (ext.currency ? String(ext.currency).trim().toUpperCase() : "");
+              if (batchCur) recordObj.currency = batchCur;
+              if (parsedOrig.numeric !== null) {
+                recordObj.original_price = parsedOrig.numeric;
+              } else if (ext.original_price && String(ext.original_price).trim()) {
+                recordObj.original_price = String(ext.original_price).trim();
+              }
+              if (ext.discount && String(ext.discount).trim()) recordObj.discount = String(ext.discount).trim();
+              if (ext.availability && String(ext.availability).trim()) recordObj.availability = String(ext.availability).trim();
+              if (ext.rating && String(ext.rating).trim()) recordObj.rating = String(ext.rating).trim();
+              if (ext.review_count && String(ext.review_count).trim()) recordObj.review_count = String(ext.review_count).trim();
+              if (ext.description && String(ext.description).trim()) recordObj.description = String(ext.description).trim().slice(0, 1200);
+              if (ext.specifications && String(ext.specifications).trim()) recordObj.specifications = String(ext.specifications).trim().slice(0, 1200);
+              if (ext.evidence_snippet && String(ext.evidence_snippet).trim()) recordObj.evidence_snippet = String(ext.evidence_snippet).trim().slice(0, 320);
+              if (ext.missing_fields_reason && String(ext.missing_fields_reason).trim()) recordObj.missing_fields_reason = String(ext.missing_fields_reason).trim().slice(0, 260);
+              if (ext.dataset && String(ext.dataset).trim()) recordObj._dataset = String(ext.dataset).trim().slice(0, 64);
+
+              if (Array.isArray(ext.custom_fields)) {
+                for (const cf of ext.custom_fields) {
+                  if (!cf || typeof cf !== "object") continue;
+                  const cleanKey = normalizeFieldKey(String(cf.key || ""));
+                  if (!cleanKey || cleanKey.startsWith("_")) continue;
+                  if (cleanKey === "source_url" || cleanKey === "product_url") continue;
+                  const val = cf.value === undefined || cf.value === null ? "" : String(cf.value).trim();
+                  if (val) recordObj[cleanKey] = val.slice(0, 2000);
+                }
+              }
 
               const evalRes = evaluateRecordVerification(
                 recordObj,

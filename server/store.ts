@@ -3139,7 +3139,7 @@ export function importReportIfMissingOrNewer(
   incoming: Partial<ReportFileRecord> & {
     id: string;
     task_id: string;
-    format: "csv" | "xlsx" | "json";
+    format: ReportFileRecord["format"];
     filename: string;
   }
 ): "inserted" | "updated" | "skipped" {
@@ -3151,7 +3151,11 @@ export function importReportIfMissingOrNewer(
   if (existing && existing.owner_id !== ownerId) return "skipped";
 
   const safeFormat =
-    incoming.format === "xlsx" || incoming.format === "csv" || incoming.format === "json"
+    incoming.format === "xlsx" ||
+    incoming.format === "csv" ||
+    incoming.format === "json" ||
+    incoming.format === "pdf" ||
+    incoming.format === "docx"
       ? incoming.format
       : "json";
   const safeFilename = path.basename(String(incoming.filename)).slice(0, 256);

@@ -213,7 +213,7 @@ export default function DashboardView({ onNavigate, onOpenTask, cloudSyncStatus 
             </div>
             {(!data?.recent_reports || data.recent_reports.length === 0) ? (
               <p className="py-4 text-center text-xs text-[#A3A3A3]">
-                No CSV/XLSX reports generated yet.
+                No reports generated yet.
               </p>
             ) : (
               <div className="divide-y divide-[#525252]/20">
