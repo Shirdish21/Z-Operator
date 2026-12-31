@@ -15,6 +15,11 @@ export interface ExpectedTargetFingerprint {
   id?: string;
   dataTestId?: string;
   inFooter?: boolean;
+  editable?: boolean;
+  contentEditable?: boolean;
+  regionType?: string;
+  framePath?: string;
+  inShadowDom?: boolean;
 }
 
 export interface ResolvedElementSnapshot {
@@ -39,6 +44,10 @@ export interface ResolvedElementSnapshot {
   ariaPressed?: string | null;
   ariaSelected?: string | null;
   checked?: boolean;
+  editable?: boolean;
+  contentEditable?: boolean;
+  framePath?: string | null;
+  inShadowDom?: boolean;
   rect?: { x: number; y: number; width: number; height: number };
   hiddenReason?: string | null;
 }
@@ -127,7 +136,7 @@ export function normalizeRoleForCompare(role: string | null | undefined, tag: st
   const t = String(tag || "").trim().toLowerCase();
   if (r) return r;
   if (t === "a") return "link";
-  if (t === "button") return "button";
+  if (t === "button" || t === "summary") return "button";
   if (t === "select") return "combobox";
   if (t === "textarea") return "textbox";
   return t;
@@ -167,12 +176,26 @@ export function rolesAreCompatible(expectedRole: string, actualRole: string, exp
   if (!er || !ar) return true;
   if (er === ar) return true;
   const groups = [
-    new Set(["input", "textbox", "searchbox", "combobox"]),
-    new Set(["button", "submit", "menuitem"]),
+    new Set(["input", "textbox", "searchbox", "combobox", "textarea", "div", "p"]),
+    new Set(["button", "submit", "menuitem", "summary", "tab"]),
     new Set(["link", "a"]),
-    new Set(["checkbox", "switch"]),
+    new Set(["checkbox", "switch", "menuitemcheckbox"]),
+    new Set(["radio", "menuitemradio"]),
   ];
-  return groups.some((g) => g.has(er) && g.has(ar));
+  // Do not treat generic `div`/`p` as compatible with `input`/`textbox` unless actual/expected tag matches or role is explicit textbox
+  if ((er === "div" || er === "p" || ar === "div" || ar === "p") && er !== ar) {
+    const strictInputRoles = new Set(["input", "textbox", "searchbox", "combobox", "textarea"]);
+    if (strictInputRoles.has(er) && (ar === "div" || ar === "p")) {
+      return Boolean(expectedRole && (expectedRole === "textbox" || expectedRole === "div"));
+    }
+  }
+  return groups.slice(0, 1).concat(groups.slice(1)).some((g) => {
+    if (g.has("div")) {
+      // Only allow generic container tags within text-entry group when not mixing with native non-text tags
+      return er !== "div" && er !== "p" && ar !== "div" && ar !== "p" && g.has(er) && g.has(ar);
+    }
+    return g.has(er) && g.has(ar);
+  });
 }
 
 export function urlsAreCompatible(expectedHref: string, actualHref: string, baseUrl?: string): boolean {
@@ -360,6 +383,11 @@ export interface FallbackCandidate {
   dataTestId?: string;
   disabled?: boolean;
   inFooter?: boolean;
+  editable?: boolean;
+  contentEditable?: boolean;
+  regionType?: string;
+  framePath?: string;
+  inShadowDom?: boolean;
 }
 
 export interface FallbackMatchResult {

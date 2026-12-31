@@ -69,6 +69,13 @@ import {
   verifyThirdPartyAuthTransition,
 } from "./thirdPartyAuthVerifier.ts";
 import {
+  buildRegionChangeSummary,
+  classifyBrowserActionError,
+  detectNewTabsDiff,
+  type ObservedRegion,
+  type TabLike,
+} from "./elementIntelligence.ts";
+import {
   TERMINAL_TASK_STATUSES,
   type ActionType,
   type AdditionalInstructionItem,
@@ -154,6 +161,7 @@ export interface AgentToolDecision {
     | "open_tab"
     | "switch_tab"
     | "click"
+    | "hover"
     | "fill"
     | "select"
     | "check"
@@ -188,6 +196,8 @@ export interface AgentToolDecision {
     text?: string;
     role?: string;
     label?: string;
+    placeholder?: string;
+    name?: string;
     value?: string;
     checked?: boolean;
     key?: string;
@@ -416,18 +426,38 @@ function summarizeObservation(obs: browserCtrl.PageObservation | null): string {
 }
 
 function formatInteractiveElLine(el: browserCtrl.InteractiveElement): string {
+  const flags: string[] = [];
+  if (el.contentEditable) flags.push("contenteditable");
+  else if (el.editable) flags.push("editable");
+  if (el.inShadowDom) flags.push("shadowDOM");
+  if (el.framePath) flags.push(`frame=${el.framePath}`);
+  if (el.regionType && el.regionType !== "main") {
+    flags.push(
+      el.regionLabel ? `region=${el.regionType}("${el.regionLabel.slice(0, 28)}")` : `region=${el.regionType}`
+    );
+  }
+  if (el.hasIconOnly) flags.push("icon");
+  if (el.ariaExpanded === true) flags.push("expanded");
+  else if (el.ariaExpanded === false) flags.push("collapsed");
+  if (el.ariaSelected === true) flags.push("selected");
+  if (el.ariaChecked === true || el.ariaChecked === "true") flags.push("checked");
+  if (el.ariaHasPopup) flags.push(`haspopup=${el.ariaHasPopup}`);
+
   const bits = [
     `[${el.ref}]`,
     el.tag,
     el.type ? `type=${el.type}` : "",
     el.role ? `role=${el.role}` : "",
     el.label ? `label="${el.label}"` : "",
+    el.placeholder && el.placeholder !== el.label ? `placeholder="${el.placeholder}"` : "",
     el.text ? `text="${el.text}"` : "",
     el.name ? `name="${el.name}"` : "",
     el.href ? `href="${el.href.slice(0, 140)}"` : "",
     el.value !== undefined && el.value !== "" ? `value="${el.value}"` : "",
     el.context ? `near_product="${el.context}"` : "",
+    el.nearbyContext && el.nearbyContext !== el.context ? `ctx="${el.nearbyContext.slice(0, 60)}"` : "",
     el.options?.length ? `options=[${el.options.slice(0, 8).join("|")}]` : "",
+    flags.length ? `{${flags.join(", ")}}` : "",
     el.disabled ? "DISABLED" : "",
   ].filter(Boolean);
   return bits.join(" ");
@@ -450,9 +480,41 @@ function formatObservationForPrompt(obs: browserCtrl.PageObservation | null): st
     : "";
 
   const elementsText = obs.interactiveElements
-    .slice(0, 95)
+    .slice(0, 125)
     .map(formatInteractiveElLine)
     .join("\n");
+
+  const regionsText = obs.regions?.length
+    ? `Detected Page Regions & Panels: ${obs.regions
+        .slice(0, 12)
+        .map(
+          (r) =>
+            `${r.type}${r.label && r.label !== r.type ? `("${r.label}")` : ""}[${r.elementCount}${r.isOverlay ? ",overlay" : ""}]`
+        )
+        .join(" | ")}`
+    : "";
+
+  const structureNotes = [
+    obs.focusedElementRef ? `Focused Ref: ${obs.focusedElementRef}` : "",
+    typeof obs.mutationCount === "number" && obs.mutationCount > 0
+      ? `Observed DOM mutations: ${obs.mutationCount}`
+      : "",
+    obs.shadowRootsInspected ? `Open Shadow DOM roots inspected: ${obs.shadowRootsInspected}` : "",
+    obs.framesInspected ? `Accessible iframes inspected: ${obs.framesInspected}` : "",
+  ]
+    .filter(Boolean)
+    .join(" | ");
+
+  const inaccessibleFramesText = obs.inaccessibleFrames?.length
+    ? `Inaccessible Cross-Origin Frames (${obs.inaccessibleFrames.length}): ${obs.inaccessibleFrames
+        .slice(0, 4)
+        .map((f) => `${f.url} (${f.reason})`)
+        .join(" | ")}`
+    : "";
+
+  const accessibilityFallbackText = obs.accessibilitySummary
+    ? `Accessibility Tree Summary (fallback):\n${obs.accessibilitySummary}`
+    : "";
 
   const tablesText = obs.tables
     .slice(0, 2)
@@ -500,6 +562,9 @@ function formatObservationForPrompt(obs: browserCtrl.PageObservation | null): st
     `Page Type: ${obs.pageType}`,
     obs.lastHttpStatus ? `Last Navigation HTTP Status: ${obs.lastHttpStatus}` : "",
     `Open Tabs: ${JSON.stringify(obs.tabs)}`,
+    structureNotes,
+    regionsText,
+    inaccessibleFramesText,
     obs.accessBlockedReason ? `ACCESS BLOCKED WARNING: ${obs.accessBlockedReason}` : "",
     isSoftInterstitial
       ? "INTERSTITIAL HINT: Page shows a 'Continue shopping' confirmation button — click it to enter the storefront, then use the site search box or browse links."
@@ -523,6 +588,7 @@ function formatObservationForPrompt(obs: browserCtrl.PageObservation | null): st
     primaryActionsText,
     "Interactive Elements:",
     elementsText || "(none visible)",
+    accessibilityFallbackText,
     tablesText,
     repeatedText,
     paginationText,
@@ -2773,6 +2839,31 @@ export async function runAutonomousAgentTask(params: {
     };
 
     let needsFreshObserve = !currentObservation;
+    let prevObservedRegions: ObservedRegion[] = [];
+    let prevObservedTabs: TabLike[] = [];
+
+    const recordDynamicObservationDiffs = (obs: browserCtrl.PageObservation | null) => {
+      if (!obs) return;
+      const nextRegions = obs.regions || [];
+      const regDiff = buildRegionChangeSummary(prevObservedRegions, nextRegions);
+      if (prevObservedRegions.length > 0 && regDiff.summary) {
+        historyForModel.push(`DYNAMIC UI UPDATE: ${regDiff.summary}`);
+      }
+      const nextTabs: TabLike[] = (obs.tabs || []).map((t) => ({
+        url: t.url,
+        title: t.title,
+        index: t.index,
+        isActive: t.active,
+      }));
+      const newTabs = prevObservedTabs.length > 0 ? detectNewTabsDiff(prevObservedTabs, nextTabs) : [];
+      if (newTabs.length > 0) {
+        historyForModel.push(
+          `NEW TAB/POPUP OPENED: ${newTabs.map((t) => `#${t.index ?? "?"} ${t.url}`).join(", ")}`
+        );
+      }
+      prevObservedRegions = nextRegions;
+      prevObservedTabs = nextTabs;
+    };
 
     for (let iter = 1; iter <= dynamicMaxSteps; iter++) {
       if (control.cancelled) {
@@ -2829,6 +2920,7 @@ export async function runAutonomousAgentTask(params: {
         currentObservation = await browserCtrl.observePage(session);
         currentUrl = currentObservation.url;
         recordUrlOriginContext(currentUrl);
+        recordDynamicObservationDiffs(currentObservation);
         store.updateTask(taskId, { current_url: currentUrl });
         needsFreshObserve = false;
       }
@@ -3058,7 +3150,8 @@ export async function runAutonomousAgentTask(params: {
         "- `web_search`: `{ \"query\": \"your search keywords\", \"engine\": \"yahoo\" | \"duckduckgo\" | \"google\" | \"bing\" }` (always pass a non-empty `query` string; prefer `yahoo` or `duckduckgo` — avoid `bing` — or better yet use the target website's own search bar + click its search/Go submit button!)",
         "UNIVERSAL ACCESS RULE: Prefer `official_api_fetch` or the Google Workspace API tools when applicable. NEVER try to bypass CAPTCHAs, MFA, bot protection, or paywalls, and NEVER spoof browser fingerprints. For 1P Google Workspace services (Gmail/Drive/Docs/Sheets/Calendar), NEVER attempt embedded Chromium login — use the Workspace API tools or tell the user to connect official OAuth in Integrations. For third-party websites using \"Continue with Google\", pause for manual human takeover in the persistent local Edge browser.",
         "- `click`: `{ \"ref\": \"e12\" }` (preferred) or `{ \"text\": \"...\" }`",
-        "- `fill`: `{ \"ref\": \"e5\", \"value\": \"...\" }`",
+        "- `hover`: `{ \"ref\": \"e12\" }` (use to reveal hover dropdown menus, tooltips, or sub-menus)",
+        "- `fill`: `{ \"ref\": \"e5\", \"value\": \"...\" }` (always include a live `ref` or `label`/`placeholder` from Interactive Elements — supports inputs, textareas, `contenteditable`, and `role=textbox` editors)",
         "- `press_key`: `{ \"key\": \"Enter\" }`",
         "- `scroll`: `{ \"direction\": \"down\" | \"up\" | \"top\" | \"bottom\", \"amount\": 650 }`",
         "- `scroll_collect`: `{ \"max_scrolls\": 5 }` (for lazy-loaded / infinite-scroll lists)",
@@ -3161,6 +3254,7 @@ export async function runAutonomousAgentTask(params: {
                   "open_tab",
                   "switch_tab",
                   "click",
+                  "hover",
                   "fill",
                   "select",
                   "check",
@@ -3199,6 +3293,8 @@ export async function runAutonomousAgentTask(params: {
                   text: { type: "string" },
                   role: { type: "string" },
                   label: { type: "string" },
+                  placeholder: { type: "string" },
+                  name: { type: "string" },
                   value: { type: "string" },
                   checked: { type: "boolean" },
                   key: { type: "string" },
@@ -4062,6 +4158,7 @@ export async function runAutonomousAgentTask(params: {
           const postObs = await browserCtrl.observePage(session);
           currentObservation = postObs;
           currentUrl = postObs.url || res.url;
+          recordDynamicObservationDiffs(postObs);
           store.updateTask(taskId, { current_url: currentUrl });
           const navChanged = Boolean(postObs.url && beforeUrl && postObs.url !== beforeUrl);
           const afterSignals = (postObs.statusSignals || []).join("|");
@@ -4096,6 +4193,25 @@ export async function runAutonomousAgentTask(params: {
           outcome = res.outcomeVerified || navChanged
             ? `Clicked ${res.clicked}${fallbackNote} [verified: ${[...res.outcomeSignals, ...(navChanged && !res.outcomeSignals.some((s) => s.startsWith("url_changed:")) ? [`url_changed:${currentUrl}`] : [])].join(", ")}]; now at ${currentUrl} ("${postObs.title || res.title}")${navChanged ? " — navigation already completed; do not repeat this click." : ""}`
             : `Clicked ${res.clicked}${fallbackNote} [unverified: no URL, title, DOM content, or control state change detected]; still at ${currentUrl} ("${postObs.title || res.title}")`;
+        } else if (decision.tool === "hover") {
+          const hovRes = await browserCtrl.hoverElement(
+            session,
+            {
+              ref: args.ref,
+              text: args.text,
+              role: args.role,
+              label: args.label,
+              obsId: currentObservation?.observationId,
+              expectedUrl: currentObservation?.url,
+            },
+            Math.min(settings.step_timeout_ms, 8_000)
+          );
+          currentObservation = hovRes.refreshedObservation;
+          currentUrl = hovRes.url;
+          recordDynamicObservationDiffs(currentObservation);
+          store.updateTask(taskId, { current_url: currentUrl });
+          recordCompletedOperation(`Hovered ${hovRes.hovered}`);
+          outcome = `Hovered ${hovRes.hovered} -> refreshed DOM (${currentObservation.interactiveElements.length} elements, ${currentObservation.regions?.length || 0} regions).`;
         } else if (decision.tool === "fill") {
           if (args.value === undefined) throw new Error("fill requires args.value.");
           const res = await browserCtrl.fillElement(
@@ -4103,14 +4219,23 @@ export async function runAutonomousAgentTask(params: {
             {
               ref: args.ref,
               label: args.label,
+              placeholder: args.placeholder,
+              text: args.text,
+              role: args.role,
+              name: args.name,
               value: String(args.value),
               obsId: currentObservation?.observationId,
               expectedUrl: currentObservation?.url,
             },
             Math.min(settings.step_timeout_ms, 10_000)
           );
+          if (res.refreshedObservation) {
+            currentObservation = res.refreshedObservation;
+            currentUrl = res.refreshedObservation.url;
+            recordDynamicObservationDiffs(currentObservation);
+          }
           recordCompletedOperation(`Filled ${res.filled}`);
-          outcome = `Filled ${res.filled}`;
+          outcome = `Filled ${res.filled} (method=${res.fillMethod}, verified=${res.verified})`;
         } else if (decision.tool === "select") {
           if (args.value === undefined) throw new Error("select requires args.value.");
           const res = await browserCtrl.selectOption(
@@ -4759,21 +4884,23 @@ export async function runAutonomousAgentTask(params: {
           ) {
             currentObservation = actionErr.refreshedObservation as browserCtrl.PageObservation;
             currentUrl = currentObservation.url;
+            recordDynamicObservationDiffs(currentObservation);
             needsFreshObserve = false;
           } else {
             needsFreshObserve = true;
           }
+          const classifiedErr = classifyBrowserActionError(actionErr, decision.tool);
           const msg = describeChromiumError(actionErr);
-          errors.push(`Step error (${decision.tool}): ${msg}`);
+          errors.push(`Step error (${decision.tool}/${classifiedErr.kind}): ${msg}`);
           historyForModel.push(
-            `Iter ${iter}: ${decision.tool}(${JSON.stringify(args)}) -> ERROR: ${msg}. Re-observe page and choose a recovery strategy.`
+            `Iter ${iter}: ${decision.tool}(${JSON.stringify(args)}) -> ERROR [${classifiedErr.kind}]: ${msg}. Recovery guidance: ${classifiedErr.recoveryStrategy}`
           );
-          log(`Recoverable error at iter ${iter}: ${msg}`);
+          log(`Recoverable error [${classifiedErr.kind}] at iter ${iter}: ${msg}`);
 
           await emitStep({
             action_type: classified.actionType,
             tool_name: decision.tool,
-            description: `Action failed (${decision.tool}): ${msg}`,
+            description: `Action failed (${decision.tool} [${classifiedErr.kind}]): ${msg}`,
             reason: decision.thought_summary,
             status: consecutiveErrors >= 3 ? "error" : "recovered",
             duration_ms: Date.now() - stepT0,
@@ -4781,7 +4908,7 @@ export async function runAutonomousAgentTask(params: {
             takeScreenshot: true,
           });
 
-          if (consecutiveErrors >= 2) {
+          if (consecutiveErrors >= 2 || classifiedErr.shouldRequestHuman) {
             const errObstacle = detectRuntimeObstacle({
               observation: currentObservation,
               trackedDownloads: session?.trackedDownloads,

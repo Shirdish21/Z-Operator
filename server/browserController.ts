@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type { Browser, BrowserContext, Page, Route } from "playwright-core";
+import type { Browser, BrowserContext, Frame, Locator, Page, Route } from "playwright-core";
 import {
   connectExternalConfiguredBrowser,
   launchConfiguredBrowser,
@@ -33,6 +33,13 @@ import {
   type ExpectedTargetFingerprint,
   type ResolvedElementSnapshot,
 } from "./domRefValidation.ts";
+import {
+  inferEditableTargetCandidate,
+  type ElementBoundingRect,
+  type ElementSourceLayer,
+  type ObservedRegion,
+  type ObservedRegionType,
+} from "./elementIntelligence.ts";
 import type {
   BrowserSessionInfo,
   BrowserTabInfo,
@@ -45,7 +52,11 @@ export {
   DomRefMismatchError,
   type BlockingOverlaySignal,
   type DomRefDebugEntry,
+  type ElementBoundingRect,
+  type ElementSourceLayer,
   type ExpectedTargetFingerprint,
+  type ObservedRegion,
+  type ObservedRegionType,
   type OverlayDiagnosticRecord,
   type ResolvedElementSnapshot,
 };
@@ -70,6 +81,23 @@ export interface InteractiveElement {
   disabled?: boolean;
   options?: string[];
   context?: string;
+  rect?: ElementBoundingRect;
+  regionId?: string;
+  regionType?: ObservedRegionType;
+  regionLabel?: string;
+  framePath?: string;
+  frameUrl?: string;
+  inShadowDom?: boolean;
+  contentEditable?: boolean;
+  editable?: boolean;
+  clickable?: boolean;
+  ariaExpanded?: boolean | null;
+  ariaChecked?: boolean | string | null;
+  ariaSelected?: boolean | null;
+  ariaHasPopup?: string | null;
+  hasIconOnly?: boolean;
+  nearbyContext?: string;
+  sourceLayer?: ElementSourceLayer;
 }
 
 export interface PageObservation {
@@ -81,6 +109,13 @@ export interface PageObservation {
   tabs: BrowserTabInfo[];
   visibleText: string;
   interactiveElements: InteractiveElement[];
+  regions?: ObservedRegion[];
+  inaccessibleFrames?: Array<{ url: string; reason: string }>;
+  mutationCount?: number;
+  shadowRootsInspected?: number;
+  framesInspected?: number;
+  accessibilitySummary?: string;
+  focusedElementRef?: string | null;
   tables: Array<{
     headers: string[];
     rows: Array<Record<string, string>>;
@@ -1991,14 +2026,65 @@ async function extractPageObservation(
   const isMainActivePage = includeTabs && session.pages[session.activePageIndex] === page;
 
   const domSnapshot = (await page.evaluate(`((OBS_ID) => {
-    const MAX_ELEMENTS = 120;
+    const MAX_ELEMENTS = 160;
+    const vpWidth = Math.max(1, window.innerWidth || 1280);
+    const vpHeight = Math.max(1, window.innerHeight || 720);
 
-    // 1. Always wipe ALL prior observation refs before assigning fresh ones so
-    // stale hidden/removed/mutated elements can never collide with new refs.
-    const priorTagged = document.querySelectorAll("[data-zop-ref], [data-zop-obs]");
-    for (const prev of priorTagged) {
-      prev.removeAttribute("data-zop-ref");
-      prev.removeAttribute("data-zop-obs");
+    // Lightweight idempotent mutation tracker so incremental DOM changes are observable
+    try {
+      if (!window.__zopMutationObserverInstalled && document.documentElement) {
+        window.__zopMutationCount = 0;
+        const obs = new MutationObserver(function (records) {
+          window.__zopMutationCount = (window.__zopMutationCount || 0) + records.length;
+        });
+        obs.observe(document.documentElement, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ["disabled", "aria-disabled", "aria-expanded", "aria-selected", "hidden", "open", "class"],
+        });
+        window.__zopMutationObserverInstalled = true;
+      }
+    } catch (e) {
+      // Ignore MutationObserver errors on restricted docs
+    }
+
+    function clearPriorRefs(rootNode) {
+      if (!rootNode || !rootNode.querySelectorAll) return;
+      const tagged = rootNode.querySelectorAll("[data-zop-ref], [data-zop-obs]");
+      for (const prev of tagged) {
+        prev.removeAttribute("data-zop-ref");
+        prev.removeAttribute("data-zop-obs");
+      }
+      const allEls = rootNode.querySelectorAll("*");
+      for (const node of allEls) {
+        if (node && node.shadowRoot) clearPriorRefs(node.shadowRoot);
+      }
+    }
+    clearPriorRefs(document);
+
+    function getParentOrShadowHost(el) {
+      if (!el) return null;
+      if (el.parentElement) return el.parentElement;
+      const root = typeof el.getRootNode === "function" ? el.getRootNode() : null;
+      if (root && typeof ShadowRoot !== "undefined" && root instanceof ShadowRoot) {
+        return root.host || null;
+      }
+      return null;
+    }
+
+    function closestAcrossShadow(el, selector) {
+      let cur = el;
+      let steps = 0;
+      while (cur && steps < 30) {
+        if (cur instanceof HTMLElement && typeof cur.closest === "function") {
+          const hit = cur.closest(selector);
+          if (hit) return hit;
+        }
+        cur = getParentOrShadowHost(cur);
+        steps++;
+      }
+      return null;
     }
 
     function getHiddenReason(el) {
@@ -2008,7 +2094,7 @@ async function extractPageObservation(
         return "input_type_hidden";
       }
       if (el.hasAttribute("hidden")) return "hidden_attribute";
-      if (el.closest("[hidden], [aria-hidden='true'], [inert]")) {
+      if (closestAcrossShadow(el, "[hidden], [aria-hidden='true'], [inert]")) {
         return "hidden_or_inert_ancestor";
       }
       const style = window.getComputedStyle(el);
@@ -2029,13 +2115,16 @@ async function extractPageObservation(
           // Ignore unsupported option fallback
         }
       }
-      let cur = el.parentElement;
+      let cur = getParentOrShadowHost(el);
       let depth = 0;
-      while (cur && depth < 12) {
-        const pst = window.getComputedStyle(cur);
-        if (pst.display === "none") return "ancestor_display_none";
-        if (Number(pst.opacity) === 0) return "ancestor_opacity_zero";
-        cur = cur.parentElement;
+      while (cur && depth < 14) {
+        if (cur instanceof HTMLElement) {
+          const pst = window.getComputedStyle(cur);
+          if (pst.display === "none") return "ancestor_display_none";
+          if (pst.visibility === "hidden" || pst.visibility === "collapse") return "ancestor_visibility_hidden";
+          if (Number(pst.opacity) === 0) return "ancestor_opacity_zero";
+        }
+        cur = getParentOrShadowHost(cur);
         depth++;
       }
       const rect = el.getBoundingClientRect();
@@ -2049,24 +2138,28 @@ async function extractPageObservation(
 
     function isIrrelevantFooterEl(el) {
       if (!el || !(el instanceof HTMLElement)) return false;
-      const footerContainer = el.closest(
+      const footerContainer = closestAcrossShadow(
+        el,
         'footer, [role="contentinfo"], #footer, #footcnt, #fbar, [data-testid="footer"], [data-testid*="site-footer" i], [class*="site-footer" i], [id*="site-footer" i]'
       );
       if (!footerContainer) return false;
       // Preserve explicit form submit controls if a page puts a real newsletter/search form in footer
-      if (footerContainer.closest("main")) return false;
+      if (footerContainer.closest && footerContainer.closest("main")) return false;
       return true;
     }
 
     function getLabel(el) {
       const aria = el.getAttribute("aria-label");
       if (aria) return aria.trim();
+      const rootNode = typeof el.getRootNode === "function" ? el.getRootNode() : document;
       const labelledBy = el.getAttribute("aria-labelledby");
       if (labelledBy) {
         const parts = labelledBy
           .split(/\\s+/)
           .map(function (id) {
-            const refEl = document.getElementById(id);
+            const refEl =
+              (rootNode && rootNode.getElementById ? rootNode.getElementById(id) : null) ||
+              document.getElementById(id);
             return refEl ? (refEl.textContent || "").trim() : "";
           })
           .filter(Boolean);
@@ -2074,16 +2167,40 @@ async function extractPageObservation(
       }
       const id = el.getAttribute("id");
       if (id) {
-        const lbl = document.querySelector('label[for="' + CSS.escape(id) + '"]');
+        const scope = rootNode && rootNode.querySelector ? rootNode : document;
+        const lbl =
+          scope.querySelector('label[for="' + CSS.escape(id) + '"]') ||
+          document.querySelector('label[for="' + CSS.escape(id) + '"]');
         if (lbl && lbl.textContent) return lbl.textContent.trim();
       }
-      const parentLabel = el.closest("label");
+      const parentLabel = closestAcrossShadow(el, "label");
       if (parentLabel && parentLabel.textContent) return parentLabel.textContent.trim().slice(0, 80);
-      const placeholder = el.getAttribute("placeholder");
+      const placeholder = el.getAttribute("placeholder") || el.getAttribute("data-placeholder");
       if (placeholder) return placeholder.trim();
       const title = el.getAttribute("title");
       if (title) return title.trim();
+      if (el.tagName && el.tagName.toLowerCase() === "button") {
+        const img = el.querySelector("img[alt], svg[aria-label]");
+        if (img) {
+          const alt = img.getAttribute("alt") || img.getAttribute("aria-label");
+          if (alt) return alt.trim();
+        }
+      }
       return "";
+    }
+
+    function isEditableNode(el) {
+      if (!el || !(el instanceof HTMLElement)) return false;
+      const tag = el.tagName.toLowerCase();
+      const role = (el.getAttribute("role") || "").toLowerCase();
+      const type = (el.getAttribute("type") || "").toLowerCase();
+      if (el.isContentEditable) return true;
+      if (tag === "textarea") return !el.hasAttribute("readonly");
+      if (tag === "input") {
+        const nonText = ["hidden", "checkbox", "radio", "submit", "button", "reset", "image", "file", "range", "color"];
+        return nonText.indexOf(type) === -1 && !el.hasAttribute("readonly");
+      }
+      return role === "textbox" || role === "searchbox";
     }
 
     const PRIORITY_ACTION_RE = /\\b(add to cart|add to bag|add to basket|add item|buy now|proceed to checkout|go to cart|view cart|place order|add to wishlist|checkout)\\b/i;
@@ -2096,19 +2213,169 @@ async function extractPageObservation(
     }
 
     function getNearbyProductContext(el) {
-      const container = el.closest(
-        'article, li, [data-component-type="s-search-result"], [data-asin], [data-id], [class*="product-card"], [class*="productCard"], [class*="product-item"], [class*="product"], [class*="buybox"], [id*="buybox"], [id*="ppd"], [role="listitem"]'
+      const container = closestAcrossShadow(
+        el,
+        'article, li, tr, [data-component-type="s-search-result"], [data-asin], [data-id], [class*="product-card"], [class*="productCard"], [class*="product-item"], [class*="product"], [class*="buybox"], [id*="buybox"], [id*="ppd"], [role="listitem"], [role="row"], [class*="card"], section, fieldset'
       );
       if (!container) return "";
-      const heading = container.querySelector('h1, h2, h3, h4, #productTitle, [class*="title"], [class*="Title"], [class*="name"], [class*="Name"]');
+      const heading = container.querySelector('h1, h2, h3, h4, legend, #productTitle, [class*="title"], [class*="Title"], [class*="name"], [class*="Name"]');
       const raw = heading && heading.textContent ? heading.textContent : container.textContent || "";
       const cleaned = raw.replace(/\\s+/g, " ").trim();
       return cleaned && cleaned.length > 2 ? cleaned.slice(0, 80) : "";
     }
 
-    const interactiveSelector =
-      'a[href], button, input, textarea, select, [role="button"], [role="link"], [role="checkbox"], [role="radio"], [role="tab"]';
-    const allInteractive = Array.from(document.querySelectorAll(interactiveSelector));
+    // Build structural & overlay region map so modals, drawers, left/right side panels, popovers, menus, and forms are explicitly tracked
+    const regionMap = new Map();
+    const detectedRegions = [];
+
+    function classifyContainerRegion(node) {
+      const tag = node.tagName.toLowerCase();
+      const role = (node.getAttribute("role") || "").toLowerCase();
+      const clsId = ((typeof node.className === "string" ? node.className : "") + " " + (node.id || "") + " " + (node.getAttribute("aria-label") || "")).toLowerCase();
+      const st = window.getComputedStyle(node);
+      const r = node.getBoundingClientRect();
+      const isFloating = st.position === "fixed" || st.position === "sticky" || st.position === "absolute";
+
+      if (tag === "dialog" && node.hasAttribute("open")) return { type: "dialog", isOverlay: true };
+      if (node.getAttribute("aria-modal") === "true" || role === "alertdialog") return { type: "modal", isOverlay: true };
+      if (role === "dialog") return { type: "dialog", isOverlay: isFloating };
+      if (role === "menu" || role === "menubar" || role === "listbox") return { type: "menu", isOverlay: true };
+      if (role === "alert" || role === "status") return { type: "notification", isOverlay: isFloating };
+      if (typeof node.matches === "function") {
+        try {
+          if (node.matches("[popover]:popover-open")) return { type: "popover", isOverlay: true };
+        } catch (e) {}
+      }
+      if (/(drawer|off[-_ ]?canvas|slide[-_ ]?panel|side[-_ ]?panel|cart[-_ ]?drawer|filter[-_ ]?drawer)/.test(clsId) && (isFloating || r.height > vpHeight * 0.4)) {
+        if (r.left <= vpWidth * 0.2 && r.width <= vpWidth * 0.55) return { type: "left_panel", isOverlay: isFloating };
+        if (r.right >= vpWidth * 0.78 && r.width <= vpWidth * 0.55) return { type: "right_panel", isOverlay: isFloating };
+        return { type: "drawer", isOverlay: isFloating };
+      }
+      if (/(popover|dropdown[-_ ]?menu|tooltip)/.test(clsId) && isFloating) return { type: "popover", isOverlay: true };
+      if (tag === "aside" || role === "complementary" || /(sidebar|side[-_ ]?bar|rail)/.test(clsId)) {
+        if (r.left <= vpWidth * 0.2 && r.width <= vpWidth * 0.45) return { type: "left_panel", isOverlay: false };
+        if (r.left >= vpWidth * 0.55 && r.width <= vpWidth * 0.45) return { type: "right_panel", isOverlay: false };
+        return { type: "sidebar", isOverlay: false };
+      }
+      if (tag === "nav" || role === "navigation") return { type: "nav", isOverlay: false };
+      if (tag === "header" || role === "banner") return { type: "header", isOverlay: false };
+      if (tag === "form") return { type: "form", isOverlay: false };
+      if (tag === "main" || role === "main") return { type: "main", isOverlay: false };
+      return null;
+    }
+
+    const regionCandidateSelector =
+      'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"], [role="menu"], [role="listbox"], [popover], aside, [role="complementary"], nav, [role="navigation"], header, [role="banner"], main, [role="main"], form, [class*="drawer" i], [class*="panel" i], [class*="sidebar" i], [class*="popover" i], [id*="drawer" i], [id*="sidebar" i]';
+    let regSeq = 1;
+    for (const node of document.querySelectorAll(regionCandidateSelector)) {
+      if (!(node instanceof HTMLElement)) continue;
+      if (!isVisible(node)) continue;
+      const r = node.getBoundingClientRect();
+      if (r.width < 40 || r.height < 24) continue;
+      const info = classifyContainerRegion(node);
+      if (!info) continue;
+      const id = "reg_" + (regSeq++);
+      const heading = node.querySelector("h1, h2, h3, h4, [class*='title' i], [class*='heading' i]");
+      const label = (
+        node.getAttribute("aria-label") ||
+        (heading && heading.textContent ? heading.textContent : "") ||
+        node.getAttribute("id") ||
+        ""
+      )
+        .replace(/\\s+/g, " ")
+        .trim()
+        .slice(0, 60);
+      const regObj = {
+        id,
+        type: info.type,
+        label: label || info.type,
+        rect: {
+          x: Math.round(r.x),
+          y: Math.round(r.y),
+          width: Math.round(r.width),
+          height: Math.round(r.height),
+        },
+        elementCount: 0,
+        isOverlay: info.isOverlay,
+      };
+      regionMap.set(node, regObj);
+      detectedRegions.push(regObj);
+    }
+
+    function findElementRegion(el) {
+      let cur = el;
+      let depth = 0;
+      while (cur && depth < 30) {
+        if (regionMap.has(cur)) return regionMap.get(cur);
+        cur = getParentOrShadowHost(cur);
+        depth++;
+      }
+      return null;
+    }
+
+    const interactiveSelector = [
+      "a[href]",
+      "button",
+      "input",
+      "textarea",
+      "select",
+      "summary",
+      '[contenteditable]:not([contenteditable="false"])',
+      '[role="button"]',
+      '[role="link"]',
+      '[role="checkbox"]',
+      '[role="radio"]',
+      '[role="tab"]',
+      '[role="textbox"]',
+      '[role="searchbox"]',
+      '[role="combobox"]',
+      '[role="listbox"]',
+      '[role="option"]',
+      '[role="menuitem"]',
+      '[role="menuitemcheckbox"]',
+      '[role="menuitemradio"]',
+      '[role="switch"]',
+      '[role="slider"]',
+      '[role="treeitem"]',
+      '[role="gridcell"]',
+      "[onclick]",
+      '[tabindex]:not([tabindex="-1"])',
+    ].join(", ");
+
+    const allInteractive = [];
+    const shadowMeta = new WeakMap();
+    let shadowRootsInspected = 0;
+
+    function collectInteractiveTree(rootNode, inShadow, depth) {
+      if (!rootNode || depth > 8) return;
+      if (rootNode.querySelectorAll) {
+        for (const el of rootNode.querySelectorAll(interactiveSelector)) {
+          shadowMeta.set(el, inShadow);
+          allInteractive.push(el);
+        }
+        // Discover custom clickable UI cards/tiles with pointer cursor that don't wrap native controls
+        for (const cand of rootNode.querySelectorAll("div, span, li, section, article")) {
+          if (!(cand instanceof HTMLElement)) continue;
+          if (shadowMeta.has(cand)) continue;
+          if (window.getComputedStyle(cand).cursor !== "pointer") continue;
+          const r = cand.getBoundingClientRect();
+          if (r.width < 18 || r.height < 18 || r.width > vpWidth * 0.9 || r.height > vpHeight * 0.85) continue;
+          if (cand.querySelector("a[href], button, input, textarea, select, [role='button']")) continue;
+          const txt = (cand.textContent || "").replace(/\\s+/g, " ").trim();
+          if (!txt && !cand.getAttribute("aria-label") && !cand.querySelector("svg, img")) continue;
+          shadowMeta.set(cand, inShadow);
+          allInteractive.push(cand);
+        }
+        for (const child of rootNode.querySelectorAll("*")) {
+          if (child && child.shadowRoot) {
+            shadowRootsInspected++;
+            collectInteractiveTree(child.shadowRoot, true, depth + 1);
+          }
+        }
+      }
+    }
+    collectInteractiveTree(document, false, 0);
+
     const seenNodes = new Set();
     const visibleEls = [];
     let footerElementsFiltered = 0;
@@ -2124,15 +2391,39 @@ async function extractPageObservation(
       visibleEls.push(el);
     }
 
-    // Reserve slots for commerce action buttons so mega-menus/headers never push "Add to Cart" out of view
+    // Reserve priority slots: (1) editable inputs & active overlay/drawer/panel controls, (2) commerce action buttons, (3) rest
     const prioritySet = new Set();
+    const commercePrioritySet = new Set();
     const priorityEls = [];
+
     for (const el of visibleEls) {
-      if (isPriorityCommerceEl(el)) {
+      const reg = findElementRegion(el);
+      const isOverlayOrDrawer = Boolean(
+        reg &&
+          (reg.isOverlay ||
+            reg.type === "modal" ||
+            reg.type === "dialog" ||
+            reg.type === "drawer" ||
+            reg.type === "left_panel" ||
+            reg.type === "right_panel" ||
+            reg.type === "popover" ||
+            reg.type === "menu")
+      );
+      if (isEditableNode(el) || isOverlayOrDrawer) {
         prioritySet.add(el);
         priorityEls.push(el);
+        if (priorityEls.length >= 60) break;
       }
-      if (priorityEls.length >= 30) break;
+    }
+
+    for (const el of visibleEls) {
+      if (prioritySet.has(el)) continue;
+      if (isPriorityCommerceEl(el)) {
+        prioritySet.add(el);
+        commercePrioritySet.add(el);
+        priorityEls.push(el);
+      }
+      if (priorityEls.length >= 85) break;
     }
 
     const regularLimit = Math.max(0, MAX_ELEMENTS - priorityEls.length);
@@ -2149,6 +2440,22 @@ async function extractPageObservation(
     const interactiveElements = [];
     const usedRefs = new Set();
 
+    // Precompute label counts so identically labeled buttons/links get nearby disambiguation context
+    const labelCounts = new Map();
+    for (const el of chosenEls) {
+      const key = (getLabel(el) || (el.textContent || "").replace(/\\s+/g, " ").trim()).slice(0, 60).toLowerCase();
+      if (key) labelCounts.set(key, (labelCounts.get(key) || 0) + 1);
+    }
+
+    // Resolve deep activeElement across open shadow roots
+    let deepActiveEl = document.activeElement;
+    let activeDepth = 0;
+    while (deepActiveEl && deepActiveEl.shadowRoot && deepActiveEl.shadowRoot.activeElement && activeDepth < 8) {
+      deepActiveEl = deepActiveEl.shadowRoot.activeElement;
+      activeDepth++;
+    }
+    let focusedElementRef = null;
+
     let refIdx = 1;
     for (const el of chosenEls) {
       let ref = "e" + (refIdx++);
@@ -2158,24 +2465,68 @@ async function extractPageObservation(
       usedRefs.add(ref);
       el.setAttribute("data-zop-ref", ref);
       el.setAttribute("data-zop-obs", OBS_ID);
+      if (el === deepActiveEl) {
+        focusedElementRef = ref;
+      }
+
       const tag = el.tagName.toLowerCase();
-      const isPassword = tag === "input" && (el.type || "").toLowerCase() === "password";
-      const role = el.getAttribute("role") || (tag === "a" ? "link" : tag === "button" ? "button" : tag);
+      const inputType = (el.getAttribute("type") || "").toLowerCase();
+      const isPassword = tag === "input" && inputType === "password";
+      const isCE = Boolean(el.isContentEditable);
+      const editable = isEditableNode(el);
+      const role =
+        el.getAttribute("role") ||
+        (isCE ? "textbox" : tag === "a" ? "link" : tag === "button" || tag === "summary" ? "button" : tag === "textarea" ? "textbox" : tag === "select" ? "combobox" : tag);
       const ariaLabel = (el.getAttribute("aria-label") || "").trim();
+      const cleanText = (el.textContent || "").replace(/\\s+/g, " ").trim().slice(0, 90);
+      const cleanLabel = getLabel(el).slice(0, 80);
+      const rect = el.getBoundingClientRect();
+      const reg = findElementRegion(el);
+      if (reg) reg.elementCount += 1;
+      const inShadowDom = Boolean(shadowMeta.get(el));
+      const ariaExpandedRaw = el.getAttribute("aria-expanded");
+      const ariaSelectedRaw = el.getAttribute("aria-selected");
+      const ariaCheckedRaw = el.getAttribute("aria-checked");
+      const ariaHasPopupRaw = el.getAttribute("aria-haspopup");
+      const hasIconOnly = !cleanText && Boolean(el.querySelector("svg, img, i, [class*='icon' i]"));
+
       const item = {
         ref,
         obsId: OBS_ID,
         tag,
         role,
-        type: (el.getAttribute("type") || "").toLowerCase(),
-        label: getLabel(el).slice(0, 80),
-        text: (el.textContent || "").replace(/\\s+/g, " ").trim().slice(0, 90),
+        type: inputType,
+        label: cleanLabel,
+        text: cleanText,
         inFooter: false,
+        rect: {
+          x: Math.round(rect.x),
+          y: Math.round(rect.y),
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+        },
+        editable,
+        contentEditable: isCE,
+        clickable: !editable || tag === "button" || tag === "a" || role === "button" || role === "combobox",
+        inShadowDom: inShadowDom || undefined,
+        hasIconOnly: hasIconOnly || undefined,
+        ariaExpanded: ariaExpandedRaw === "true" ? true : ariaExpandedRaw === "false" ? false : undefined,
+        ariaSelected: ariaSelectedRaw === "true" ? true : ariaSelectedRaw === "false" ? false : undefined,
+        ariaChecked: ariaCheckedRaw === "true" ? true : ariaCheckedRaw === "false" ? false : ariaCheckedRaw || undefined,
+        ariaHasPopup: ariaHasPopupRaw || undefined,
+        sourceLayer: inShadowDom || el.getAttribute("role") ? "semantic_dom" : "dom_structure",
       };
+      if (reg) {
+        item.regionId = reg.id;
+        item.regionType = reg.type;
+        item.regionLabel = reg.label;
+      }
       if (ariaLabel) item.ariaLabel = ariaLabel.slice(0, 80);
       if (tag === "a") item.href = el.href || el.getAttribute("href") || undefined;
       if (el.getAttribute("name")) item.name = el.getAttribute("name") || undefined;
-      if (el.getAttribute("placeholder")) item.placeholder = el.getAttribute("placeholder") || undefined;
+      if (el.getAttribute("placeholder") || el.getAttribute("data-placeholder")) {
+        item.placeholder = (el.getAttribute("placeholder") || el.getAttribute("data-placeholder") || "").slice(0, 80);
+      }
       if (el.getAttribute("id")) item.id = el.getAttribute("id") || undefined;
       if (el.getAttribute("data-testid")) item.dataTestId = el.getAttribute("data-testid") || undefined;
       if (tag === "input" || tag === "textarea" || tag === "select") {
@@ -2183,30 +2534,52 @@ async function extractPageObservation(
         if (el.type === "checkbox" || el.type === "radio") {
           item.checked = Boolean(el.checked);
         }
+      } else if (isCE) {
+        const ceVal = (el.innerText || el.textContent || "").replace(/\\s+/g, " ").trim();
+        if (ceVal && ceVal !== item.placeholder) {
+          item.value = ceVal.slice(0, 120);
+        }
       }
-      if (el.disabled) item.disabled = true;
+      if (el.disabled || el.getAttribute("aria-disabled") === "true") item.disabled = true;
       if (tag === "select") {
         item.options = Array.from(el.options)
           .slice(0, 20)
           .map(function (o) { return (o.text || "").trim() || o.value; });
       }
-      if (prioritySet.has(el)) {
+      const labelKey = (cleanLabel || cleanText).slice(0, 60).toLowerCase();
+      const needsDisambiguation = Boolean(labelKey && (labelCounts.get(labelKey) || 0) > 1);
+      if (commercePrioritySet.has(el) || needsDisambiguation || hasIconOnly) {
         const ctx = getNearbyProductContext(el);
-        if (ctx) item.context = ctx;
+        if (ctx) {
+          if (commercePrioritySet.has(el)) item.context = ctx;
+          item.nearbyContext = ctx;
+        }
       }
       interactiveElements.push(item);
     }
 
-    // Double-check uniqueness of assigned data-zop-ref values inside the live DOM
+    // Double-check uniqueness of assigned data-zop-ref values inside live DOM + shadow roots
     const refCounts = new Map();
-    for (const tagged of document.querySelectorAll("[data-zop-ref]")) {
-      const r = tagged.getAttribute("data-zop-ref") || "";
-      refCounts.set(r, (refCounts.get(r) || 0) + 1);
+    function countRefs(rootNode) {
+      if (!rootNode || !rootNode.querySelectorAll) return;
+      for (const tagged of rootNode.querySelectorAll("[data-zop-ref]")) {
+        const r = tagged.getAttribute("data-zop-ref") || "";
+        refCounts.set(r, (refCounts.get(r) || 0) + 1);
+      }
+      for (const n of rootNode.querySelectorAll("*")) {
+        if (n && n.shadowRoot) countRefs(n.shadowRoot);
+      }
     }
+    countRefs(document);
     let duplicateRefsDetected = 0;
     for (const cnt of refCounts.values()) {
       if (cnt > 1) duplicateRefsDetected++;
     }
+
+    const regions = detectedRegions
+      .filter(function (reg) { return reg.isOverlay || reg.elementCount > 0; })
+      .sort(function (a, b) { return Number(Boolean(b.isOverlay)) - Number(Boolean(a.isOverlay)); })
+      .slice(0, 18);
 
     const tables = Array.from(document.querySelectorAll("table"))
       .slice(0, 5)
@@ -3113,6 +3486,10 @@ async function extractPageObservation(
       duplicateRefsDetected,
       visibleText: bodyText.slice(0, 12000),
       interactiveElements,
+      regions,
+      shadowRootsInspected,
+      mutationCount: Number(window.__zopMutationCount || 0),
+      focusedElementRef,
       tables,
       repeatedItems,
       paginationHints,
@@ -3219,7 +3596,137 @@ async function extractPageObservation(
     }
     return item;
   });
-  const normalizedInteractive = domSnapshot.interactiveElements.map((el) => {
+  // Discover interactive controls inside accessible same-origin iframes (and nested frames)
+  const frameRegions: ObservedRegion[] = [];
+  const frameInteractiveElements: InteractiveElement[] = [];
+  const inaccessibleFrames: Array<{ url: string; reason: string }> = [];
+  let framesInspected = 0;
+
+  const childFrames = page.frames().filter((f) => f !== page.mainFrame() && !f.isDetached());
+  for (let fIdx = 0; fIdx < childFrames.length && frameInteractiveElements.length < 48; fIdx++) {
+    const childFrame = childFrames[fIdx];
+    const frameUrl = childFrame.url() || "";
+    if (!frameUrl || frameUrl === "about:blank") continue;
+    if (frameUrl.startsWith("chrome-error://") || frameUrl.startsWith("about:neterror")) {
+      inaccessibleFrames.push({
+        url: frameUrl,
+        reason: "Blocked or unreachable iframe (X-Frame-Options, CSP, or load error).",
+      });
+      continue;
+    }
+    const frameName = childFrame.name().trim();
+    const framePath = frameName ? `f${fIdx + 1}:${frameName.slice(0, 24)}` : `f${fIdx + 1}`;
+    const refPrefix = `f${fIdx + 1}_e`;
+
+    try {
+      const frameResult = (await Promise.race([
+        childFrame.evaluate(
+          `((OBS_ID, FRAME_PATH, REF_PREFIX) => {
+          if (!document || !document.body) return { elements: [], count: 0 };
+          const prior = document.querySelectorAll("[data-zop-ref], [data-zop-obs]");
+          for (const p of prior) {
+            p.removeAttribute("data-zop-ref");
+            p.removeAttribute("data-zop-obs");
+          }
+          const sel = 'a[href], button, input:not([type="hidden"]), textarea, select, summary, [contenteditable]:not([contenteditable="false"]), [role="button"], [role="link"], [role="textbox"], [role="searchbox"], [role="combobox"], [role="checkbox"], [role="radio"], [role="switch"], [role="tab"], [role="menuitem"]';
+          const nodes = Array.from(document.querySelectorAll(sel));
+          const items = [];
+          let seq = 1;
+          for (const el of nodes) {
+            if (!(el instanceof HTMLElement)) continue;
+            if (items.length >= 24) break;
+            if (!el.isConnected || el.hasAttribute("hidden") || el.closest("[hidden], [aria-hidden='true']")) continue;
+            const st = window.getComputedStyle(el);
+            if (st.display === "none" || st.visibility === "hidden" || Number(st.opacity) === 0 || st.pointerEvents === "none") continue;
+            const r = el.getBoundingClientRect();
+            if (r.width < 2 || r.height < 2) continue;
+            const tag = el.tagName.toLowerCase();
+            const isCE = Boolean(el.isContentEditable);
+            const inputType = (el.getAttribute("type") || "").toLowerCase();
+            const nonText = ["hidden", "checkbox", "radio", "submit", "button", "reset", "image", "file", "range", "color"];
+            const editable = isCE || tag === "textarea" || (tag === "input" && nonText.indexOf(inputType) === -1) || el.getAttribute("role") === "textbox" || el.getAttribute("role") === "searchbox";
+            const ref = REF_PREFIX + (seq++);
+            el.setAttribute("data-zop-ref", ref);
+            el.setAttribute("data-zop-obs", OBS_ID);
+            let lbl = el.getAttribute("aria-label") || el.getAttribute("placeholder") || el.getAttribute("title") || "";
+            if (!lbl && el.id) {
+              const lf = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+              if (lf && lf.textContent) lbl = lf.textContent.trim();
+            }
+            const role = el.getAttribute("role") || (isCE ? "textbox" : tag === "a" ? "link" : tag === "button" ? "button" : tag === "textarea" ? "textbox" : tag);
+            const isPwd = tag === "input" && inputType === "password";
+            items.push({
+              ref,
+              obsId: OBS_ID,
+              tag,
+              role,
+              type: inputType,
+              label: lbl.slice(0, 80),
+              text: (el.textContent || "").replace(/\\s+/g, " ").trim().slice(0, 90),
+              placeholder: el.getAttribute("placeholder") || undefined,
+              name: el.getAttribute("name") || undefined,
+              id: el.getAttribute("id") || undefined,
+              href: tag === "a" ? el.href || el.getAttribute("href") || undefined : undefined,
+              value: isPwd ? "[REDACTED]" : (tag === "input" || tag === "textarea" || tag === "select") ? String(el.value || "").slice(0, 120) : (isCE ? (el.innerText || "").slice(0, 120) : undefined),
+              disabled: Boolean(el.disabled || el.getAttribute("aria-disabled") === "true") || undefined,
+              editable,
+              contentEditable: isCE,
+              framePath: FRAME_PATH,
+              frameUrl: window.location.href,
+              regionId: "reg_" + FRAME_PATH,
+              regionType: "iframe",
+              regionLabel: FRAME_PATH,
+              rect: { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) },
+              sourceLayer: "semantic_dom",
+            });
+          }
+          return { elements: items, count: items.length };
+        })(${JSON.stringify(observationId)}, ${JSON.stringify(framePath)}, ${JSON.stringify(refPrefix)})`
+        ),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error("frame_access_timeout: Frame evaluation timed out.")), 1_500)
+        ),
+      ])) as { elements: InteractiveElement[]; count: number };
+
+      framesInspected++;
+      if (frameResult && Array.isArray(frameResult.elements) && frameResult.elements.length > 0) {
+        for (const fe of frameResult.elements) {
+          frameInteractiveElements.push(fe);
+        }
+        frameRegions.push({
+          id: `reg_${framePath}`,
+          type: "iframe",
+          label: `${framePath} (${frameUrl.slice(0, 50)})`,
+          elementCount: frameResult.elements.length,
+          framePath,
+        });
+      }
+    } catch (frameErr) {
+      const reason = frameErr instanceof Error ? frameErr.message : String(frameErr);
+      inaccessibleFrames.push({
+        url: frameUrl,
+        reason: /cross-origin|blocked a frame|securityerror/i.test(reason)
+          ? "Cross-origin iframe blocks direct DOM access."
+          : reason.slice(0, 160),
+      });
+    }
+  }
+
+  // Accessibility tree fallback (ariaSnapshot) when semantic DOM controls are sparse
+  let accessibilitySummary: string | undefined;
+  const combinedCount = domSnapshot.interactiveElements.length + frameInteractiveElements.length;
+  if (combinedCount < 8) {
+    try {
+      const snap = await page.locator("body").ariaSnapshot({ timeout: 1_200 }).catch(() => "");
+      if (snap && snap.trim().length > 0) {
+        accessibilitySummary = snap.trim().slice(0, 1200);
+      }
+    } catch {
+      // Optional accessibility fallback — ignore unsupported environments
+    }
+  }
+
+  const normalizedInteractive = [...domSnapshot.interactiveElements, ...frameInteractiveElements].map((el) => {
     if (el.href && /^https?:\/\//i.test(el.href)) {
       return { ...el, href: unwrapAndNormalizeUrl(el.href, domSnapshot.url) };
     }
@@ -3255,6 +3762,10 @@ async function extractPageObservation(
     capturedAt: new Date().toISOString(),
     footerElementsFiltered: domSnapshot.footerElementsFiltered ?? 0,
     interactiveElements: normalizedInteractive,
+    regions: [...(domSnapshot.regions || []), ...frameRegions],
+    inaccessibleFrames: inaccessibleFrames.length > 0 ? inaccessibleFrames : undefined,
+    framesInspected,
+    accessibilitySummary,
     repeatedItems: normalizedItems,
     paginationHints: normalizedPagination,
     accessBlockedReason,
@@ -3432,6 +3943,30 @@ function sanitizeDomRef(rawRef: string): string {
   return String(rawRef || "").replace(/[^a-zA-Z0-9_-]/g, "");
 }
 
+function resolveTargetFrame(
+  page: Page,
+  sanitizedRef: string,
+  framePath?: string
+): { frame: Frame; matchedByHint: boolean } {
+  const childFrames = page.frames().filter((f) => f !== page.mainFrame() && !f.isDetached());
+  const prefixMatch = sanitizedRef.match(/^f(\d+)_e\d+$/);
+  if (prefixMatch) {
+    const idx = Number(prefixMatch[1]) - 1;
+    if (idx >= 0 && idx < childFrames.length) {
+      return { frame: childFrames[idx], matchedByHint: true };
+    }
+  }
+  if (framePath) {
+    const byName = childFrames.find((f, i) => {
+      const n = f.name().trim();
+      const candPath = n ? `f${i + 1}:${n.slice(0, 24)}` : `f${i + 1}`;
+      return candPath === framePath || n === framePath;
+    });
+    if (byName) return { frame: byName, matchedByHint: true };
+  }
+  return { frame: page.mainFrame(), matchedByHint: false };
+}
+
 function buildExpectedTargetFromObservation(
   session: ManagedBrowserSession,
   target: {
@@ -3470,12 +4005,18 @@ function buildExpectedTargetFromObservation(
     id: fromCaller.id || fromObs?.id,
     dataTestId: fromCaller.dataTestId || fromObs?.dataTestId,
     inFooter: target.inFooter ?? fromCaller.inFooter ?? fromObs?.inFooter ?? false,
+    editable: fromCaller.editable ?? fromObs?.editable,
+    contentEditable: fromCaller.contentEditable ?? fromObs?.contentEditable,
+    regionType: fromCaller.regionType ?? fromObs?.regionType,
+    framePath: fromCaller.framePath ?? fromObs?.framePath,
+    inShadowDom: fromCaller.inShadowDom ?? fromObs?.inShadowDom,
   };
 }
 
 async function inspectDomRef(
   page: Page,
-  sanitizedRef: string
+  sanitizedRef: string,
+  framePath?: string
 ): Promise<ResolvedElementSnapshot> {
   if (!sanitizedRef) {
     return {
@@ -3500,8 +4041,24 @@ async function inspectDomRef(
     };
   }
 
-  return (await page.evaluate(`((ref) => {
-    const matches = Array.from(document.querySelectorAll('[data-zop-ref="' + CSS.escape(ref) + '"]'));
+  const { frame } = resolveTargetFrame(page, sanitizedRef, framePath);
+  const evalFn = `((ref) => {
+    const matches = [];
+    let foundInShadow = false;
+    function collectMatches(rootNode, inShadow, depth) {
+      if (!rootNode || !rootNode.querySelectorAll || depth > 8) return;
+      for (const m of rootNode.querySelectorAll('[data-zop-ref="' + CSS.escape(ref) + '"]')) {
+        matches.push(m);
+        if (inShadow) foundInShadow = true;
+      }
+      for (const el of rootNode.querySelectorAll("*")) {
+        if (el && el.shadowRoot) {
+          collectMatches(el.shadowRoot, true, depth + 1);
+        }
+      }
+    }
+    collectMatches(document, false, 0);
+
     if (matches.length === 0) {
       return {
         matchCount: 0,
@@ -3527,6 +4084,30 @@ async function inspectDomRef(
 
     const el = matches[0];
 
+    function getParentOrShadowHost(node) {
+      if (!node) return null;
+      if (node.parentElement) return node.parentElement;
+      const root = typeof node.getRootNode === "function" ? node.getRootNode() : null;
+      if (root && typeof ShadowRoot !== "undefined" && root instanceof ShadowRoot) {
+        return root.host || null;
+      }
+      return null;
+    }
+
+    function closestAcrossShadow(node, selector) {
+      let cur = node;
+      let steps = 0;
+      while (cur && steps < 30) {
+        if (cur instanceof HTMLElement && typeof cur.closest === "function") {
+          const hit = cur.closest(selector);
+          if (hit) return hit;
+        }
+        cur = getParentOrShadowHost(cur);
+        steps++;
+      }
+      return null;
+    }
+
     function getHiddenReason(node) {
       if (!node || !(node instanceof HTMLElement)) return "not_html_element";
       if (!node.isConnected) return "detached";
@@ -3534,7 +4115,7 @@ async function inspectDomRef(
         return "input_type_hidden";
       }
       if (node.hasAttribute("hidden")) return "hidden_attribute";
-      if (node.closest("[hidden], [aria-hidden='true'], [inert]")) return "hidden_or_inert_ancestor";
+      if (closestAcrossShadow(node, "[hidden], [aria-hidden='true'], [inert]")) return "hidden_or_inert_ancestor";
       const st = window.getComputedStyle(node);
       if (st.display === "none") return "display_none";
       if (st.visibility === "hidden" || st.visibility === "collapse") return "visibility_hidden";
@@ -3553,13 +4134,16 @@ async function inspectDomRef(
           // Ignore unsupported option fallback
         }
       }
-      let cur = node.parentElement;
+      let cur = getParentOrShadowHost(node);
       let depth = 0;
-      while (cur && depth < 12) {
-        const pst = window.getComputedStyle(cur);
-        if (pst.display === "none") return "ancestor_display_none";
-        if (Number(pst.opacity) === 0) return "ancestor_opacity_zero";
-        cur = cur.parentElement;
+      while (cur && depth < 14) {
+        if (cur instanceof HTMLElement) {
+          const pst = window.getComputedStyle(cur);
+          if (pst.display === "none") return "ancestor_display_none";
+          if (pst.visibility === "hidden" || pst.visibility === "collapse") return "ancestor_visibility_hidden";
+          if (Number(pst.opacity) === 0) return "ancestor_opacity_zero";
+        }
+        cur = getParentOrShadowHost(cur);
         depth++;
       }
       const r = node.getBoundingClientRect();
@@ -3570,12 +4154,15 @@ async function inspectDomRef(
     function getAccessibleLabel(node) {
       const aria = node.getAttribute("aria-label");
       if (aria) return aria.trim();
+      const rootNode = typeof node.getRootNode === "function" ? node.getRootNode() : document;
       const labelledBy = node.getAttribute("aria-labelledby");
       if (labelledBy) {
         const parts = labelledBy
           .split(/\\s+/)
           .map(function (id) {
-            const refEl = document.getElementById(id);
+            const refEl =
+              (rootNode && rootNode.getElementById ? rootNode.getElementById(id) : null) ||
+              document.getElementById(id);
             return refEl && refEl.textContent ? refEl.textContent.trim() : "";
           })
           .filter(Boolean);
@@ -3583,22 +4170,30 @@ async function inspectDomRef(
       }
       const id = node.getAttribute("id");
       if (id) {
-        const lbl = document.querySelector('label[for="' + CSS.escape(id) + '"]');
+        const scope = rootNode && rootNode.querySelector ? rootNode : document;
+        const lbl =
+          scope.querySelector('label[for="' + CSS.escape(id) + '"]') ||
+          document.querySelector('label[for="' + CSS.escape(id) + '"]');
         if (lbl && lbl.textContent) return lbl.textContent.trim();
       }
-      const parentLabel = node.closest("label");
+      const parentLabel = closestAcrossShadow(node, "label");
       if (parentLabel && parentLabel.textContent) return parentLabel.textContent.trim().slice(0, 80);
-      return (node.getAttribute("placeholder") || node.getAttribute("title") || "").trim();
+      return (node.getAttribute("placeholder") || node.getAttribute("data-placeholder") || node.getAttribute("title") || "").trim();
     }
 
     const hiddenReason = getHiddenReason(el);
     const rect = el.getBoundingClientRect();
     const tag = el.tagName.toLowerCase();
-    const role = el.getAttribute("role") || (tag === "a" ? "link" : tag === "button" ? "button" : tag);
-    const footerEl = el.closest(
+    const isCE = Boolean(el.isContentEditable);
+    const inputType = (el.getAttribute("type") || "").toLowerCase();
+    const role = el.getAttribute("role") || (isCE ? "textbox" : tag === "a" ? "link" : tag === "button" || tag === "summary" ? "button" : tag === "textarea" ? "textbox" : tag === "select" ? "combobox" : tag);
+    const footerEl = closestAcrossShadow(
+      el,
       'footer, [role="contentinfo"], #footer, #footcnt, #fbar, [data-testid="footer"], [data-testid*="site-footer" i], [class*="site-footer" i], [id*="site-footer" i]'
     );
-    const inFooter = Boolean(footerEl && !footerEl.closest("main"));
+    const inFooter = Boolean(footerEl && !(footerEl.closest && footerEl.closest("main")));
+    const nonText = ["hidden", "checkbox", "radio", "submit", "button", "reset", "image", "file", "range", "color"];
+    const editable = isCE || tag === "textarea" || (tag === "input" && nonText.indexOf(inputType) === -1 && !el.hasAttribute("readonly")) || role === "textbox" || role === "searchbox";
 
     return {
       matchCount: matches.length,
@@ -3611,18 +4206,21 @@ async function inspectDomRef(
       ref: el.getAttribute("data-zop-ref"),
       tag: tag,
       role: role,
-      type: (el.getAttribute("type") || "").toLowerCase(),
+      type: inputType,
       label: getAccessibleLabel(el).slice(0, 80),
       text: (el.textContent || "").replace(/\\s+/g, " ").trim().slice(0, 90),
       href: tag === "a" ? el.href || el.getAttribute("href") : null,
       name: el.getAttribute("name"),
-      placeholder: el.getAttribute("placeholder"),
+      placeholder: el.getAttribute("placeholder") || el.getAttribute("data-placeholder"),
       id: el.getAttribute("id"),
       dataTestId: el.getAttribute("data-testid"),
       ariaExpanded: el.getAttribute("aria-expanded"),
       ariaPressed: el.getAttribute("aria-pressed"),
       ariaSelected: el.getAttribute("aria-selected"),
       checked: typeof el.checked === "boolean" ? el.checked : undefined,
+      editable: editable,
+      contentEditable: isCE,
+      inShadowDom: foundInShadow,
       rect: {
         x: Math.round(rect.x),
         y: Math.round(rect.y),
@@ -3630,10 +4228,26 @@ async function inspectDomRef(
         height: Math.round(rect.height),
       },
     };
-  })(${JSON.stringify(sanitizedRef)})`)) as ResolvedElementSnapshot;
+  })(${JSON.stringify(sanitizedRef)})`;
+
+  try {
+    const res = (await frame.evaluate(evalFn)) as ResolvedElementSnapshot;
+    if (res && framePath) {
+      res.framePath = framePath;
+    }
+    return res;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const wrapped = new Error(
+      /cross-origin|blocked a frame|securityerror/i.test(msg)
+        ? `frame_access_denied: Cross-origin frame prevented access to ref ${sanitizedRef}.`
+        : msg
+    );
+    throw wrapped;
+  }
 }
 
-async function computeBodyStateSnapshot(page: Page): Promise<{
+async function computeBodyStateSnapshot(page: Page | Frame): Promise<{
   textLen: number;
   textHash: number;
   statusSignals: string;
@@ -3668,6 +4282,68 @@ async function computeBodyStateSnapshot(page: Page): Promise<{
     .catch(() => ({ textLen: 0, textHash: 0, statusSignals: "" }));
 }
 
+async function checkClickInterception(
+  locator: Locator
+): Promise<{ intercepted: boolean; blockerDesc?: string; x?: number; y?: number }> {
+  return locator
+    .evaluate((node) => {
+      const el = node as HTMLElement;
+      const rect = el.getBoundingClientRect();
+      const vpW = window.innerWidth || 1280;
+      const vpH = window.innerHeight || 720;
+      if (rect.width < 2 || rect.height < 2) return { intercepted: false };
+      const cx = Math.round(rect.left + rect.width / 2);
+      const cy = Math.round(rect.top + rect.height / 2);
+      if (cx < 0 || cy < 0 || cx > vpW || cy > vpH) return { intercepted: false };
+
+      let hit: Element | null = document.elementFromPoint(cx, cy);
+      let shadowHops = 0;
+      while (hit && hit.shadowRoot && shadowHops < 6) {
+        const innerHit = hit.shadowRoot.elementFromPoint(cx, cy);
+        if (!innerHit || innerHit === hit) break;
+        hit = innerHit;
+        shadowHops++;
+      }
+
+      if (!hit) return { intercepted: false };
+
+      let related = false;
+      let cur: Node | null = hit;
+      let depth = 0;
+      while (cur && depth < 40) {
+        if (cur === el || (cur instanceof Element && el.contains(cur))) {
+          related = true;
+          break;
+        }
+        const parent: Node | null = cur.parentNode;
+        if (parent) {
+          cur = parent;
+        } else {
+          const root: Node | null = typeof cur.getRootNode === "function" ? cur.getRootNode() : null;
+          cur = root && typeof ShadowRoot !== "undefined" && root instanceof ShadowRoot ? root.host : null;
+        }
+        depth++;
+      }
+      if (!related && hit instanceof HTMLElement && hit.contains(el)) {
+        related = true;
+      }
+
+      if (related) return { intercepted: false };
+
+      const blockerTag = hit.tagName.toLowerCase();
+      const blockerRole = hit.getAttribute("role") || blockerTag;
+      const blockerText = (hit.textContent || "").replace(/\s+/g, " ").trim().slice(0, 60);
+      const blockerId = hit.id ? `#${hit.id}` : "";
+      return {
+        intercepted: true,
+        x: cx,
+        y: cy,
+        blockerDesc: `<${blockerTag}${blockerId}> role=${blockerRole}${blockerText ? ` "${blockerText}"` : ""}`,
+      };
+    })
+    .catch(() => ({ intercepted: false }));
+}
+
 async function resolveValidatedRefForAction(
   session: ManagedBrowserSession,
   page: Page,
@@ -3675,7 +4351,8 @@ async function resolveValidatedRefForAction(
   expected: ExpectedTargetFingerprint,
   options?: { allowFooter?: boolean }
 ): Promise<{
-  locator: ReturnType<Page["locator"]>;
+  locator: Locator;
+  frame: Frame;
   resolvedRef: string;
   actualSnapshot: ResolvedElementSnapshot;
   resolutionMethod: DomRefDebugEntry["resolutionMethod"];
@@ -3685,7 +4362,7 @@ async function resolveValidatedRefForAction(
 }> {
   const sanitized = sanitizeDomRef(expected.ref || "");
   const liveUrl = page.url();
-  const initialSnapshot = await inspectDomRef(page, sanitized);
+  const initialSnapshot = await inspectDomRef(page, sanitized, expected.framePath);
 
   const initialValidation = validateResolvedElement(expected, initialSnapshot, {
     checkObsId: true,
@@ -3711,7 +4388,7 @@ async function resolveValidatedRefForAction(
       };
       recordDomRefDebug(session, disabledEntry, true);
       throw new DomRefMismatchError({
-        message: `Ref ${expected.ref || "(none)"} resolved to a disabled element and was not clicked.`,
+        message: `Ref ${expected.ref || "(none)"} resolved to a disabled element and was not activated.`,
         ref: expected.ref || null,
         reason: disabledEntry.reason,
         expectedTarget: expected,
@@ -3734,8 +4411,10 @@ async function resolveValidatedRefForAction(
       reason: "validated",
     };
     recordDomRefDebug(session, okEntry, false);
+    const { frame: targetFrame } = resolveTargetFrame(page, sanitized, expected.framePath);
     return {
-      locator: page.locator(`[data-zop-ref="${sanitized}"]`),
+      locator: targetFrame.locator(`[data-zop-ref="${sanitized}"]`),
+      frame: targetFrame,
       resolvedRef: sanitized,
       actualSnapshot: initialSnapshot,
       resolutionMethod: "direct_ref",
@@ -3771,9 +4450,10 @@ async function resolveValidatedRefForAction(
 
   if (fallbackMatch && !fallbackMatch.ambiguous) {
     const fbRef = sanitizeDomRef(fallbackMatch.candidate.ref);
-    const fbSnapshot = await inspectDomRef(page, fbRef);
+    const fbFramePath = fallbackMatch.candidate.framePath || expected.framePath;
+    const fbSnapshot = await inspectDomRef(page, fbRef, fbFramePath);
     const fbValidation = validateResolvedElement(
-      { ...expected, ref: fbRef, obsId: refreshedObs.observationId },
+      { ...expected, ref: fbRef, obsId: refreshedObs.observationId, framePath: fbFramePath },
       fbSnapshot,
       {
         checkObsId: true,
@@ -3799,8 +4479,10 @@ async function resolveValidatedRefForAction(
         reason: `Recovered stale/mismatched ref (${initialValidation.reason}) via ${fallbackMatch.method} -> ${fbRef} (score=${fallbackMatch.score.toFixed(2)})`,
       };
       recordDomRefDebug(session, fbEntry, true);
+      const { frame: fbFrame } = resolveTargetFrame(page, fbRef, fbFramePath);
       return {
-        locator: page.locator(`[data-zop-ref="${fbRef}"]`),
+        locator: fbFrame.locator(`[data-zop-ref="${fbRef}"]`),
+        frame: fbFrame,
         resolvedRef: fbRef,
         actualSnapshot: fbSnapshot,
         resolutionMethod: fallbackMatch.method,
@@ -3854,7 +4536,7 @@ async function resolveValidatedRefForAction(
   };
   recordDomRefDebug(session, failEntry, true);
   throw new DomRefMismatchError({
-    message: `Blocked unsafe click on ref ${expected.ref || "(none)"}: ${finalReason}. DOM has been refreshed (${refreshedObs.observationId}); re-select the target from the updated observation.`,
+    message: `Blocked unsafe action on ref ${expected.ref || "(none)"}: ${finalReason}. DOM has been refreshed (${refreshedObs.observationId}); re-select the target from the updated observation.`,
     ref: expected.ref || null,
     reason: finalReason,
     expectedTarget: expected,
@@ -3902,11 +4584,12 @@ export async function clickElement(
   const page = getActivePage(session);
   const expected = buildExpectedTargetFromObservation(session, target);
 
-  let locator: ReturnType<Page["locator"]>;
+  let locator: Locator;
   let label = "";
   let resolutionMethod: DomRefDebugEntry["resolutionMethod"] = "direct_ref";
   let fallbackUsed = false;
   let resolvedRef: string | undefined;
+  let resolvedFramePath: string | undefined = expected.framePath;
   let actualSnapshot: ResolvedElementSnapshot | null = null;
   let refreshedObservation: PageObservation | undefined;
 
@@ -3917,6 +4600,7 @@ export async function clickElement(
     locator = resolved.locator;
     resolvedRef = resolved.resolvedRef;
     actualSnapshot = resolved.actualSnapshot;
+    resolvedFramePath = actualSnapshot.framePath || resolvedFramePath;
     resolutionMethod = resolved.resolutionMethod;
     fallbackUsed = resolved.fallbackUsed;
     refreshedObservation = resolved.refreshedObservation;
@@ -3935,8 +4619,10 @@ export async function clickElement(
     );
     if (matched && !matched.ambiguous) {
       resolvedRef = sanitizeDomRef(matched.candidate.ref);
-      actualSnapshot = await inspectDomRef(page, resolvedRef);
-      locator = page.locator(`[data-zop-ref="${resolvedRef}"]`);
+      resolvedFramePath = matched.candidate.framePath;
+      actualSnapshot = await inspectDomRef(page, resolvedRef, resolvedFramePath);
+      const { frame: tFrame } = resolveTargetFrame(page, resolvedRef, resolvedFramePath);
+      locator = tFrame.locator(`[data-zop-ref="${resolvedRef}"]`);
       resolutionMethod = "direct_role_name";
       label = `role=${target.role} name="${target.text}" (ref=${resolvedRef})`;
     } else if (matched?.ambiguous) {
@@ -4047,8 +4733,10 @@ export async function clickElement(
     );
     if (matched && !matched.ambiguous) {
       resolvedRef = sanitizeDomRef(matched.candidate.ref);
-      actualSnapshot = await inspectDomRef(page, resolvedRef);
-      locator = page.locator(`[data-zop-ref="${resolvedRef}"]`);
+      resolvedFramePath = matched.candidate.framePath;
+      actualSnapshot = await inspectDomRef(page, resolvedRef, resolvedFramePath);
+      const { frame: tFrame } = resolveTargetFrame(page, resolvedRef, resolvedFramePath);
+      locator = tFrame.locator(`[data-zop-ref="${resolvedRef}"]`);
       resolutionMethod = "direct_text";
       label = `text="${target.text}" (ref=${resolvedRef})`;
     } else if (matched?.ambiguous) {
@@ -4131,13 +4819,18 @@ export async function clickElement(
     throw new Error("click requires either 'ref' or 'text'.");
   }
 
-  // Capture pre-click state for click outcome verification
+  // Capture pre-click state for click outcome verification (including child iframe when targeted)
+  const targetFrameForBody: Page | Frame = resolvedFramePath
+    ? resolveTargetFrame(page, resolvedRef || "", resolvedFramePath).frame
+    : page;
   const beforeUrl = page.url();
   const beforeTitle = await page.title().catch(() => "");
   const beforeTabCount = session.pages.filter((p) => !p.isClosed()).length;
   const beforeDlCount = session.trackedDownloads.length;
   const beforeDialogCount = session.activeDialogs.length;
   const beforeBody = await computeBodyStateSnapshot(page);
+  const beforeTargetFrameBody =
+    targetFrameForBody !== page ? await computeBodyStateSnapshot(targetFrameForBody) : null;
   const beforeExpanded = actualSnapshot?.ariaExpanded ?? null;
   const beforePressed = actualSnapshot?.ariaPressed ?? null;
   const beforeSelected = actualSnapshot?.ariaSelected ?? null;
@@ -4169,6 +4862,16 @@ export async function clickElement(
       actualTarget: actualSnapshot,
       debugEntry: entry,
     });
+  }
+
+  // Verify the element center is not obscured by a covering overlay/popup before clicking
+  const hitCheck = await checkClickInterception(locator);
+  if (hitCheck.intercepted) {
+    const err = new Error(
+      `click_intercepted: Target ${label} at (${hitCheck.x}, ${hitCheck.y}) is obscured by ${hitCheck.blockerDesc || "another element"}. Dismiss the obstructing overlay or scroll clear instead of force-clicking.`
+    ) as Error & { kind?: string };
+    err.kind = "click_intercepted";
+    throw err;
   }
 
   const looksLikeNavOrSubmit = Boolean(
@@ -4218,9 +4921,19 @@ export async function clickElement(
   if (afterBody.textHash !== beforeBody.textHash || Math.abs(afterBody.textLen - beforeBody.textLen) >= 20) {
     outcomeSignals.push("dom_content_changed");
   }
+  if (beforeTargetFrameBody && targetFrameForBody !== page && activePage === page) {
+    const afterFrameBody = await computeBodyStateSnapshot(targetFrameForBody);
+    if (
+      afterFrameBody.textHash !== beforeTargetFrameBody.textHash ||
+      afterFrameBody.statusSignals !== beforeTargetFrameBody.statusSignals ||
+      afterFrameBody.textLen !== beforeTargetFrameBody.textLen
+    ) {
+      outcomeSignals.push("frame_dom_content_changed");
+    }
+  }
 
   if (resolvedRef && activePage === page) {
-    const afterTarget = await inspectDomRef(activePage, resolvedRef).catch(() => null);
+    const afterTarget = await inspectDomRef(activePage, resolvedRef, resolvedFramePath).catch(() => null);
     if (!afterTarget || afterTarget.matchCount === 0 || !afterTarget.connected) {
       if (outcomeSignals.length === 0) {
         outcomeSignals.push("target_removed_or_replaced");
@@ -4271,40 +4984,362 @@ export async function clickElement(
   };
 }
 
-export async function fillElement(
+export async function hoverElement(
   session: ManagedBrowserSession,
-  target: { ref?: string; label?: string; value: string; obsId?: string; expectedUrl?: string },
+  target: ClickElementTarget,
   timeoutMs = 8_000
-): Promise<{ filled: string; fallbackUsed?: boolean; resolvedRef?: string }> {
+): Promise<{
+  hovered: string;
+  resolvedRef?: string;
+  url: string;
+  title: string;
+  refreshedObservation: PageObservation;
+}> {
   touchSession(session);
   const page = getActivePage(session);
-  let locator: ReturnType<Page["locator"]>;
+  const expected = buildExpectedTargetFromObservation(session, target);
+  let locator: Locator;
+  let resolvedRef: string | undefined;
+  let label = "";
+
+  if (target.ref) {
+    const resolved = await resolveValidatedRefForAction(session, page, "validate", expected, {
+      allowFooter: target.allowFooter,
+    });
+    locator = resolved.locator;
+    resolvedRef = resolved.resolvedRef;
+    const desc = (resolved.actualSnapshot.label || resolved.actualSnapshot.text || "").slice(0, 50);
+    label = `ref=${resolvedRef}${desc ? ` ("${desc}")` : ""}`;
+  } else if (target.text || target.label) {
+    const obs = await extractPageObservation(session, page, true);
+    const matched = selectSafeFallbackCandidate(
+      { role: target.role, text: target.text, label: target.label || target.text },
+      obs.interactiveElements,
+      { baseUrl: obs.url, allowFooter: target.allowFooter }
+    );
+    if (!matched || matched.ambiguous) {
+      throw new DomRefMismatchError({
+        message: matched?.ambiguous
+          ? `Ambiguous hover target matching "${target.text || target.label}".`
+          : `No visible hover target matched "${target.text || target.label}".`,
+        ref: null,
+        reason: matched?.ambiguous ? "ambiguous_target" : "element_not_found",
+        expectedTarget: expected,
+        actualTarget: null,
+        debugEntry: {
+          timestamp: new Date().toISOString(),
+          phase: "validate",
+          ref: null,
+          obsId: obs.observationId || null,
+          currentObsId: obs.observationId || null,
+          url: obs.url,
+          expectedTarget: expected,
+          actualTarget: null,
+          resolutionMethod: "unresolved",
+          fallbackUsed: false,
+          reason: matched?.ambiguous ? "ambiguous_target" : "element_not_found",
+        },
+        refreshedObservation: obs,
+      });
+    }
+    resolvedRef = sanitizeDomRef(matched.candidate.ref);
+    const { frame: tFrame } = resolveTargetFrame(page, resolvedRef, matched.candidate.framePath);
+    locator = tFrame.locator(`[data-zop-ref="${resolvedRef}"]`);
+    label = `ref=${resolvedRef} ("${matched.candidate.text || matched.candidate.label}")`;
+  } else {
+    throw new Error("hover requires either 'ref', 'label', or 'text'.");
+  }
+
+  await locator.scrollIntoViewIfNeeded({ timeout: timeoutMs }).catch(() => {});
+  await locator.hover({ timeout: timeoutMs });
+  await page.waitForTimeout(260);
+  const refreshedObservation = await extractPageObservation(session, page, true);
+  return {
+    hovered: label,
+    resolvedRef,
+    url: refreshedObservation.url,
+    title: refreshedObservation.title,
+    refreshedObservation,
+  };
+}
+
+export interface FillElementTarget {
+  ref?: string;
+  label?: string;
+  placeholder?: string;
+  text?: string;
+  role?: string;
+  name?: string;
+  value: string;
+  obsId?: string;
+  expectedUrl?: string;
+  clearFirst?: boolean;
+}
+
+export interface FillElementResult {
+  filled: string;
+  fallbackUsed?: boolean;
+  autoRecoveredTarget?: boolean;
+  resolvedRef?: string;
+  fillMethod: "standard_fill" | "contenteditable_insert";
+  verified: boolean;
+  valuePreview?: string;
+  refreshedObservation?: PageObservation;
+}
+
+export async function fillElement(
+  session: ManagedBrowserSession,
+  target: FillElementTarget,
+  timeoutMs = 8_000
+): Promise<FillElementResult> {
+  touchSession(session);
+  const page = getActivePage(session);
+  let locator: Locator;
   let desc = "";
   let fallbackUsed = false;
+  let autoRecoveredTarget = false;
   let resolvedRef: string | undefined;
+  let actualSnapshot: ResolvedElementSnapshot | null = null;
+  let refreshedObservation: PageObservation | undefined;
+  let isPasswordField = false;
 
   if (target.ref) {
     const expected = buildExpectedTargetFromObservation(session, {
       ref: target.ref,
       label: target.label,
+      placeholder: target.placeholder,
+      text: target.text,
+      role: target.role,
+      name: target.name,
       obsId: target.obsId,
       expectedUrl: target.expectedUrl,
     });
     const resolved = await resolveValidatedRefForAction(session, page, "fill", expected);
     locator = resolved.locator;
     resolvedRef = resolved.resolvedRef;
+    actualSnapshot = resolved.actualSnapshot;
     fallbackUsed = resolved.fallbackUsed;
+    refreshedObservation = resolved.refreshedObservation;
+    isPasswordField =
+      actualSnapshot.tag === "input" && actualSnapshot.type.toLowerCase() === "password";
     desc = fallbackUsed ? `ref=${target.ref}->${resolvedRef}` : `ref=${resolvedRef}`;
-  } else if (target.label) {
-    locator = page.getByLabel(target.label, { exact: false }).first();
-    desc = `label="${target.label}"`;
   } else {
-    throw new Error("fill requires either 'ref' or 'label'.");
+    // Re-observe fresh DOM (including contenteditable, role=textbox, shadow DOM, and same-origin iframes)
+    const freshObs = await extractPageObservation(session, page, true);
+    refreshedObservation = freshObs;
+    const candidate = inferEditableTargetCandidate(freshObs.interactiveElements, {
+      label: target.label,
+      placeholder: target.placeholder,
+      text: target.text,
+      name: target.name,
+      role: target.role,
+      focusedElementRef: freshObs.focusedElementRef,
+    });
+
+    if (candidate.element) {
+      const candEl = candidate.element;
+      const expected = buildExpectedTargetFromObservation(session, {
+        ref: candEl.ref,
+        obsId: freshObs.observationId,
+        expectedUrl: freshObs.url,
+        tag: candEl.tag,
+        role: candEl.role,
+        label: candEl.label,
+        text: candEl.text,
+        name: candEl.name,
+        placeholder: candEl.placeholder,
+        expected: {
+          framePath: candEl.framePath,
+          inShadowDom: candEl.inShadowDom,
+          editable: candEl.editable,
+          contentEditable: candEl.contentEditable,
+        },
+      });
+      const resolved = await resolveValidatedRefForAction(session, page, "fill", expected);
+      locator = resolved.locator;
+      resolvedRef = resolved.resolvedRef;
+      actualSnapshot = resolved.actualSnapshot;
+      autoRecoveredTarget = true;
+      isPasswordField =
+        actualSnapshot.tag === "input" && actualSnapshot.type.toLowerCase() === "password";
+      desc = `auto-resolved ref=${resolvedRef} (${candidate.reason})`;
+    } else if (target.label) {
+      // Secondary Playwright label/placeholder lookup before failing cleanly
+      const byLabel = page.getByLabel(target.label, { exact: false });
+      const labelCount = await byLabel.count();
+      const byPlaceholder =
+        labelCount === 0 ? page.getByPlaceholder(target.label, { exact: false }) : null;
+      const phCount = byPlaceholder ? await byPlaceholder.count() : 0;
+      const raw = labelCount > 0 ? byLabel.first() : phCount > 0 && byPlaceholder ? byPlaceholder.first() : null;
+      if (raw && (await raw.isVisible().catch(() => false)) && !(await raw.isDisabled().catch(() => false))) {
+        locator = raw;
+        desc = labelCount > 0 ? `label="${target.label}"` : `placeholder="${target.label}"`;
+      } else {
+        const expected = buildExpectedTargetFromObservation(session, {
+          label: target.label,
+          placeholder: target.placeholder,
+          text: target.text,
+          role: target.role,
+        });
+        throw new DomRefMismatchError({
+          message: `fill failed (${candidate.reason}): No visible editable element matched label "${target.label}". DOM refreshed (${freshObs.observationId}).`,
+          ref: null,
+          reason: candidate.ambiguousCandidates.length > 0 ? "ambiguous_target" : "missing_target",
+          expectedTarget: expected,
+          actualTarget: null,
+          debugEntry: {
+            timestamp: new Date().toISOString(),
+            phase: "fill",
+            ref: null,
+            obsId: target.obsId || null,
+            currentObsId: freshObs.observationId || null,
+            url: freshObs.url,
+            expectedTarget: expected,
+            actualTarget: null,
+            resolutionMethod: "unresolved",
+            fallbackUsed: false,
+            reason: candidate.reason,
+          },
+          refreshedObservation: freshObs,
+        });
+      }
+    } else {
+      const expected = buildExpectedTargetFromObservation(session, {
+        placeholder: target.placeholder,
+        text: target.text,
+        role: target.role,
+        name: target.name,
+      });
+      throw new DomRefMismatchError({
+        message: `fill requires either 'ref' or 'label' (${candidate.reason}). DOM refreshed (${freshObs.observationId}) — select a valid editable ref or label/placeholder.`,
+        ref: null,
+        reason: candidate.ambiguousCandidates.length > 0 ? "ambiguous_target" : "missing_target",
+        expectedTarget: expected,
+        actualTarget: null,
+        debugEntry: {
+          timestamp: new Date().toISOString(),
+          phase: "fill",
+          ref: null,
+          obsId: target.obsId || null,
+          currentObsId: freshObs.observationId || null,
+          url: freshObs.url,
+          expectedTarget: expected,
+          actualTarget: null,
+          resolutionMethod: "unresolved",
+          fallbackUsed: false,
+          reason: candidate.reason,
+        },
+        refreshedObservation: freshObs,
+      });
+    }
   }
 
   await locator.scrollIntoViewIfNeeded({ timeout: timeoutMs }).catch(() => {});
-  await locator.fill(target.value, { timeout: timeoutMs });
-  return { filled: desc, fallbackUsed, resolvedRef };
+
+  const meta = await locator
+    .evaluate((node) => {
+      const el = node as HTMLElement;
+      const tag = el.tagName.toLowerCase();
+      const role = (el.getAttribute("role") || "").toLowerCase();
+      const inputType = (el.getAttribute("type") || "").toLowerCase();
+      const isCE = Boolean(el.isContentEditable);
+      const isNativeTextControl = tag === "input" || tag === "textarea";
+      const currentText = isNativeTextControl
+        ? (el as HTMLInputElement | HTMLTextAreaElement).value || ""
+        : (el.innerText || el.textContent || "");
+      return {
+        tag,
+        role,
+        inputType,
+        isCE,
+        isNativeTextControl,
+        hasCurrentText: currentText.trim().length > 0,
+      };
+    })
+    .catch(() => ({
+      tag: actualSnapshot?.tag || "input",
+      role: actualSnapshot?.role || "textbox",
+      inputType: actualSnapshot?.type || "text",
+      isCE: Boolean(actualSnapshot?.contentEditable),
+      isNativeTextControl: actualSnapshot?.tag === "input" || actualSnapshot?.tag === "textarea",
+      hasCurrentText: true,
+    }));
+
+  if (meta.inputType === "password") {
+    isPasswordField = true;
+  }
+
+  let fillMethod: FillElementResult["fillMethod"] = "standard_fill";
+
+  if (meta.isCE || !meta.isNativeTextControl) {
+    fillMethod = "contenteditable_insert";
+    await locator.click({ timeout: timeoutMs });
+    if (target.clearFirst !== false && meta.hasCurrentText) {
+      await page.keyboard.press("ControlOrMeta+a").catch(() => {});
+      await page.keyboard.press("Backspace").catch(() => {});
+    }
+    if (target.value.length > 0) {
+      await page.keyboard.insertText(target.value);
+    }
+  } else {
+    await locator.fill(target.value, { timeout: timeoutMs });
+  }
+
+  // Verify the entered text actually took effect on the control
+  const readValue = async (): Promise<string> => {
+    if (meta.isNativeTextControl) {
+      return await locator.inputValue({ timeout: 2_000 }).catch(() => "");
+    }
+    return await locator
+      .evaluate((node) => {
+        const el = node as HTMLElement;
+        return (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+      })
+      .catch(() => "");
+  };
+
+  let observedValue = await readValue();
+  const normalizedTarget = target.value.replace(/\s+/g, " ").trim();
+  let verified =
+    normalizedTarget.length === 0
+      ? observedValue.trim().length === 0
+      : observedValue.includes(normalizedTarget) ||
+        observedValue.trim() === normalizedTarget ||
+        (fillMethod === "standard_fill" && observedValue.length > 0);
+
+  // Single bounded recovery if first fill didn't persist (e.g., focus guard or JS-controlled field)
+  if (!verified && normalizedTarget.length > 0) {
+    await locator.click({ timeout: timeoutMs }).catch(() => {});
+    if (target.clearFirst !== false) {
+      await page.keyboard.press("ControlOrMeta+a").catch(() => {});
+      await page.keyboard.press("Backspace").catch(() => {});
+    }
+    await page.keyboard.insertText(target.value);
+    observedValue = await readValue();
+    verified =
+      observedValue.includes(normalizedTarget) ||
+      observedValue.trim() === normalizedTarget ||
+      observedValue.trim().length > 0;
+  }
+
+  if (!verified && normalizedTarget.length > 0) {
+    const err = new Error(
+      `fill_failed: Target ${desc} did not accept the entered value (observed "${isPasswordField ? "[REDACTED]" : observedValue.slice(0, 60)}").`
+    ) as Error & { kind?: string };
+    err.kind = "fill_failed";
+    throw err;
+  }
+
+  return {
+    filled: desc,
+    fallbackUsed,
+    autoRecoveredTarget,
+    resolvedRef,
+    fillMethod,
+    verified,
+    valuePreview: isPasswordField ? "[REDACTED]" : observedValue.slice(0, 80),
+    refreshedObservation,
+  };
 }
 
 export async function selectOption(
@@ -4314,9 +5349,11 @@ export async function selectOption(
 ): Promise<{ selected: string; fallbackUsed?: boolean; resolvedRef?: string }> {
   touchSession(session);
   const page = getActivePage(session);
-  let locator: ReturnType<Page["locator"]>;
+  let locator: Locator;
   let fallbackUsed = false;
   let resolvedRef: string | undefined;
+  let targetTag = "select";
+
   if (target.ref) {
     const expected = buildExpectedTargetFromObservation(session, {
       ref: target.ref,
@@ -4328,10 +5365,38 @@ export async function selectOption(
     locator = resolved.locator;
     resolvedRef = resolved.resolvedRef;
     fallbackUsed = resolved.fallbackUsed;
+    targetTag = resolved.actualSnapshot.tag.toLowerCase();
+  } else if (target.label) {
+    locator = page.getByLabel(target.label, { exact: false }).first();
+    targetTag = await locator.evaluate((n) => n.tagName.toLowerCase()).catch(() => "select");
   } else {
-    locator = page.getByLabel(target.label || "", { exact: false }).first();
+    throw new Error("select requires either 'ref' or 'label'.");
   }
-  await locator.selectOption(target.value, { timeout: timeoutMs });
+
+  await locator.scrollIntoViewIfNeeded({ timeout: timeoutMs }).catch(() => {});
+
+  if (targetTag === "select") {
+    try {
+      await locator.selectOption(target.value, { timeout: timeoutMs });
+    } catch {
+      await locator.selectOption({ label: target.value }, { timeout: timeoutMs });
+    }
+    return { selected: target.value, fallbackUsed, resolvedRef };
+  }
+
+  // Custom ARIA combobox / listbox trigger: click trigger then choose visible option matching value
+  await locator.click({ timeout: timeoutMs });
+  await page.waitForTimeout(200);
+  const opt = page
+    .locator('[role="option"], [role="menuitem"], [role="listbox"] li')
+    .filter({ hasText: target.value })
+    .first();
+  if ((await opt.count()) === 0) {
+    const err = new Error(`select_failed: No visible option matching "${target.value}" appeared after opening control.`) as Error & { kind?: string };
+    err.kind = "select_failed";
+    throw err;
+  }
+  await opt.click({ timeout: timeoutMs });
   return { selected: target.value, fallbackUsed, resolvedRef };
 }
 
@@ -4348,7 +5413,22 @@ export async function setCheckbox(
     expectedUrl: target.expectedUrl,
   });
   const resolved = await resolveValidatedRefForAction(session, page, "check", expected);
-  await resolved.locator.setChecked(target.checked, { timeout: timeoutMs });
+  await resolved.locator.scrollIntoViewIfNeeded({ timeout: timeoutMs }).catch(() => {});
+
+  const tag = resolved.actualSnapshot.tag.toLowerCase();
+  const role = resolved.actualSnapshot.role.toLowerCase();
+  if (tag === "input" && (resolved.actualSnapshot.type === "checkbox" || resolved.actualSnapshot.type === "radio")) {
+    await resolved.locator.setChecked(target.checked, { timeout: timeoutMs });
+  } else {
+    // Support custom ARIA switch / checkbox / radio controls safely
+    const currentAriaChecked = await resolved.locator
+      .getAttribute("aria-checked")
+      .catch(() => null);
+    const isCurrentlyChecked = currentAriaChecked === "true";
+    if (isCurrentlyChecked !== target.checked || role === "radio") {
+      await resolved.locator.click({ timeout: timeoutMs });
+    }
+  }
   return { ref: resolved.resolvedRef, checked: target.checked, fallbackUsed: resolved.fallbackUsed };
 }
 
